@@ -3,6 +3,7 @@ package linux
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"maps"
 	"net/netip"
@@ -117,6 +118,8 @@ func TestNetlinkBind(t *testing.T) {
 	b := socketOp(t, p, 198, afNetlink, sockDgram, 0)
 	p.Write(0x1000, netlinkAddr(42))
 	socketOp(t, p, 200, a, 0x1000, 12)
+	diag := socketOp(t, p, 198, afNetlink, sockRaw, netlinkSockDiag)
+	socketOp(t, p, 200, diag, 0x1000, 12)
 	if r := p.socketcall(200, [6]uint64{b, 0x1000, 12}); r != -98 {
 		t.Fatalf("duplicate bind returned %d", r)
 	}
@@ -125,6 +128,70 @@ func TestNetlinkBind(t *testing.T) {
 	if r := p.socketcall(206, [6]uint64{b, 0x1000, 12}); r != -22 {
 		t.Fatalf("short request returned %d", r)
 	}
+}
+
+func TestNetlinkInetDiag(t *testing.T) {
+	p := notificationTask(t)
+	const addr, out = 0x1100, 0x1300
+	for fd, port := range []uint16{80, 8080, 8081} {
+		p.Write(addr, inetBytes(afInet, guestLoopback(port)))
+		checkCall(t, p, int64(fd), 198, afInet, sockStream)
+		checkCall(t, p, 0, 200, uint64(fd), addr, 16)
+		if port != 8081 {
+			checkCall(t, p, 0, 201, uint64(fd), 8)
+		}
+	}
+	checkCall(t, p, 3, 23, 0) // dup must not add a second row
+	const fd = 4
+	checkCall(t, p, fd, 198, afNetlink, sockRaw, netlinkSockDiag)
+	req := make([]byte, 72)
+	le.PutUint16(req[4:], sockDiagByFamily)
+	le.PutUint16(req[6:], 0x301)
+	le.PutUint32(req[8:], 123456)
+	req[16], req[17] = afInet, 6
+	le.PutUint32(req[20:], 0x480)
+	send := func(req []byte, result int64) {
+		t.Helper()
+		le.PutUint32(req, uint32(len(req)))
+		p.Write(addr, req)
+		checkCall(t, p, result, 206, fd, addr, uint64(len(req)))
+	}
+	row := func(port uint16, id int) {
+		t.Helper()
+		checkCall(t, p, 88, 207, fd, out, 128, msgDontwait)
+		var b [88]byte
+		if !p.Read(out, b[:]) || le.Uint16(b[4:]) != sockDiagByFamily || le.Uint32(b[8:]) != 123456 ||
+			b[16] != afInet || b[17] != 10 || binary.BigEndian.Uint16(b[20:]) != port ||
+			[4]byte(b[24:]) != [4]byte{127, 0, 0, 1} || le.Uint32(b[76:]) != 8 || le.Uint32(b[84:]) != uint32(p.fds[id].sock.inode) {
+			t.Fatalf("unexpected diagnostic row %x", b)
+		}
+	}
+	done := func() {
+		t.Helper()
+		checkCall(t, p, 20, 207, fd, out, 128, msgDontwait)
+		if uint16(p.Uint64(out+4)) != nlmsgDone {
+			t.Fatal("missing NLMSG_DONE")
+		}
+	}
+	send(req, 72)
+	row(80, 0)
+	row(8080, 1)
+	done()
+	// Debian ss leaves nonzero padding in the second inet_diag_hostcond.
+	filter := netlinkAttr(req, 1, []byte{7, 16, 20, 0, 0, 0, 2, 0, 80, 0, 0, 0, 0, 0, 0, 0})
+	send(filter, 92)
+	row(80, 0)
+	done()
+	le.PutUint32(filter[84:], 8081)
+	send(filter, 92)
+	done()
+	filter[76] = 8 // unsupported destination condition must fall back
+	send(filter, -95)
+	if table := p.procNetwork("tcp"); bytes.Contains(table, []byte(":1F91 ")) || bytes.Count(table, []byte("\n")) != 3 {
+		t.Fatalf("unexpected fallback TCP sockets: %s", table)
+	}
+	send(req[:68], -22)
+	checkCall(t, p, -11, 207, fd, out, 128, msgDontwait)
 }
 
 func TestInterfaceTxQueueLen(t *testing.T) {

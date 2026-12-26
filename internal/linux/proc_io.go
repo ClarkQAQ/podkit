@@ -33,17 +33,8 @@ func (t *task) procNetwork(name string) []byte {
 		data = []byte("Num       RefCount Protocol Flags    Type St Inode Path\n")
 		family, protocol = afUnix, 0
 	}
-	sockets := map[uint64]*file{}
-	for _, p := range t.tasks {
-		for _, f := range p.fds {
-			if s := f.sock; s != nil && s.family == family && s.protocol == protocol {
-				sockets[s.inode] = f
-			}
-		}
-	}
 	slot := 0
-	for _, id := range slices.Sorted(maps.Keys(sockets)) {
-		f := sockets[id]
+	for _, f := range t.socketFiles(family, protocol) {
 		s := f.sock
 		if family == afUnix {
 			flags, state := 0, 1
@@ -53,50 +44,90 @@ func (t *task) procNetwork(name string) []byte {
 				state = 3
 			}
 			addr := strings.ReplaceAll(unixPath(s.local), "\x00", "@")
-			data = fmt.Appendf(data, "0000000000000000: %08X 00000000 %08X %04X %02X %d %s\n", f.refs, flags, s.kind, state, id, addr)
+			data = fmt.Appendf(data, "0000000000000000: %08X 00000000 %08X %04X %02X %d %s\n", f.refs, flags, s.kind, state, s.inode, addr)
 			continue
 		}
-		local, _ := s.ep.GetLocalAddress()
+		local, peer, state, tx, rx := s.inetInfo()
 		if local.Port == 0 {
 			continue
 		}
-		peer, _ := s.ep.GetRemoteAddress()
-		state := tcp.StateEstablished
-		if s.kind == sockStream {
-			state = tcp.EndpointState(s.ep.State())
-			if state == tcp.StateConnecting {
-				state = tcp.StateSynSent
-			}
-			if state > tcp.StateClosing {
-				state = tcp.StateClose
-			}
-		} else if peer.Port == 0 {
-			state = tcp.StateClose
-		}
-		tx, _ := s.ep.GetSockOptInt(tcpip.SendQueueSizeOption)
-		rx, _ := s.ep.GetSockOptInt(tcpip.ReceiveQueueSizeOption)
 		data = fmt.Appendf(data, "%4d: %s:%04X %s:%04X %02X %08X:%08X 00:00000000 00000000 %d 0 %d\n",
-			slot, procIP(local, family), local.Port, procIP(peer, family), peer.Port, uint8(state), tx, rx, s.uid, id)
+			slot, procIP(local, family), local.Port, procIP(peer, family), peer.Port, uint8(state), tx, rx, s.uid, s.inode)
 		slot++
 	}
 	return data
 }
 
-// procfs displays each 32-bit address word in native byte order.
-func procIP(a tcpip.FullAddress, family int) string {
+func (t *task) socketFiles(family, protocol int) []*file {
+	sockets := map[uint64]*file{}
+	for _, p := range t.tasks {
+		for _, f := range p.fds {
+			if s := f.sock; s != nil && s.family == family && s.protocol == protocol {
+				sockets[s.inode] = f
+			}
+		}
+	}
+
+	files := make([]*file, 0, len(sockets))
+	for _, id := range slices.Sorted(maps.Keys(sockets)) {
+		files = append(files, sockets[id])
+	}
+	return files
+}
+
+func (s *socket) inetInfo() (local, peer tcpip.FullAddress, state tcp.EndpointState, tx, rx int) {
+	local, _ = s.ep.GetLocalAddress()
+	if local.Port == 0 {
+		return
+	}
+	peer, _ = s.ep.GetRemoteAddress()
+	state = tcp.StateEstablished
+	if s.kind == sockStream {
+		state = tcp.EndpointState(s.ep.State())
+		if state == tcp.StateConnecting {
+			state = tcp.StateSynSent
+		}
+		// A bound TCP socket that has not called listen must not appear as
+		// an unconnected listener when ss falls back to /proc/net/tcp.
+		if state == tcp.StateClose || state > tcp.StateClosing {
+			local.Port = 0
+			return
+		}
+	} else if peer.Port == 0 {
+		state = tcp.StateClose
+	}
+	if size, err := s.ep.GetSockOptInt(tcpip.SendQueueSizeOption); err == nil {
+		tx = size
+	}
+	if size, err := s.ep.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err == nil {
+		rx = size
+	}
+	return
+}
+
+func inetIP(a tcpip.FullAddress, family int) [16]byte {
 	var b [16]byte
 	raw := a.Addr.AsSlice()
 	if family == afInet {
 		if len(raw) >= 4 {
 			copy(b[:], raw[len(raw)-4:])
 		}
-		return fmt.Sprintf("%08X", le.Uint32(b[:]))
+		return b
 	}
 	if len(raw) == 4 {
 		b[10], b[11] = 0xff, 0xff
 		copy(b[12:], raw)
 	} else {
 		copy(b[:], raw)
+	}
+	return b
+}
+
+// procfs displays each 32-bit address word in native byte order.
+func procIP(a tcpip.FullAddress, family int) string {
+	b := inetIP(a, family)
+	if family == afInet {
+		return fmt.Sprintf("%08X", le.Uint32(b[:]))
 	}
 	return fmt.Sprintf("%08X%08X%08X%08X", le.Uint32(b[:]), le.Uint32(b[4:]), le.Uint32(b[8:]), le.Uint32(b[12:]))
 }

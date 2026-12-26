@@ -2,6 +2,7 @@ package linux
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,17 +13,26 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
 const (
-	nlmsgDone   = 3
-	rtmNewLink  = 16
-	rtmGetLink  = 18
-	rtmNewAddr  = 20
-	rtmGetAddr  = 22
-	rtmNewRoute = 24
-	rtmGetRoute = 26
+	nlmsgDone        = 3
+	netlinkSockDiag  = 4
+	sockDiagByFamily = 20
+	rtmNewLink       = 16
+	rtmGetLink       = 18
+	rtmNewAddr       = 20
+	rtmGetAddr       = 22
+	rtmNewRoute      = 24
+	rtmGetRoute      = 26
 )
+
+type netlinkPort struct {
+	protocol int
+	id       uint32
+}
 
 func netlinkAddr(port uint32) []byte {
 	b := make([]byte, 12)
@@ -32,20 +42,21 @@ func netlinkAddr(port uint32) []byte {
 }
 
 func (t *task) bindNetlink(s *socket, port uint32) int64 {
+	key := netlinkPort{s.protocol, port}
 	if port == 0 {
-		port = uint32(t.Group)
-		if port == 0 {
-			port = uint32(t.ID)
+		key.id = uint32(t.Group)
+		if key.id == 0 {
+			key.id = uint32(t.ID)
 		}
-		for t.netlink[port] != nil {
-			port++
+		for t.netlink[key] != nil {
+			key.id++
 		}
-	} else if t.netlink[port] != nil {
+	} else if t.netlink[key] != nil {
 		return -98
 	}
-	t.netlink[port] = s
-	s.local = netlinkAddr(port)
-	s.release = func() { delete(t.netlink, port) }
+	t.netlink[key] = s
+	s.local = netlinkAddr(key.id)
+	s.release = func() { delete(t.netlink, key) }
 	return 0
 }
 
@@ -198,8 +209,6 @@ func (t *task) interfaceList(ptr uint64, nics map[tcpip.NICID]stack.NICInfo) int
 	return 0
 }
 
-// NETLINK_ROUTE interface dumps for getifaddrs. Both rtgenmsg and the
-// full ifinfomsg/ifaddrmsg start with a one-byte address family.
 func (t *task) sendNetlink(s *socket, req, dest []byte) int64 {
 	if len(req) < 17 || le.Uint32(req) < 17 || int(le.Uint32(req)) > len(req) {
 		return -22
@@ -207,15 +216,18 @@ func (t *task) sendNetlink(s *socket, req, dest []byte) int64 {
 	kind := le.Uint16(req[4:])
 	flags := le.Uint16(req[6:])
 	dump := flags&0x300 == 0x300
-	if flags&1 == 0 || kind != rtmGetRoute && (!dump || kind != rtmGetLink && kind != rtmGetAddr) {
+	if flags&1 == 0 {
+		return -95
+	}
+	if s.protocol == netlinkSockDiag {
+		if !dump || kind != sockDiagByFamily {
+			return -95
+		}
+	} else if kind != rtmGetRoute && (!dump || kind != rtmGetLink && kind != rtmGetAddr) {
 		return -95
 	}
 	if err := t.connectNetlink(s, dest); err != 0 {
 		return err
-	}
-	g, err := t.internet()
-	if err != nil {
-		return -100
 	}
 	reply := func(kind uint16, b []byte) {
 		le.PutUint32(b, uint32(len(b)))
@@ -226,6 +238,14 @@ func (t *task) sendNetlink(s *socket, req, dest []byte) int64 {
 		copy(b[8:12], req[8:12])
 		copy(b[12:16], s.local[4:8])
 		s.messages = append(s.messages, message{data: b, from: netlinkAddr(0)})
+		t.signalSocket(s)
+	}
+	if s.protocol == netlinkSockDiag {
+		return t.inetDiag(req, reply)
+	}
+	g, err := t.internet()
+	if err != nil {
+		return -100
 	}
 	nics := g.NICInfo()
 	if kind == rtmGetRoute {
@@ -274,6 +294,64 @@ func (t *task) sendNetlink(s *socket, req, dest []byte) int64 {
 			}
 			reply(rtmNewAddr, b)
 		}
+	}
+	reply(nlmsgDone, make([]byte, 20))
+	return int64(len(req))
+}
+
+func (t *task) inetDiag(req []byte, reply func(uint16, []byte)) int64 {
+	// nlmsghdr followed by inet_diag_req_v2.
+	if len(req) < 72 || int(le.Uint32(req)) != len(req) {
+		return -22
+	}
+	family, protocol := int(req[16]), int(req[17])
+	if family != afInet && family != afInet6 || protocol != int(tcp.ProtocolNumber) && protocol != int(udp.ProtocolNumber) {
+		return -95
+	}
+	states := le.Uint32(req[20:])
+	sport, dport := binary.BigEndian.Uint16(req[24:]), binary.BigEndian.Uint16(req[26:])
+	if [36]byte(req[28:64]) != [36]byte{} {
+		return -95
+	}
+	// ss emits a single INET_DIAG_BC_S_COND with an unspecified address
+	// for "sport = N". Reject other programs before emitting any rows so
+	// callers can fall back to /proc/net without an unfiltered result.
+	// Only family and prefixlen precede the padding at attr[10:12].
+	if attr := req[72:]; len(attr) != 0 {
+		if len(attr) != 20 || le.Uint16(attr) != 20 || le.Uint16(attr[2:]) != 1 ||
+			attr[4] != 7 || attr[5] != 16 || le.Uint16(attr[6:]) != 20 ||
+			le.Uint16(attr[8:]) != 0 || le.Uint32(attr[16:]) != 0 || sport != 0 {
+			return -95
+		}
+		port := le.Uint32(attr[12:])
+		if port == 0 || port > 65535 {
+			return -95
+		}
+		sport = uint16(port)
+	}
+	for _, f := range t.socketFiles(family, protocol) {
+		s := f.sock
+		local, peer, state, tx, rx := s.inetInfo()
+		if local.Port == 0 || states&(1<<state) == 0 ||
+			sport != 0 && local.Port != sport || dport != 0 && peer.Port != dport {
+			continue
+		}
+		if state == tcp.StateListen {
+			tx = s.backlog
+		}
+		b := make([]byte, 16+72) // inet_diag_msg
+		b[16], b[17] = byte(family), byte(state)
+		binary.BigEndian.PutUint16(b[20:], local.Port)
+		binary.BigEndian.PutUint16(b[22:], peer.Port)
+		src, dst := inetIP(local, family), inetIP(peer, family)
+		copy(b[24:40], src[:])
+		copy(b[40:56], dst[:])
+		le.PutUint64(b[60:], s.inode)
+		le.PutUint32(b[72:], uint32(rx))
+		le.PutUint32(b[76:], uint32(tx))
+		le.PutUint32(b[80:], s.uid)
+		le.PutUint32(b[84:], uint32(s.inode))
+		reply(sockDiagByFamily, b)
 	}
 	reply(nlmsgDone, make([]byte, 20))
 	return int64(len(req))

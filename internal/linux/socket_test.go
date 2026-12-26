@@ -58,6 +58,78 @@ func socketOp(t *testing.T, p *task, num uint64, args ...uint64) uint64 {
 	}
 }
 
+func asyncSocketTask(t *testing.T) *task {
+	p := socketTask(t, nil)
+	p.Group, p.tasks[p.ID] = p.ID, p
+	t.Cleanup(func() {
+		p.mu.Lock()
+		delete(p.tasks, p.ID)
+		p.mu.Unlock()
+	})
+	return p
+}
+
+func TestSocketAsyncOwner(t *testing.T) {
+	p := asyncSocketTask(t)
+	socketOp(t, p, 199, afUnix, sockStream, 0, 0x1100)
+	checkCall(t, p, 2, 23, 0)
+	checkCall(t, p, -14, 29, 0, 0x5452, 0x9000)
+	p.Put32(0x1200, 1)
+	checkCall(t, p, 0, 29, 0, 0x5421, 0x1200)
+	checkCall(t, p, 0, 29, 2, 0x5452, 0x1200)
+	checkCall(t, p, 2|nonblock|0x2000, 25, 0, 3)
+	checkCall(t, p, -3, 25, 0, 8, 12345)
+	checkCall(t, p, 0, 25, 0, 8, uint64(p.ID))
+	checkCall(t, p, int64(p.ID), 25, 2, 9)
+	checkCall(t, p, 1, 64, 1, 0x1200, 1)
+	if p.Pending != 1<<(29-1) {
+		t.Fatalf("SIGIO pending mask = %x", p.Pending)
+	}
+	p.dequeueSignal(29)
+	checkCall(t, p, 0, 25, 2, 4, nonblock)
+	checkCall(t, p, 2|nonblock, 25, 0, 3)
+	checkCall(t, p, 1, 64, 1, 0x1200, 1)
+	if p.Pending != 0 {
+		t.Fatal("received SIGIO after disabling O_ASYNC")
+	}
+	checkCall(t, p, -22, 25, 0, 8, 1<<31)
+	checkCall(t, p, -3, 25, 0, 8, uint64(1<<32-12345))
+	checkCall(t, p, 0, 25, 0, 8, uint64(-p.pgid()))
+	checkCall(t, p, -int64(p.pgid()), 25, 2, 9)
+	checkCall(t, p, 0, 25, 0, 4, asyncIO)
+	checkCall(t, p, 2|asyncIO, 25, 2, 3)
+	checkCall(t, p, 1, 64, 1, 0x1200, 1)
+	if p.Pending != 1<<(29-1) {
+		t.Fatal("missing process group SIGIO")
+	}
+	p.Put32(0x1200, 0)
+	checkCall(t, p, 0, 29, 2, 0x5452, 0x1200)
+	checkCall(t, p, 2, 25, 0, 3)
+}
+
+func TestSocketAsyncUDP(t *testing.T) {
+	p := asyncSocketTask(t)
+	fd := socketOp(t, p, 198, afInet, sockDgram, 0)
+	addr := []byte{afInet, 0, 0x12, 0x34, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}
+	p.Write(0x1100, addr)
+	socketOp(t, p, 200, fd, 0x1100, 16)
+	checkCall(t, p, 0, 25, fd, 8, uint64(p.ID))
+	checkCall(t, p, 0, 25, fd, 4, asyncIO)
+	peer := socketOp(t, p, 198, afInet, sockDgram, 0)
+	socketOp(t, p, 206, peer, 0x1200, 1, 0, 0x1100, 16)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		pending := p.Pending
+		p.mu.Unlock()
+		if pending == 1<<(29-1) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("missing loopback datagram SIGIO")
+}
+
 func TestUnixSCMRights(t *testing.T) {
 	p := socketTask(t, nil)
 	socketOp(t, p, 199, afUnix, sockStream, 0, 0x1100)
@@ -105,14 +177,19 @@ func TestUnixSCMRights(t *testing.T) {
 }
 
 func TestUnixConnect(t *testing.T) {
-	p := socketTask(t, nil)
+	p := asyncSocketTask(t)
 	name := append([]byte{afUnix, 0}, []byte("/tmp/guest.sock\x00")...)
 	p.Write(0x1100, name)
 	l := socketOp(t, p, 198, afUnix, sockStream, 0)
 	socketOp(t, p, 200, l, 0x1100, uint64(len(name)))
 	socketOp(t, p, 201, l, 1)
+	checkCall(t, p, 0, 25, l, 8, uint64(p.ID))
+	checkCall(t, p, 0, 25, l, 4, asyncIO)
 	a := socketOp(t, p, 198, afUnix, sockStream, 0)
 	socketOp(t, p, 203, a, 0x1100, 110) // sockaddr_un with trailing padding
+	if p.Pending != 1<<(29-1) {
+		t.Fatal("missing listener SIGIO")
+	}
 	b := socketOp(t, p, 242, l, 0, 0, nonblock|cloexec)
 	if got := p.socketIO(p.fds[int(b)], 0x1200, 1, false); got != -11 || !p.clo[int(b)] {
 		t.Fatalf("accept4: %d", got)

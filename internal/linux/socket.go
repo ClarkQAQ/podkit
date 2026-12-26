@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ClarkQAQ/podkit/network"
@@ -32,7 +33,7 @@ type sockets struct {
 	netstack   *network.Guest
 	publishing sync.WaitGroup
 	unix       map[string]*socket
-	netlink    map[uint32]*socket
+	netlink    map[netlinkPort]*socket
 	vsock      map[uint32]*socket
 	hosts      map[uint32]*vsListener
 }
@@ -48,6 +49,7 @@ const (
 	sockRaw       = 3
 	sockSeqPacket = 5
 	nonblock      = 0x800
+	asyncIO       = 0x2000
 	cloexec       = 0x80000
 	msgPeek       = 2
 	msgTrunc      = 32
@@ -64,11 +66,16 @@ type message struct {
 }
 
 type socket struct {
+	owner                                  int
+	async                                  bool
+	queue                                  *waiter.Queue
+	notify                                 *waiter.Entry
 	landlock                               landlockDomain
 	inode                                  uint64
 	family, kind, protocol                 int
 	ep                                     tcpip.Endpoint
 	listening, closed, shutRead, shutWrite bool
+	backlog                                int
 	local, remote                          []byte
 	peer                                   *socket
 	pending                                []*socket
@@ -83,7 +90,7 @@ type socket struct {
 
 func (k *Kernel) initSockets() error {
 	k.unix = make(map[string]*socket)
-	k.netlink = make(map[uint32]*socket)
+	k.netlink = make(map[netlinkPort]*socket)
 	k.vsock = make(map[uint32]*socket)
 	k.hosts = make(map[uint32]*vsListener)
 	if k.Network != nil {
@@ -267,10 +274,11 @@ func (t *task) newSocket(family, kind, proto int) (*socket, int64) {
 			return nil, -100
 		}
 		var e tcpip.Error
+		s.queue = new(waiter.Queue)
 		if s.kind == sockRaw {
-			s.ep, e = g.NewRawEndpoint(transport, netProto, new(waiter.Queue), true)
+			s.ep, e = g.NewRawEndpoint(transport, netProto, s.queue, true)
 		} else {
-			s.ep, e = g.NewEndpoint(transport, netProto, new(waiter.Queue))
+			s.ep, e = g.NewEndpoint(transport, netProto, s.queue)
 		}
 		if e != nil {
 			return nil, socketError(e)
@@ -279,7 +287,7 @@ func (t *task) newSocket(family, kind, proto int) (*socket, int64) {
 		if s.kind != sockRaw && s.kind != sockDgram {
 			return nil, -94
 		}
-		if proto != 0 { // NETLINK_ROUTE
+		if proto != 0 && proto != netlinkSockDiag {
 			return nil, -93
 		}
 	case afUnix:
@@ -311,6 +319,7 @@ func (s *socket) close() {
 		return
 	}
 	s.closed = true
+	s.stopAsync()
 	if s.ep != nil {
 		s.ep.Close()
 	}
@@ -652,6 +661,7 @@ func (t *task) connectSocket(f *file, b []byte) int64 {
 	s.peer = conn
 	s.remote = listener.local
 	listener.pending = append(listener.pending, conn)
+	t.signalSocket(listener)
 	return 0
 }
 
@@ -712,14 +722,14 @@ func (t *task) acceptSocket(f *file, addr, size, flags uint64) int64 {
 	}
 	var conn *socket
 	if s.ep != nil {
-		ep, _, err := s.ep.Accept(nil)
+		ep, queue, err := s.ep.Accept(nil)
 		if err != nil {
 			if socketError(err) == -11 {
 				return t.sockWait(f, 0, false)
 			}
 			return socketError(err)
 		}
-		conn = &socket{family: s.family, kind: s.kind, protocol: s.protocol, ep: ep, timeout: s.timeout, options: maps.Clone(s.options), uid: t.UID, gid: t.GID, pid: t.ID}
+		conn = &socket{family: s.family, kind: s.kind, protocol: s.protocol, ep: ep, queue: queue, timeout: s.timeout, options: maps.Clone(s.options), uid: t.UID, gid: t.GID, pid: t.ID}
 	} else {
 		if len(s.pending) == 0 {
 			return t.sockWait(f, 0, false)
@@ -791,6 +801,7 @@ func (t *task) socketcall(num uint64, args [6]uint64) int64 {
 			if err := s.ep.Listen(int(b)); err != nil {
 				return socketError(err)
 			}
+			s.backlog = int(b)
 		} else if len(s.local) == 0 {
 			return -22
 		}
@@ -929,6 +940,88 @@ func (t *task) socketBuffer(f *file, addr, size, flags, ptr, length uint64, writ
 	return n
 }
 
+func (s *socket) stopAsync() {
+	s.async = false
+	if s.notify != nil {
+		s.queue.EventUnregister(s.notify)
+		s.notify = nil
+	}
+}
+
+func (k *Kernel) setSocketAsync(s *socket, enabled bool) {
+	if s.async == enabled {
+		return
+	}
+	if !enabled {
+		s.stopAsync()
+		return
+	}
+	s.async = true
+	if s.queue == nil {
+		return
+	}
+	// The netstack calls us under a queue lock. Coalesce SIGIOs and deliver
+	// outside the callback to avoid inverting the scheduler lock order.
+	var pending atomic.Bool
+	entry := new(waiter.Entry)
+	*entry = waiter.NewFunctionEntry(waiter.ReadableEvents|waiter.EventErr|waiter.EventHUp, func(waiter.EventMask) {
+		if pending.Swap(true) {
+			return
+		}
+		go func() {
+			k.mu.Lock()
+			defer k.mu.Unlock()
+			pending.Store(false)
+			if s.notify == entry {
+				k.signalSocket(s)
+			}
+		}()
+	})
+	s.notify = entry
+	s.queue.EventRegister(entry)
+}
+
+func (k *Kernel) signalSocket(s *socket) {
+	if !s.async || s.owner == 0 {
+		return
+	}
+	const sigIO = 29
+	if s.owner > 0 {
+		if p := k.tasks[s.owner]; p != nil && !p.Exited {
+			p.signalTarget(sigIO).signal(sigIO)
+		}
+		return
+	}
+	for _, p := range k.tasks {
+		if p.ID == p.Group && !p.Exited && p.pgid() == -s.owner {
+			p.signalTarget(sigIO).signal(sigIO)
+		}
+	}
+}
+
+func (t *task) setSocketOwner(s *socket, owner int) int64 {
+	if owner == -1<<31 {
+		return -22
+	}
+	if owner > 0 && t.tasks[owner] == nil {
+		return -3
+	}
+	if owner < 0 {
+		found := false
+		for _, p := range t.tasks {
+			if p.pgid() == -owner {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return -3
+		}
+	}
+	s.owner = owner
+	return 0
+}
+
 func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64 {
 	defer t.finishSocketIO(f)
 	s := f.sock
@@ -987,6 +1080,7 @@ func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64
 		}
 		msg.from = s.local
 		peer.messages = append(peer.messages, msg)
+		t.signalSocket(peer)
 	}
 	return int64(len(msg.data))
 }
@@ -1415,6 +1509,7 @@ func (k *Kernel) DialVsock(ctx context.Context, port uint32) (net.Conn, error) {
 	le.PutUint32(remote[8:], 2)
 	s := &socket{family: afVsock, kind: sockStream, local: l.local, remote: remote}
 	l.pending = append(l.pending, s)
+	k.signalSocket(l)
 	return s.pipe(), nil
 }
 

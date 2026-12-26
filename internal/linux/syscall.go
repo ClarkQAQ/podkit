@@ -100,10 +100,14 @@ func (t *task) ioctl(f *file, req, ptr uint64) int64 {
 	if f.sock != nil && req >= 0x8910 && req <= 0x8970 {
 		return t.interfaceIoctl(req, ptr)
 	}
-	if req == 0x5421 { // FIONBIO changes the shared open file description.
+	if req == 0x5421 || req == 0x5452 && f.sock != nil { // FIONBIO, FIOASYNC
 		var value [4]byte
 		if !t.Read(ptr, value[:]) {
 			return -14
+		}
+		if req == 0x5452 {
+			t.setSocketAsync(f.sock, le.Uint32(value[:]) != 0)
+			return 0
 		}
 		f.flags &^= nonblock
 		if le.Uint32(value[:]) != 0 {
@@ -691,16 +695,31 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			t.clo[fd] = c&1 != 0
 			return 0
 		case 3:
-			return int64(f.flags &^ 0x80000)
+			flags := f.flags &^ cloexec
+			if f.sock != nil && f.sock.async {
+				flags |= asyncIO
+			}
+			return int64(flags)
 		case 4:
 			if f.flags&0x200000 != 0 {
 				return -9
+			}
+			if f.sock != nil {
+				t.setSocketAsync(f.sock, c&asyncIO != 0)
 			}
 			const mutable = 0x400 | nonblock | 0x10000 | 0x40000 // APPEND, NONBLOCK, DIRECT, NOATIME
 			f.flags = f.flags&^mutable | int(c)&mutable
 			return 0
 		case 5, 6, 7, 36, 37, 38:
 			return t.recordLock(f, b, c)
+		case 8, 9: // F_SETOWN, F_GETOWN
+			if f.sock == nil {
+				return -22
+			}
+			if b == 8 {
+				return t.setSocketOwner(f.sock, int(int32(c)))
+			}
+			return int64(f.sock.owner)
 		}
 		return -22
 	case 262:
