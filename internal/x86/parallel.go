@@ -20,6 +20,10 @@ func (c *CPU) StepParallel(m Memory) error {
 	if i.Op == x.SYSCALL {
 		return ErrSyscall
 	}
+	switch i.Op {
+	case writePKRU, x.XSAVE, x.XSAVE64, x.XRSTOR, x.XRSTOR64:
+		return errSerial
+	}
 	if i.Op == x.XCHG && i.MemBytes != 0 {
 		return errSerial
 	}

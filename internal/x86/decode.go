@@ -92,7 +92,16 @@ func (d *decoded) withDisplacement(raw [15]byte) *decoded {
 	return nil
 }
 
+// x86asm does not yet name the two protection-key instructions.
+const (
+	readPKRU x.Op = 0x10000 + iota
+	writePKRU
+)
+
 func decode(src []byte) (x.Inst, error) {
+	if len(src) >= 3 && src[0] == 0x0f && src[1] == 1 && src[2]&0xfe == 0xee {
+		return x.Inst{Op: readPKRU + x.Op(src[2]&1), Len: 3, Mode: 64, AddrSize: 64}, nil
+	}
 	// With CET disabled, ENDBR and register-form RDSSPD/RDSSPQ are NOPs.
 	// In particular, RDSSP leaves the entire destination register unchanged.
 	if len(src) >= 4 && src[0] == 0xf3 {

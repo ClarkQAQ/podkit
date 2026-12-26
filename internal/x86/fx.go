@@ -22,15 +22,23 @@ func (c *CPU) RestoreFX(b []byte) bool {
 	if len(b) < 512 || le.Uint32(b[24:])>>16 != 0 {
 		return false
 	}
-	c.FCW, c.FSW, c.FTW = le.Uint16(b), le.Uint16(b[2:]), b[4]
+	c.restoreX87(b)
 	c.MXCSR = le.Uint32(b[24:])
+	c.restoreXMM(b)
+	return true
+}
+
+func (c *CPU) restoreX87(b []byte) {
+	c.FCW, c.FSW, c.FTW = le.Uint16(b), le.Uint16(b[2:]), b[4]
 	for j := range c.ST {
 		copy(c.ST[(int(c.FSW>>11)+j)&7][:], b[32+16*j:])
 	}
+}
+
+func (c *CPU) restoreXMM(b []byte) {
 	for j := range c.XMM {
 		copy(c.XMM[j][:], b[160+16*j:])
 	}
-	return true
 }
 
 func (s *instruction) fenv() {

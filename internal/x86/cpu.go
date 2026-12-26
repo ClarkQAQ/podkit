@@ -9,6 +9,7 @@ import (
 )
 
 var (
+	ErrProtection = errors.New("x86: general protection fault")
 	ErrSyscall    = errors.New("x86: syscall")
 	ErrFault      = errors.New("x86: memory fault")
 	ErrIllegal    = errors.New("x86: illegal instruction")
@@ -31,6 +32,7 @@ type CPU struct {
 	FCW, FSW            uint16
 	ST                  [8][10]byte
 	FTW                 uint8
+	PKRU                uint32
 	TSC                 uint64
 	scratch             [16]byte
 }
@@ -119,6 +121,25 @@ func (c *CPU) Execute(i *x.Inst, m Memory) error {
 		s.putReg(x.AH, c.RFLAGS&0xd5|2)
 	case x.SAHF:
 		c.RFLAGS = c.RFLAGS&^0xd5 | c.R[ax]>>8&0xd5
+	case readPKRU:
+		if uint32(c.R[cx]) != 0 {
+			return ErrProtection
+		}
+		c.R[ax], c.R[dx] = uint64(c.PKRU), 0
+	case writePKRU:
+		if uint32(c.R[cx]) != 0 || uint32(c.R[dx]) != 0 {
+			return ErrProtection
+		}
+		c.setPKRU(m, uint32(c.R[ax]))
+	case x.XGETBV:
+		if uint32(c.R[cx]) != 0 {
+			return ErrProtection
+		}
+		c.R[ax], c.R[dx] = XStateMask, 0
+	case x.XSETBV:
+		return ErrProtection
+	case x.XSAVE, x.XSAVE64, x.XRSTOR, x.XRSTOR64:
+		s.xstate()
 	case x.CPUID:
 		c.cpuid()
 	case x.RDTSC, x.RDTSCP:

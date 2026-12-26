@@ -141,11 +141,22 @@ func (c *CPU) cpuid() {
 	var a, b, d, e uint64
 	switch uint32(c.R[ax]) {
 	case 0:
-		a, b, d, e = 7, 0x756e6547, 0x49656e69, 0x6c65746e // GenuineIntel
+		a, b, d, e = 13, 0x756e6547, 0x49656e69, 0x6c65746e // GenuineIntel
 	case 1:
 		a, b = 0x000006a0, 8<<8|1<<16
 		d = 1<<0 | 1<<4 | 1<<8 | 1<<15 | 1<<19 | 1<<23 | 1<<24 | 1<<25 | 1<<26
-		e = 1<<13 | 1<<23 // CMPXCHG16B, POPCNT
+		e = 1<<13 | 1<<23 | 1<<26 | 1<<27 // CMPXCHG16B, POPCNT, XSAVE, OSXSAVE
+	case 7:
+		if uint32(c.R[cx]) == 0 {
+			e = 1<<3 | 1<<4 // PKU, OSPKE
+		}
+	case 13:
+		switch uint32(c.R[cx]) {
+		case 0:
+			a, b, e = XStateMask, XStateSize, XStateSize
+		case 9:
+			a, b = 8, pkruOffset
+		}
 	case 0x80000000:
 		a = 0x80000008
 	case 0x80000001:
