@@ -1,6 +1,8 @@
 package linux
 
 const (
+	capSetGID    = 6
+	capSetUID    = 7
 	capSysModule = 16
 	capSysRawIO  = 17
 	capSysAdmin  = 21

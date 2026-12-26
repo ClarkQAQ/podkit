@@ -15,6 +15,16 @@ import (
 	"github.com/ClarkQAQ/podkit/storage"
 )
 
+func TestImageUserSwitch(t *testing.T) {
+	home := t.TempDir()
+	ref := cacheAlpine(t, home, `{"os":"linux","architecture":"arm64"}`)
+	const status = "^CapEff:|^NoNewPrivs:"
+	checkCLI(t, home, 0, "65534\n65534\nCapEff:\t0000000000000000\nNoNewPrivs:\t1\n", "run", "--home", ".", "--pull", "never", "--network", "off",
+		ref, "su", "-s", "/bin/sh", "nobody", "-c", "id -u; id -g; grep -E '"+status+"' /proc/self/status")
+	checkCLI(t, home, 0, "CapEff:\t0000000000000000\nNoNewPrivs:\t0\n", "run", "--home", ".", "--pull", "never", "--network", "off",
+		"--user", "nobody", ref, "grep", "-E", status, "/proc/self/status")
+}
+
 func TestStartExistingContainer(t *testing.T) {
 	cwd := t.TempDir()
 	home := storage.Home(filepath.Join(cwd, "state"))

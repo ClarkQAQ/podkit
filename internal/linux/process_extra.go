@@ -3,6 +3,7 @@ package linux
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -340,6 +341,10 @@ func (t *task) processVM(write bool, args [6]uint64) int64 {
 }
 
 func (t *task) groups(set bool, count, ptr uint64) int64 {
+	if set && !t.hasCapability(capSetGID) {
+		return -1
+	}
+	count = uint64(uint32(count))
 	if int32(count) < 0 || set && count > 65536 {
 		return -22
 	}
@@ -351,7 +356,11 @@ func (t *task) groups(set bool, count, ptr uint64) int64 {
 		groups := make([]uint32, count)
 		for i := range groups {
 			groups[i] = le.Uint32(data[4*i:])
+			if groups[i] == ^uint32(0) {
+				return -22
+			}
 		}
+		slices.Sort(groups)
 		t.Groups = groups
 		return 0
 	}

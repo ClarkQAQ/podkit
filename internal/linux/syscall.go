@@ -1341,45 +1341,16 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		target.Nice = min(19, max(-20, int32(c)))
 		t.updatePI()
 		return 0
-	case 143, 144:
-		t.GID = uint32(a)
-		return 0
-	case 145, 146:
-		t.UID = uint32(a)
-		return 0
-	case 147, 149:
-		if int32(b) >= 0 {
-			if num == 147 {
-				t.UID = uint32(b)
-			} else {
-				t.GID = uint32(b)
-			}
-		}
-		return 0
+	case 143, 144, 145, 146, 147, 149, 151, 152:
+		return t.setIDs(num, uint32(a), uint32(b), uint32(c))
 	case 148, 150:
-		id := t.UID
-		if num == 150 {
-			id = t.GID
-		}
-		if !t.Put32(a, id) || !t.Put32(b, id) || !t.Put32(c, id) {
+		ids := t.ids(num == 150)
+		if !t.Put32(a, ids.Real) || !t.Put32(b, ids.Effective) || !t.Put32(c, ids.Saved) {
 			return -14
 		}
 		return 0
 	case 153:
 		return t.times(a)
-	case 151, 152:
-		p, id := &t.FSUID, t.UID
-		if num == 152 {
-			p, id = &t.FSGID, t.GID
-		}
-		if *p != nil {
-			id = **p
-		}
-		if uint32(a) != 0xffffffff {
-			v := uint32(a)
-			*p = &v
-		}
-		return int64(id)
 	case 154, 155, 156, 157:
 		return t.processGroup(num, int(int32(a)), int(int32(b)))
 	case 158, 159:
@@ -1500,9 +1471,13 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		return int64(t.Group)
 	case 173:
 		return int64(t.Parent)
-	case 174, 175:
+	case 174:
+		return int64(t.ids(false).Real)
+	case 175:
 		return int64(t.UID)
-	case 176, 177:
+	case 176:
+		return int64(t.ids(true).Real)
+	case 177:
 		return int64(t.GID)
 	case 178:
 		return int64(t.ID)

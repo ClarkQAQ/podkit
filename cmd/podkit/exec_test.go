@@ -51,6 +51,8 @@ func TestExecCommand(t *testing.T) {
 			t.Fatalf("exec %q: %v, %v; stdout %.100q, stderr %.100q", args, cmd.ProcessState, err, stdout.String(), stderr.String())
 		}
 	}
+	run(0, "", "CapEff:\t0000000000000000\n", "", "dev", "grep", "^CapEff:", "/proc/self/status")
+	run(0, "", "CapEff:\t00000000000000c0\n", "", "-u", "0", "dev", "grep", "^CapEff:", "/proc/self/status")
 	payload := strings.Repeat("\x00\xff字\n", 20000)
 	run(7, payload, "abc=d value / 22:33\n"+payload, "diagnostic\n", "-i", "-w", "/", "-u", "22:33", "-e", "FIRST=abc=d", "dev", "sh", "-ec",
 		`test -e /proc/1/stat; echo "$FIRST $SECOND $PWD $(id -u):$(id -g)"; cat >/tmp/file; cat /tmp/file; echo diagnostic >&2; exit 7`)

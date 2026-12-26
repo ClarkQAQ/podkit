@@ -303,7 +303,9 @@ func (e procEntry) stats(comm string) []byte {
 			}
 		}
 		b := fmt.Appendf(nil, "Name:\t%s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n", comm, e.Umask, state, e.tgid(), e.ID, parent, tracer)
-		b = fmt.Appendf(b, "Uid:\t%[1]d\t%[1]d\t%[1]d\t%[1]d\nGid:\t%[2]d\t%[2]d\t%[2]d\t%[2]d\n", e.UID, e.GID)
+		user, group := e.ids(false), e.ids(true)
+		b = fmt.Appendf(b, "Uid:\t%d\t%d\t%d\t%d\n", user.Real, user.Effective, user.Saved, user.FS)
+		b = fmt.Appendf(b, "Gid:\t%d\t%d\t%d\t%d\n", group.Real, group.Effective, group.Saved, group.FS)
 		b = fmt.Appendf(b, "VmSize:\t%d kB\nVmRSS:\t%d kB\nVmData:\t%d kB\nVmExe:\t%d kB\nVmSwap:\t0 kB\n", size*kb, resident*kb, data*kb, text*kb)
 		if e.Space != nil {
 			b = fmt.Appendf(b, "VmLck:\t%d kB\n", len(e.Locked)*kb)
@@ -322,8 +324,13 @@ func (e procEntry) stats(comm string) []byte {
 		b = fmt.Appendf(b, "SigIgn:\t%016x\nSigCgt:\t%016x\n", ignored, caught)
 		for _, set := range []string{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"} {
 			var value uint64
-			if set == "CapEff" {
-				value = guestEffectiveCaps
+			switch set {
+			case "CapEff":
+				value = e.EffectiveCaps
+			case "CapPrm":
+				value = e.PermittedCaps
+			case "CapBnd":
+				value = e.Cmd.Capabilities
 			}
 			b = fmt.Appendf(b, "%s:\t%016x\n", set, value)
 		}

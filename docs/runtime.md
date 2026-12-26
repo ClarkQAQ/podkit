@@ -123,7 +123,12 @@ guest release `7.3.0`. This identifies the compatibility layer. Use the
 which syscall numbers have handlers. Use the [ABI probes](../tools/abi/README.md)
 to compare observed return values and errors against native Linux.
 
-- Guest tasks have no effective capabilities. Module loading, swapping,
+- Root commands in CLI image containers receive `CAP_SETUID` and `CAP_SETGID`
+  so package managers can switch to a service account. They start with
+  `no_new_privs` set so download helpers can apply Landlock rules before
+  switching users. Other users, raw rootfs runs and SDK commands start with
+  empty capability sets by default.
+  Module loading, swapping,
   kernel replacement and reboot follow the guest permission checks.
 - Seccomp runs classic BPF filters against the guest's original syscall
   number and arguments. BPF maps are guest objects. Loading eBPF programs

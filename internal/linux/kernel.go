@@ -94,6 +94,8 @@ type Kernel struct {
 }
 type Stats struct{ Native, Interpreted, Blocks, Compiled, CompileNanos uint64 }
 type Command struct {
+	Capabilities              uint64 // Initial guest capability sets. No host capabilities are changed.
+	NoNewPrivs                bool   // Initial guest PR_SET_NO_NEW_PRIVS state.
 	Path                      string
 	Args                      []string
 	Env                       map[string]string
@@ -166,6 +168,7 @@ type taskState struct {
 	Limits                                        map[uint64][2]uint64
 	IOPriority                                    int
 	Personality                                   uint32
+	UserIDs, GroupIDs                             *savedIDs
 	FSUID, FSGID                                  *uint32
 	Groups                                        []uint32
 	Terminal                                      *terminal
@@ -188,34 +191,35 @@ type taskState struct {
 	FileGroup                                     int
 	VForkChild                                    int
 	arm64.CPU
-	X86               *x86.CPU
-	X86Call           uint64
-	X86Trace          *x86TraceCall
-	ID, Parent, Group int
-	StartedTicks      uint64
-	CPUTime           time.Duration
-	ExitedCPU         time.Duration
-	Dir, Exe          string
-	Args, Env         []string
-	UID, GID          uint32
-	Nice              int32
-	Policy            uint32
-	Affinity          []byte
-	NoNewPrivs        bool
-	SeccompMode       uint8
-	SeccompFilters    []seccompFilter
-	SeccompWait       *seccompNotification
-	KeepCaps          bool
-	Comm              [16]byte
-	Cmd               Command
-	Mask              uint64
-	Actions           [65][4]uint64
-	ClearTID          uint64
-	Umask             uint32
-	ExitCode, Signal  int
-	Exited, Stopped   bool
-	Until             time.Time
-	LDT               []byte
+	X86                          *x86.CPU
+	X86Call                      uint64
+	X86Trace                     *x86TraceCall
+	ID, Parent, Group            int
+	StartedTicks                 uint64
+	CPUTime                      time.Duration
+	ExitedCPU                    time.Duration
+	Dir, Exe                     string
+	Args, Env                    []string
+	UID, GID                     uint32
+	Nice                         int32
+	Policy                       uint32
+	Affinity                     []byte
+	EffectiveCaps, PermittedCaps uint64
+	NoNewPrivs                   bool
+	SeccompMode                  uint8
+	SeccompFilters               []seccompFilter
+	SeccompWait                  *seccompNotification
+	KeepCaps                     bool
+	Comm                         [16]byte
+	Cmd                          Command
+	Mask                         uint64
+	Actions                      [65][4]uint64
+	ClearTID                     uint64
+	Umask                        uint32
+	ExitCode, Signal             int
+	Exited, Stopped              bool
+	Until                        time.Time
+	LDT                          []byte
 }
 
 type task struct {
@@ -523,6 +527,8 @@ func (k *Kernel) Spawn(ctx context.Context, c Command) (*Process, error) {
 	p := &Process{Stdin: in, Stdout: out, Stderr: stderr, PID: uint32(id), SessionID: c.DetachID, done: make(chan struct{}), kernel: k}
 	t := &task{Kernel: k, ctx: ctx, proc: p, taskState: taskState{ID: id, Group: id, Cmd: c, Dir: c.Dir, UID: uid, GID: gid, Umask: 022}, clo: map[int]bool{}, fds: map[int]*file{
 		0: {refs: 1, input: in, name: "/dev/stdin", tty: c.PTY}, 1: {refs: 1, output: out, flags: 1, name: "/dev/stdout", tty: c.PTY}, 2: {refs: 1, output: stderr, flags: 1, name: "/dev/stderr", tty: c.PTY}}}
+	t.EffectiveCaps, t.PermittedCaps = c.Capabilities, c.Capabilities
+	t.NoNewPrivs = c.NoNewPrivs
 	if c.MergeStderr {
 		t.closefd(2)
 		t.addfd(t.fds[1], 2, false)

@@ -57,6 +57,8 @@ func Echo(ctx context.Context, message string) ([]byte, error) {
 
 `Args` replaces the image's `Cmd` and preserves its `Entrypoint`. Omit `Args` to run the image's default command. The returned `podkit.Command` also carries the image's environment, user and working directory.
 
+For package managers, call `cmd.EnableUserSwitch()` after choosing the guest user and before `vm.Spawn`. For root commands this sets `Command.NoNewPrivs` and adds `CAP_SETUID` and `CAP_SETGID`, matching the CLI's image defaults.
+
 ## Choose an image source
 
 With `oci.Open`, leave `Config.Image`, `RootFS` and `Restore` unset. For more control, call `podkit.Open` with one of those fields.

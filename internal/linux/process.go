@@ -1,14 +1,11 @@
 package linux
 
-// Guest credentials have no effective capabilities, including for UID 0.
-const guestEffectiveCaps uint64 = 0
-
 func (t *task) hasCapability(capability int) bool {
-	return guestEffectiveCaps&(uint64(1)<<uint(capability)) != 0
+	return t.EffectiveCaps&(uint64(1)<<uint(capability)) != 0
 }
 
-// The guest exposes no Linux capability sets. capget still supports version
-// negotiation and capset can drop an already empty set.
+// Guest tasks start with empty sets unless explicitly launched with capabilities.
+// capset can toggle effective bits within the remaining permitted set.
 func (t *task) capabilities(num, header, data uint64) int64 {
 	const version3 = 0x20080522
 	var h [8]byte
@@ -36,12 +33,18 @@ func (t *task) capabilities(num, header, data uint64) int64 {
 		if pid < 0 {
 			return -22
 		}
-		if pid != 0 && pid != t.ID && t.tasks[pid] == nil {
-			return -3
+		target := t
+		if pid != 0 && pid != t.ID {
+			target = t.tasks[pid]
+			if target == nil {
+				return -3
+			}
 		}
 		var sets [24]byte
-		le.PutUint32(sets[:], uint32(guestEffectiveCaps&0xffffffff))
-		le.PutUint32(sets[12:], uint32(guestEffectiveCaps>>32))
+		le.PutUint32(sets[:], uint32(target.EffectiveCaps))
+		le.PutUint32(sets[4:], uint32(target.PermittedCaps))
+		le.PutUint32(sets[12:], uint32(target.EffectiveCaps>>32))
+		le.PutUint32(sets[16:], uint32(target.PermittedCaps>>32))
 		return t.copyout(data, sets[:size])
 	}
 	if pid != 0 && pid != t.ID {
@@ -51,9 +54,12 @@ func (t *task) capabilities(num, header, data uint64) int64 {
 	if !t.Read(data, caps[:size]) {
 		return -14
 	}
-	if caps != [24]byte{} {
+	effective := uint64(le.Uint32(caps[:])) | uint64(le.Uint32(caps[12:]))<<32
+	permitted := uint64(le.Uint32(caps[4:])) | uint64(le.Uint32(caps[16:]))<<32
+	if effective&^permitted != 0 || permitted&^t.PermittedCaps != 0 || le.Uint32(caps[8:])|le.Uint32(caps[20:]) != 0 {
 		return -1
 	}
+	t.EffectiveCaps, t.PermittedCaps = effective, permitted
 	return 0
 }
 

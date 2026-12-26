@@ -385,6 +385,11 @@ func execute(action string, args []string) (int, error) {
 	if restoreTTY != nil {
 		defer restoreTTY()
 	}
+	// An exec session can select a different user from the entrypoint.
+	base := cmd
+	if imageMode {
+		cmd.EnableUserSwitch()
+	}
 	var p *podkit.Process
 	if attach != "" {
 		p, err = vm.Attach(ctx, attach, cmd.Cols, cmd.Rows, true)
@@ -400,7 +405,7 @@ func execute(action string, args []string) (int, error) {
 		if err := writeJSON(filepath.Join(containerDir, "launch.json"), launch); err != nil {
 			return 1, err
 		}
-		closeSession, err = startSession(ctx, containerDir, vm, p, cmd, published)
+		closeSession, err = startSession(ctx, containerDir, vm, p, base, published)
 		if err != nil {
 			return 1, err
 		}

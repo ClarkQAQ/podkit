@@ -197,6 +197,8 @@ func serveExec(ctx context.Context, conn net.Conn, vm *podkit.VM, base podkit.Co
 	maps.Copy(env, base.Env)
 	maps.Copy(env, cmd.Env)
 	cmd.Env = env
+	cmd.Capabilities = base.Capabilities
+	cmd.EnableUserSwitch()
 	cmd.MergeStderr = cmd.PTY
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
