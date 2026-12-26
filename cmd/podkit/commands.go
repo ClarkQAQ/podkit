@@ -11,6 +11,7 @@ import (
 const usageText = `podkit (--image FILE | --rootfs FILE | --restore FILE) [flags] [--] [PROGRAM [ARG...]]
 podkit build [-f FILE] [-t TAG] [flags] DIRECTORY
 podkit builder prune
+podkit compose [-f FILE] [-p PROJECT] COMMAND [flags] [SERVICE...]
 podkit pull [--pull missing|always|never] IMAGE
 podkit save [-o FILE] IMAGE
 podkit import FILE|- [REPOSITORY[:TAG]]
@@ -84,7 +85,7 @@ func run(args []string) (int, error) {
 		}
 		rest = rest[1:]
 	case "images", "rmi", "inspect", "ps", "rm", "rename", "run", "exec", "logs", "start", "stop", "restart",
-		"pull", "save", "import", "load", "network", "build", "builder":
+		"pull", "save", "import", "load", "network", "build", "builder", "compose":
 	default:
 		return execute("", args)
 	}
@@ -96,6 +97,8 @@ func run(args []string) (int, error) {
 		return buildCommand(rest)
 	case "builder":
 		return builderCommand(rest)
+	case "compose":
+		return composeCommand(rest)
 	case "network":
 		return networkCommand(rest)
 	case "pull", "save", "import", "load":

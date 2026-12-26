@@ -33,6 +33,23 @@ func TestWorkerSettingsFrame(t *testing.T) {
 	}
 }
 
+func TestDetachedProjectOwner(t *testing.T) {
+	f := newComposeFixture(t)
+	f.write(t, "compose.yaml", `services:
+  api:
+    image: ALPINE_REF
+    command: [sleep, "60"]
+    network_mode: none
+`)
+	f.cli(t, 0, "up", "-d")
+	f.cli(t, 0, "stop", "-t", "1")
+	cmd := exec.CommandContext(t.Context(), f.exe, "podkit", "--home", string(f.home), "run", "--network", "off", "--name", "demo-api-1", f.ref, "true")
+	if out, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(out, []byte("project owner")) {
+		t.Fatalf("standalone run replaced Compose launch metadata: %v, %s", err, out)
+	}
+	f.cli(t, 0, "down")
+}
+
 func TestDetachedWorker(t *testing.T) {
 	home := storage.Home(t.TempDir())
 	ref := cacheAlpine(t, string(home), `{"os":"linux","architecture":"arm64","config":{"Cmd":["sleep","60"]}}`)

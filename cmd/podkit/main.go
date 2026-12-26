@@ -244,6 +244,13 @@ func execute(action string, args []string) (int, error) {
 	cfg.MemoryMiB, cfg.CPUs, cfg.Interpret = launch.MemoryMiB, launch.CPUs, launch.Interpret
 	cfg.Hostname = launch.Hostname
 	cfg.Mounts = launch.Mounts
+	if len(launch.Volumes) > 0 {
+		mounts, err := volumeMounts(home, launch.Volumes)
+		if err != nil {
+			return 1, err
+		}
+		cfg.Volumes = mounts
+	}
 	traceOutput := struct{ io.Writer }{os.Stderr}
 	if *trace {
 		cfg.Trace = &traceOutput
@@ -307,6 +314,14 @@ func execute(action string, args []string) (int, error) {
 	var vm *podkit.VM
 	var err error
 	opts.Home, opts.Pull, opts.Args = home, oci.PullPolicy(pull), launch.Args
+	if launch.Project != "" {
+		opts.PinnedDigest = launch.ImageDigest
+		opts.InitContainer = func(dir string) error {
+			return writeJSON(filepath.Join(dir, "launch.json"), launch)
+		}
+		opts.Entrypoint = launch.Entrypoint
+		opts.ClearCmd = launch.Args != nil || launch.Entrypoint != nil
+	}
 	if restarting != nil {
 		if err := opts.Pull.Validate(); err != nil {
 			return 2, err
@@ -344,6 +359,23 @@ func execute(action string, args []string) (int, error) {
 		return 1, err
 	}
 	defer vm.Close()
+	var containerDir string
+	if opts.Name != "" {
+		info, err := oci.InspectContainer(home, opts.Name)
+		if err != nil {
+			return 1, err
+		}
+		containerDir = info.Dir
+		if !resume {
+			old, err := readLaunch(containerDir)
+			if err != nil {
+				return 1, err
+			}
+			if old.Project != launch.Project || old.Service != launch.Service {
+				return 1, fmt.Errorf("container %q has a different project owner, use podkit start %s to resume it", opts.Name, opts.Name)
+			}
+		}
+	}
 	switch {
 	case savedImage != "":
 		cmd = vm.Entrypoint(fs.Args()...)
@@ -378,14 +410,6 @@ func execute(action string, args []string) (int, error) {
 	maps.Copy(cmd.Env, launch.Env)
 	cmd.PTY = *tty
 	cmd.MergeStderr = cmd.PTY || isWorker()
-	var containerDir string
-	if opts.Name != "" {
-		info, err := oci.InspectContainer(home, opts.Name)
-		if err != nil {
-			return 1, err
-		}
-		containerDir = info.Dir
-	}
 	stdout, stderr := os.Stdout, os.Stderr
 	if isWorker() {
 		log, err := os.OpenFile(filepath.Join(containerDir, logName), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -427,8 +451,19 @@ func execute(action string, args []string) (int, error) {
 			return 1, err
 		}
 	}
+	var finishStatus func(int) error
+	if launch.Project != "" {
+		finishStatus, err = trackStatus(ctx, containerDir, vm, cmd, launch.Healthcheck, launch.HealthStartInterval)
+		if err != nil {
+			closeSession()
+			return 1, err
+		}
+	}
 	if isWorker() {
 		if err := workerReady(opts.Name); err != nil {
+			if finishStatus != nil {
+				err = errors.Join(err, finishStatus(1))
+			}
 			closeSession()
 			return 1, err
 		}
@@ -447,6 +482,9 @@ func execute(action string, args []string) (int, error) {
 		go watchResize(ctx, cmd.Cols, cmd.Rows, p.Resize)
 	}
 	end, err := p.Wait()
+	if finishStatus != nil {
+		err = errors.Join(err, finishStatus(end.ExitCode))
+	}
 	if closeSession != nil {
 		closeSession()
 	}
