@@ -36,7 +36,7 @@ func (s *Space) WriteAtomic(addr uint64, data []byte) bool {
 				s.Fault = a
 				return false
 			}
-			if (s.Traps != nil || s.secrets != nil) && s.specialFault(a, p, Write) {
+			if (s.KeyRights != 0 || s.Traps != nil || s.secrets != nil) && s.specialFault(a, p, Write) {
 				return false
 			}
 		}

@@ -10,12 +10,21 @@ import (
 // The scheduler joins every borrower before any mapping change. Operations
 // requiring a fault, COW or executable write retry on Space after that join.
 type View struct {
-	space *Space
+	space     *Space
+	keyRights uint32
 }
 
 func (s *Space) View() View {
+	return s.ViewWithRights(s.KeyRights)
+}
+
+// Parallel tasks borrow the same mappings but each reads its own PKRU.
+func (s *Space) ViewWithRights(rights uint32) View {
 	s.CodeIdentity()
-	return View{space: s}
+	if len(s.ProtectionKeys) == 0 {
+		rights &= 3
+	}
+	return View{space: s, keyRights: rights}
 }
 
 func (v *View) CodeIdentity() uint64 { return v.space.identity }
@@ -46,14 +55,14 @@ func (v *View) Fetch(addr uint64) (uint32, bool) {
 
 func (v *View) page(addr, size uint64, write bool) *Page {
 	p := v.space.PageAt(addr)
-	if p == nil || p.Data == nil || size > PageSize-(addr&Mask) || v.space.trapped(addr, p, write) {
+	if p == nil || p.Data == nil || size > PageSize-(addr&Mask) || v.space.trapped(addr, p, write, v.keyRights) {
 		return nil
 	}
 	if write {
 		if p.Prot&(Write|Exec) != Write || p.copyOnWrite() || !p.Dirty {
 			return nil
 		}
-	} else if p.Prot&Read == 0 {
+	} else if !v.space.readable(p) {
 		return nil
 	}
 	return p

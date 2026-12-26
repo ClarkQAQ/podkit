@@ -63,3 +63,27 @@ func TestViewConcurrentStores(t *testing.T) {
 		t.Fatal("faulting store was partially committed")
 	}
 }
+
+func TestViewProtectionKeys(t *testing.T) {
+	s := New(1)
+	if !s.Map(0, 2*PageSize, Read|Write, false) || !s.Put64(PageSize, 12) || !s.ProtectPrefix(PageSize, 1, Read|Write, 2) {
+		t.Fatal("mapping")
+	}
+	allowed, readonly, denied := s.ViewWithRights(0), s.ViewWithRights(2<<4), s.ViewWithRights(1<<4)
+	if allowed.Pointer(PageSize, 8, true) == 0 || readonly.Pointer(PageSize, 8, true) != 0 || readonly.Pointer(PageSize, 8, false) == 0 || denied.Pointer(PageSize, 8, false) != 0 {
+		t.Fatal("parallel views shared task permissions")
+	}
+	s.UseKeyRights(2 << 4)
+	var payload [16]byte
+	payload[0] = 42
+	if s.WriteAtomic(PageSize-8, payload[:]) || s.Uint64(PageSize-8) != 0 || s.Uint64(PageSize) != 12 {
+		t.Fatal("partial store across denied page")
+	}
+	s.UseKeyRights(1 << 4)
+	if !s.Protect(PageSize, PageSize, Read|Exec) || s.Pointer(PageSize, 1, false) != 0 {
+		t.Fatal("mapping rights")
+	}
+	if b, ok := s.FetchByte(PageSize); !ok || b != 12 {
+		t.Fatal("data key disabled instruction fetch")
+	}
+}

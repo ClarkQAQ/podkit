@@ -7,12 +7,40 @@ type Trap struct {
 	Missing, WP, Protected bool
 }
 
-func (s *Space) trapped(addr uint64, p *Page, write bool) bool {
-	if s.Traps == nil || !write && p.Data != nil {
+// UseKeyRights switches the serial memory view to the running thread. A
+// cached JIT pointer from another protection domain must not survive this.
+func (s *Space) UseKeyRights(rights uint32) {
+	if len(s.ProtectionKeys) == 0 {
+		rights &= 3
+	}
+	if s.KeyRights != rights {
+		s.KeyRights = rights
+		s.Version++
+	}
+}
+
+func (s *Space) keyDenied(addr uint64, rights uint32, write bool) bool {
+	rights >>= 2 * s.ProtectionKeys[Down(addr)]
+	return rights&1 != 0 || write && rights&2 != 0
+}
+
+func (s *Space) trapped(addr uint64, p *Page, write bool, rights uint32) bool {
+	if rights != 0 && s.keyDenied(addr, rights, write) {
+		return true
+	}
+	if s.Traps == nil {
 		return false
 	}
 	tr := s.Traps[Down(addr)]
 	return tr.Missing && p.Data == nil || write && tr.Protected
+}
+
+// KeyFault identifies a failed data access before userfaultfd handling.
+func (s *Space) KeyFault() (uint8, bool) {
+	if s.FaultAccess == 0 || s.FaultAccess == Exec || s.KeyRights == 0 || !s.keyDenied(s.Fault, s.KeyRights, s.FaultAccess == Write) {
+		return 0, false
+	}
+	return s.ProtectionKeys[Down(s.Fault)], true
 }
 
 // Secret tracks one inode, including mappings surviving the last descriptor.
@@ -73,6 +101,7 @@ func (s *Space) MapSecret(f *Secret, addr, n, offset uint64, prot uint8) bool {
 }
 
 func (s *Space) removeSpecial(a uint64) {
+	delete(s.Memfd, a)
 	if tr, ok := s.Traps[a]; ok {
 		delete(s.Traps, a)
 		if len(s.Traps) == 0 {
@@ -137,7 +166,11 @@ func (s *Space) accessSecret(addr uint64, p *Page, userCopy bool) bool {
 
 func (s *Space) specialFault(addr uint64, p *Page, access uint8) bool {
 	copying := s.userCopy && (access == Read || access == Write)
-	if s.trapped(addr, p, access == Write) || p.Shared && !s.accessSecret(addr, p, copying) {
+	rights := s.KeyRights
+	if access == Exec || access == 0 {
+		rights = 0
+	}
+	if s.trapped(addr, p, access == Write, rights) || p.Shared && !s.accessSecret(addr, p, copying) {
 		s.Fault, s.FaultAccess = addr, access
 		return true
 	}

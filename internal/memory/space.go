@@ -59,12 +59,28 @@ type Reservation struct {
 
 func (r Reservation) Committed() bool { return r.Prot != 0 && !r.NoReserve }
 
+// MemfdPage records VM_MAYWRITE at mmap time. F_SEAL_FUTURE_WRITE preserves
+// this permission on existing shared mappings, including read-only ones.
+type MemfdPage struct {
+	Inode    uint64
+	MayWrite bool
+}
+
 type segment struct {
 	start, end uint64
 	pages      []*Page
 }
 
 type Space struct {
+	Barriers             uint32
+	Keys                 uint16
+	ExecuteKey           int8
+	ReadExec             bool
+	KeyRights            uint32
+	ProtectionKeys       map[uint64]uint8
+	Guards               map[uint64]uint8
+	DontFork, WipeOnFork []AdviceRange
+	SharedAnon           map[uint64]SharedOffset
 	immutable            []segment
 	staticPages          uint64
 	identity             uint64
@@ -83,11 +99,12 @@ type Space struct {
 	Locked               map[uint64]bool
 	LockFuture           uint8
 	NUMA                 map[uint64]uint32
+	Memfd                map[uint64]MemfdPage
 	Sealed               [][2]uint64
 }
 
 func New(mib int) *Space {
-	return &Space{Pages: make(map[uint64]*Page), Next: 0x100000000, MaxPages: uint64(mib) * 256}
+	return &Space{Keys: 1, ExecuteKey: -1, Pages: make(map[uint64]*Page), Next: 0x100000000, MaxPages: uint64(mib) * 256}
 }
 
 func Down(addr uint64) uint64   { return addr &^ Mask }
@@ -291,10 +308,15 @@ func (s *Space) reservation(a uint64) (Reservation, bool) {
 // Mapping returns permissions and sharing without faulting a page in.
 func (s *Space) Mapping(a uint64) (prot uint8, shared, ok bool) {
 	if p := s.PageAt(a); p != nil {
-		return p.Prot, p.Shared, true
+		prot, shared, ok = p.Prot, p.Shared, true
+	} else {
+		r, _ := s.reservation(a)
+		prot, ok = r.Prot, r.Prot != 0 || r.NoReserve
 	}
-	r, _ := s.reservation(a)
-	return r.Prot, false, r.Prot != 0 || r.NoReserve
+	if nominal, guarded := s.Guards[Down(a)]; guarded {
+		prot = nominal
+	}
+	return prot, shared, ok
 }
 
 // MapAnonymousPage preserves the original charging policy on fault and restore.
@@ -316,11 +338,14 @@ func (s *Space) faultPage(a uint64) *Page {
 // Populate brings a guest page into memory without making it dirty.
 func (s *Space) Populate(a uint64) bool {
 	a = Down(a)
+	if _, guarded := s.Guards[a]; guarded {
+		return false
+	}
 	p := s.PageAt(a)
 	if p == nil {
 		p = s.faultPage(a)
 	}
-	if p == nil || s.trapped(a, p, false) || p.Shared && !s.accessSecret(a, p, false) {
+	if p == nil || s.trapped(a, p, false, s.KeyRights) || p.Shared && !s.accessSecret(a, p, false) {
 		return false
 	}
 	p.bytes()
@@ -371,6 +396,9 @@ func (s *Space) mapPages(addr, n uint64, prot uint8, shared bool, kind backing, 
 	}
 	for a := addr; a < addr+n; a += PageSize {
 		if old := s.Pages[a]; old != nil {
+			delete(s.Guards, a)
+			delete(s.ProtectionKeys, a)
+			delete(s.SharedAnon, a)
 			s.removeSpecial(a)
 			s.changed(old.Prot)
 			old.recycle()
@@ -483,6 +511,24 @@ func (s *Space) Unmap(addr, n uint64) {
 }
 
 func (s *Space) ClearPolicy(addr, n uint64) {
+	end := Up(addr + n)
+	s.DontFork = exclude(s.DontFork, addr, end)
+	s.WipeOnFork = exclude(s.WipeOnFork, addr, end)
+	for a := range s.Guards {
+		if a >= addr && a < end {
+			delete(s.Guards, a)
+		}
+	}
+	for a := range s.ProtectionKeys {
+		if a >= addr && a < addr+n {
+			delete(s.ProtectionKeys, a)
+		}
+	}
+	for a := range s.SharedAnon {
+		if a >= addr && a < addr+n {
+			delete(s.SharedAnon, a)
+		}
+	}
 	for a := range s.Locked {
 		if a >= addr && a < addr+n {
 			delete(s.Locked, a)
@@ -500,6 +546,8 @@ func (s *Space) ClearPolicy(addr, n uint64) {
 func (s *Space) Move(src, n, dst uint64) {
 	s.splitImage(src, n)
 	s.ClearPolicy(dst, n)
+	s.DontFork = moveAdvice(s.DontFork, src, n, dst)
+	s.WipeOnFork = moveAdvice(s.WipeOnFork, src, n, dst)
 	target, _ := s.reservation(dst)
 	if target.NoReserve {
 		// Replace the destination reservation with only the untouched source
@@ -513,7 +561,15 @@ func (s *Space) Move(src, n, dst uint64) {
 		}
 	}
 	move := func(off uint64) {
+		if prot, guarded := s.Guards[src+off]; guarded {
+			s.Guards[dst+off] = prot
+			delete(s.Guards, src+off)
+		}
 		s.removeSpecial(dst + off)
+		if m, ok := s.Memfd[src+off]; ok {
+			s.Memfd[dst+off] = m
+			delete(s.Memfd, src+off)
+		}
 		if m, ok := s.secrets[src+off]; ok {
 			s.secrets[dst+off] = m
 			delete(s.secrets, src+off)
@@ -524,6 +580,14 @@ func (s *Space) Move(src, n, dst uint64) {
 		if s.Locked[src+off] {
 			s.Locked[dst+off] = true
 			delete(s.Locked, src+off)
+		}
+		if key := s.ProtectionKeys[src+off]; key != 0 {
+			s.ProtectionKeys[dst+off] = key
+			delete(s.ProtectionKeys, src+off)
+		}
+		if ref, ok := s.SharedAnon[src+off]; ok {
+			s.SharedAnon[dst+off] = ref
+			delete(s.SharedAnon, src+off)
 		}
 		if policy := s.NUMA[src+off]; policy != 0 {
 			s.NUMA[dst+off] = policy
@@ -537,7 +601,7 @@ func (s *Space) Move(src, n, dst uint64) {
 	}
 	// Without per-address policies, only resident pages need attention.
 	if target.NoReserve && n/PageSize > uint64(len(s.Pages)) &&
-		len(s.Locked) == 0 && len(s.NUMA) == 0 {
+		len(s.Guards) == 0 && len(s.Locked) == 0 && len(s.ProtectionKeys) == 0 && len(s.NUMA) == 0 {
 		for a := range s.Pages {
 			if a >= src && a < src+n {
 				move(a - src)
@@ -551,18 +615,33 @@ func (s *Space) Move(src, n, dst uint64) {
 }
 
 func (s *Space) Protect(addr, n uint64, prot uint8) bool {
+	return s.protect(addr, n, prot, false, -1)
+}
+
+// ProtectPrefix applies permissions up to the first hole, returning false if
+// the range was incomplete. Linux mprotect retains this partial change.
+func (s *Space) ProtectPrefix(addr, n uint64, prot uint8, key int32) bool {
+	return s.protect(addr, n, prot, true, key)
+}
+
+func (s *Space) protect(addr, n uint64, prot uint8, partial bool, key int32) bool {
 	if addr&Mask != 0 || !Valid(addr, n) {
 		return false
 	}
 	s.splitImage(addr, n)
 	pages := s.CommittedPages()
+	complete := true
 	for a := addr; a < addr+n; a += PageSize {
 		if s.Pages[a] != nil {
 			continue
 		}
 		old, ok := s.reservation(a)
 		if !ok {
-			return false
+			if !partial {
+				return false
+			}
+			n, complete = a-addr, false
+			break
 		}
 		end := min(old.End, Up(addr+n))
 		if !old.NoReserve && old.Prot == 0 {
@@ -575,34 +654,60 @@ func (s *Space) Protect(addr, n uint64, prot uint8) bool {
 	}
 	for a := addr; a < addr+n; a += PageSize {
 		p := s.Pages[a]
-		if p == nil {
+		if _, guarded := s.Guards[a]; guarded {
+			s.Guards[a] = prot
+		} else if p == nil {
 			if r, _ := s.reservation(a); r.NoReserve {
 				end := min(r.End, Up(addr+n))
 				s.release(a, end)
 				r.Start, r.End, r.Prot = a, end, prot
 				s.Reserved = append(s.Reserved, r)
+				if key > 0 || len(s.ProtectionKeys) != 0 && (key == 0 || s.ExecuteKey >= 0) {
+					for at := a; at < end; at += PageSize {
+						s.protectKey(at, prot, key)
+					}
+				}
 				a = end - PageSize
 				continue
 			}
 			if !s.MapAnonymous(a, PageSize, prot) {
 				return false
 			}
-			continue
-		}
-		if prot != p.Prot {
+		} else if prot != p.Prot {
 			s.changed(prot | p.Prot)
 			// The descriptor may be shared with a fork or executable image.
 			if p.forkRefs != 0 {
 				p = s.detach(a, p)
 			} else if p.backing == borrowed || p.Shared {
+				if p.Shared && s.SharedAnon[a].File != nil {
+					p.bytes()
+				}
 				q := *p
 				p = &q
 				s.Pages[a] = p
 			}
 			p.Prot = prot
 		}
+		s.protectKey(a, prot, key)
 	}
-	return true
+	return complete
+}
+
+func (s *Space) protectKey(a uint64, prot uint8, next int32) {
+	if next < 0 && prot != Exec && s.ExecuteKey >= 0 && s.ProtectionKeys[a] == uint8(s.ExecuteKey) {
+		next = 0
+	}
+	if next >= 0 && s.ProtectionKeys[a] != uint8(next) {
+		if next == 0 {
+			delete(s.ProtectionKeys, a)
+		} else {
+			if s.ProtectionKeys == nil {
+				s.ProtectionKeys = make(map[uint64]uint8)
+			}
+			s.ProtectionKeys[a] = uint8(next)
+		}
+		s.Version++
+	}
 }
 
 var nextIdentity atomic.Uint64
@@ -627,6 +732,12 @@ func (s *Space) Fork() *Space {
 	child.Locked = nil
 	child.LockFuture = 0
 	child.NUMA = maps.Clone(s.NUMA)
+	child.ProtectionKeys = maps.Clone(s.ProtectionKeys)
+	child.Guards = maps.Clone(s.Guards)
+	child.DontFork = slices.Clone(s.DontFork)
+	child.WipeOnFork = slices.Clone(s.WipeOnFork)
+	child.SharedAnon = maps.Clone(s.SharedAnon)
+	child.Memfd = maps.Clone(s.Memfd)
 	child.Sealed = slices.Clone(s.Sealed)
 	child.Reserved = slices.Clone(s.Reserved)
 	child.Pages = maps.Clone(s.Pages)
@@ -641,10 +752,32 @@ func (s *Space) Fork() *Space {
 			p.forkRefs++
 		}
 	}
+	for _, r := range s.DontFork {
+		child.Unmap(r.Start, r.End-r.Start)
+	}
+	for _, r := range child.WipeOnFork {
+		child.SetGuard(r.Start, r.End, false)
+		child.Discard(r.Start, r.End-r.Start)
+	}
 	return &child
 }
 
 var privatePages = sync.Pool{New: func() any { return new([PageSize]byte) }}
+
+// ReapPrivate retires private pages of a dying task. Keep file-backed
+// image data and shared mappings available until the last mm user exits.
+func (s *Space) ReapPrivate() {
+	for a, p := range s.Pages {
+		if p.Shared || p.backing == borrowed {
+			continue
+		}
+		s.removeSpecial(a)
+		s.changed(p.Prot)
+		p.recycle()
+		delete(s.Pages, a)
+	}
+	s.Reserved = nil
+}
 
 // Release requires the last user of this address space to have detached.
 // Private pages return to the pool once their last fork releases them.
@@ -719,6 +852,12 @@ func (s *Space) CodePage(addr uint64) *[PageSize]byte {
 	return p.Data
 }
 
+// On x86, execute-only protection depends on PKRU. The PTE itself
+// permits data reads even when the VMA does not request PROT_READ.
+func (s *Space) readable(p *Page) bool {
+	return p.Prot&Read != 0 || p.Prot == Exec && s.ReadExec
+}
+
 func (s *Space) Pointer(addr, n uint64, write bool) uintptr {
 	p := s.PageAt(addr)
 	if p == nil {
@@ -727,10 +866,10 @@ func (s *Space) Pointer(addr, n uint64, write bool) uintptr {
 	if p == nil || n > PageSize-(addr&Mask) {
 		return 0
 	}
-	if write && p.Prot&(Write|Exec) != Write || !write && p.Prot&Read == 0 {
+	if write && p.Prot&(Write|Exec) != Write || !write && !s.readable(p) {
 		return 0
 	}
-	if s.trapped(addr, p, write) || p.Shared && !s.accessSecret(addr, p, false) {
+	if s.trapped(addr, p, write, s.KeyRights) || p.Shared && !s.accessSecret(addr, p, false) {
 		return 0
 	}
 	if write {
@@ -749,11 +888,11 @@ func (s *Space) Read(addr uint64, dst []byte) bool {
 		if p == nil {
 			p = s.faultPage(Down(addr))
 		}
-		if p == nil || p.Prot&Read == 0 {
+		if p == nil || !s.readable(p) {
 			s.Fault = addr
 			return false
 		}
-		if (s.Traps != nil || s.secrets != nil) && s.specialFault(addr, p, Read) {
+		if (s.KeyRights != 0 || s.Traps != nil || s.secrets != nil) && s.specialFault(addr, p, Read) {
 			return false
 		}
 		n := copy(dst, p.bytes()[addr&Mask:])
@@ -764,7 +903,7 @@ func (s *Space) Read(addr uint64, dst []byte) bool {
 }
 
 func (s *Space) Write(addr uint64, src []byte) bool {
-	if (s.Traps != nil || s.secrets != nil) && uint64(len(src)) > PageSize-(addr&Mask) {
+	if (s.KeyRights != 0 || s.Traps != nil || s.secrets != nil) && uint64(len(src)) > PageSize-(addr&Mask) {
 		return s.WriteAtomic(addr, src)
 	}
 	return s.put(addr, src, Write)
@@ -783,7 +922,7 @@ func (s *Space) put(addr uint64, src []byte, required uint8) bool {
 			s.Fault = addr
 			return false
 		}
-		if (s.Traps != nil || s.secrets != nil) && (required != 0 || p.Shared) && s.specialFault(addr, p, required) {
+		if (s.KeyRights != 0 || s.Traps != nil || s.secrets != nil) && (required != 0 || p.Shared) && s.specialFault(addr, p, required) {
 			return false
 		}
 		if p.Prot&Exec != 0 || p.copyOnWrite() {
@@ -824,7 +963,7 @@ func (s *Space) String(addr uint64) (string, bool) {
 		if p == nil {
 			p = s.faultPage(Down(addr))
 		}
-		if p == nil || p.Prot&Read == 0 || s.trapped(addr, p, false) || p.Shared && !s.accessSecret(addr, p, s.userCopy) {
+		if p == nil || !s.readable(p) || s.trapped(addr, p, false, s.KeyRights) || p.Shared && !s.accessSecret(addr, p, s.userCopy) {
 			return "", false
 		}
 		b := p.bytes()[addr&Mask:]
