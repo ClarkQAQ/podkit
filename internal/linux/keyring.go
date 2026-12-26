@@ -224,7 +224,7 @@ func (t *task) addOrRequestKey(num, a, b, c, d, e uint64) int64 {
 }
 
 func (t *task) keyOutput(ptr, size uint64, data []byte) int64 {
-	if ptr != 0 && size != 0 && !t.Write(ptr, data[:min(size, uint64(len(data)))]) {
+	if ptr != 0 && size >= uint64(len(data)) && !t.Write(ptr, data) {
 		return -14
 	}
 	return int64(len(data))
@@ -272,7 +272,16 @@ func (t *task) keyctl(op, a, b, c, d uint64) int64 {
 		}
 		return t.returnKey(t.userRing(uid, -6), b)
 	case 31: // KEYCTL_CAPABILITIES
-		return t.keyOutput(a, b, []byte{0xb3, 0})
+		caps := [256]byte{0xb3, 0}
+		for b > 0 {
+			n := min(b, uint64(len(caps)))
+			if !t.Write(a, caps[:n]) {
+				return -14
+			}
+			caps[0] = 0
+			a, b = a+n, b-n
+		}
+		return 2
 	}
 	k, err := t.lookupKey(int32(a), op == 0 && b != 0 || op == 7)
 	if err != 0 {
@@ -280,9 +289,6 @@ func (t *task) keyctl(op, a, b, c, d uint64) int64 {
 	}
 	switch op {
 	case 0:
-		if k.Kind != "keyring" {
-			return -20
-		}
 		return int64(k.ID)
 	case 2:
 		if k.Kind == "keyring" {

@@ -390,3 +390,15 @@ func TestBPFKeyHash(t *testing.T) {
 		}
 	}
 }
+
+func TestUnprivilegedBPFPolicy(t *testing.T) {
+	p := notificationTask(t)
+	bpfAttributes(p, bpfArray, 4, 0)
+	for _, policy := range []uint8{1, 2} {
+		p.UnprivilegedBPFDisabled = policy
+		checkCall(t, p, -1, 280, bpfCreate, 0x1000, 72)
+		checkCall(t, p, -7, 280, bpfCreate, 0x1000, 4097)
+	}
+	p.UnprivilegedBPFDisabled = 0
+	checkCall(t, p, 0, 280, bpfCreate, 0x1000, 72)
+}

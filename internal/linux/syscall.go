@@ -1645,7 +1645,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 459:
 		return t.lsmGet(uint32(a), b, c, uint32(d))
 	case 460:
-		return t.lsmSet(b, uint32(c), uint32(d))
+		return t.lsmSet(uint32(a), b, uint32(c), uint32(d))
 	case 461:
 		return t.lsmList(a, b, uint32(c))
 	case 234:

@@ -17,12 +17,13 @@ func TestKeyring(t *testing.T) {
 	checkCall(t, p, -126, 219, 0, process, 0)
 	checkCall(t, p, 1, 219, 0, process, 1)
 	checkCall(t, p, 2, 217, 0x1000, 0x1100, 0x1200, 4, process)
+	checkCall(t, p, 2, 219, 0, 2, 0)
 	checkCall(t, p, 2, 218, 0x1000, 0x1100, 0, 0)
 	checkCall(t, p, 2, 219, 10, process, 0x1000, 0x1100, 0)
 	checkCall(t, p, 4, 219, 11, 2, 0, 0)
 	checkCall(t, p, 4, 219, 11, 2, 0x1300, 2)
-	if p.Uint64(0x1300) != 0x6164 {
-		t.Fatal("truncated read")
+	if p.Uint64(0x1300) != 0 {
+		t.Fatal("short read modified payload buffer")
 	}
 	checkCall(t, p, 0, 219, 2, 2, 0x1201, 3)
 	checkCall(t, p, 3, 219, 11, 2, 0x1300, 8)

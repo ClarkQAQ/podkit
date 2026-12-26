@@ -320,12 +320,12 @@ func TestLSMSyscalls(t *testing.T) {
 	checkCall(t, p, -22, 461, 0, 0, 1)
 	checkCall(t, p, -14, 461, 0, 0)
 	checkCall(t, p, -7, 461, 0, 0x1000)
-	if p.Uint64(0x1000) != 16 {
+	if p.Uint64(0x1000) != 24 {
 		t.Fatal("wrong module list size")
 	}
 	checkCall(t, p, -14, 461, 0, 0x1000)
-	checkCall(t, p, 2, 461, 0x1100, 0x1000)
-	if p.Uint64(0x1100) != 100 || p.Uint64(0x1108) != 110 {
+	checkCall(t, p, 3, 461, 0x1100, 0x1000)
+	if p.Uint64(0x1100) != 100 || p.Uint64(0x1108) != 110 || p.Uint64(0x1110) != 104 {
 		t.Fatal("wrong module IDs")
 	}
 	checkCall(t, p, -22, 459, 0, 0, 0x1000)
@@ -335,10 +335,21 @@ func TestLSMSyscalls(t *testing.T) {
 	checkCall(t, p, -22, 459, 100, 0, 0x1000, 1)
 	checkCall(t, p, -14, 459, 100, 0x4ff0, 0x1000, 1)
 	checkCall(t, p, -22, 459, 100, 0x1200, 0x1000, 1)
-	checkCall(t, p, -95, 459, 100, 0, 0x1000)
-	if p.Uint64(0x1000) != 0 {
-		t.Fatal("unused context size")
+	checkCall(t, p, -7, 459, 100, 0, 0x1000)
+	if p.Uint64(0x1000) != 48 {
+		t.Fatal("short buffer did not report aligned context size")
 	}
+	checkCall(t, p, 1, 459, 100, 0, 0x1000)
+	checkCall(t, p, 1, 459, 100, 0x1200, 0x1000)
+	label, ok := p.String(0x1220)
+	if !ok || label != "unconfined" || p.Uint64(0x1200) != 104 || p.Uint64(0x1210) != 48 || p.Uint64(0x1218) != 10 {
+		t.Fatal("invalid current label")
+	}
+	checkCall(t, p, -2, 459, 101, 0, 0x1000)
+	checkCall(t, p, -2, 459, 104, 0, 0x1000)
+	p.words(0x1200, 104, 0, 56, 22)
+	p.Write(0x1220, []byte("permprofile unconfined"))
+	checkCall(t, p, 0, 460, 100, 0x1200, 56)
 	p.words(0x1200, 110, 0, 32, 0)
 	checkCall(t, p, -95, 459, 100, 0x1200, 0x1000, 1)
 	checkCall(t, p, -22, 460, 100, 0x1200, 32, 1)

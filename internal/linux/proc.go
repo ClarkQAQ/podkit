@@ -94,6 +94,10 @@ func (t *task) procEntry(name string) (procEntry, bool) {
 		e.mode = vfs.Symlink | 0777
 	case leaf == "fd":
 		e.mode = vfs.Directory | 0500
+	case leaf == "attr" || leaf == "attr/apparmor":
+		e.mode = vfs.Directory | 0555
+	case leaf == "attr/current" || leaf == "attr/apparmor/current":
+		e.mode = vfs.Regular | 0666
 	case leaf == "net":
 		e.mode = vfs.Directory | 0555
 	case strings.HasPrefix(leaf, "net/") && slices.Contains(procNetFiles, leaf[4:]):
@@ -162,6 +166,10 @@ func (t *task) procEntries(name string, entries []vfs.Entry) []vfs.Entry {
 		entries = slices.DeleteFunc(entries, func(de vfs.Entry) bool { return slices.Contains(names, de.Name) })
 	} else if e, ok := t.procEntry(name); ok {
 		switch e.leaf {
+		case "attr":
+			names = []string{"current", "apparmor"}
+		case "attr/apparmor":
+			names = []string{"current"}
 		case "net":
 			names = procNetFiles
 		case "task":
@@ -181,7 +189,7 @@ func (t *task) procEntries(name string, entries []vfs.Entry) []vfs.Entry {
 			}
 		case "":
 			names = append(names, procFiles...)
-			names = append(names, "exe", "cwd", "root", "fd", "ns", "net")
+			names = append(names, "exe", "cwd", "root", "fd", "ns", "net", "attr")
 			if !e.thread {
 				names = append(names, "task")
 			}
@@ -211,6 +219,8 @@ func (e procEntry) data() []byte {
 		comm = path.Base(e.Exe)
 	}
 	switch e.leaf {
+	case "attr/current", "attr/apparmor/current":
+		return []byte(unconfinedLabel + "\n")
 	case "limits":
 		return e.procLimits()
 	case "comm":
