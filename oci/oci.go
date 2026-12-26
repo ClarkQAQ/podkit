@@ -38,12 +38,18 @@ func (p PullPolicy) Validate() error {
 }
 
 type Options struct {
-	Platform string         // linux/arm64 or linux/amd64. Single-platform images and existing containers supply their own platform.
-	Home     storage.Home   // Defaults to ~/.podkit for managed images and containers.
-	Name     string         // Reuse the named container's image digest and writable disk.
-	Pull     PullPolicy     // Zero means PullMissing.
-	Args     []string       // Replace Cmd, preserving Entrypoint.
-	Progress func(Progress) // Optional. Called serially during a pull. Local cache hits are silent.
+	// InitContainer may write initial metadata to a new container's staging
+	// directory before its image binding becomes visible. It runs under the store lock.
+	InitContainer func(dir string) error
+	PinnedDigest  string         // Bind a new named container to an already resolved image.
+	Entrypoint    []string       // A non-nil override replaces the image entrypoint.
+	ClearCmd      bool           // Suppress the image Cmd even when Args is empty.
+	Platform      string         // linux/arm64 or linux/amd64. Single-platform images and existing containers supply their own platform.
+	Home          storage.Home   // Defaults to ~/.podkit for managed images and containers.
+	Name          string         // Reuse the named container's image digest and writable disk.
+	Pull          PullPolicy     // Zero means PullMissing.
+	Args          []string       // Replace Cmd, preserving Entrypoint.
+	Progress      func(Progress) // Optional. Called serially during a pull. Local cache hits are silent.
 }
 
 // Open prepares the VM and its initial command. The caller can publish ports
@@ -109,7 +115,14 @@ func Open(ctx context.Context, ref string, opts Options, cfg podkit.Config) (*po
 	if err != nil {
 		return nil, cmd, err
 	}
-	cmd = command(img.config, opts.Args)
+	config := img.config
+	if opts.Entrypoint != nil {
+		config.Entrypoint = opts.Entrypoint
+	}
+	if opts.ClearCmd {
+		config.Cmd = nil
+	}
+	cmd = command(config, opts.Args)
 	if cmd.Path == "" {
 		return nil, cmd, fmt.Errorf("oci %s: no command specified", img.digest)
 	}
@@ -172,7 +185,15 @@ type binding struct {
 func namedImage(ctx context.Context, cache, dir string, ref name.Reference, opts Options) (*image, error) {
 	meta := filepath.Join(dir, "image.json")
 	if _, err := os.Stat(dir); ref != nil && errors.Is(err, os.ErrNotExist) {
-		img, err := resolve(ctx, cache, ref, opts)
+		source := ref
+		if opts.PinnedDigest != "" {
+			pinned, err := name.NewDigest(ref.Context().Name() + "@" + opts.PinnedDigest)
+			if err != nil {
+				return nil, err
+			}
+			source = pinned
+		}
+		img, err := resolve(ctx, cache, source, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -180,7 +201,7 @@ func namedImage(ctx context.Context, cache, dir string, ref name.Reference, opts
 			if _, err := cachedImage(cache, img.digest); err != nil {
 				return err
 			}
-			return createContainer(dir, binding{Version: bindingVersion, Reference: ref.Name(), Digest: img.digest, Platform: img.platform})
+			return stageContainer(dir, binding{Version: bindingVersion, Reference: ref.Name(), Digest: img.digest, Platform: img.platform}, opts.InitContainer)
 		})
 		if err == nil {
 			return img, nil
@@ -199,6 +220,9 @@ func namedImage(ctx context.Context, cache, dir string, ref name.Reference, opts
 	if err != nil {
 		return nil, err
 	}
+	if opts.PinnedDigest != "" && opts.PinnedDigest != b.Digest {
+		return nil, fmt.Errorf("container %q uses a different image digest", filepath.Base(dir))
+	}
 	if ref != nil && ref.Name() != b.Reference && ref.Name() != pinned.Name() {
 		return nil, fmt.Errorf("container %q uses %s (%s). Choose a new name for %s", filepath.Base(dir), b.Reference, b.Digest, ref.Name())
 	}
@@ -211,6 +235,10 @@ func namedImage(ctx context.Context, cache, dir string, ref name.Reference, opts
 
 // Publish the whole directory once, before the VFS acquires its disk lock.
 func createContainer(dir string, b binding) error {
+	return stageContainer(dir, b, nil)
+}
+
+func stageContainer(dir string, b binding, init func(string) error) error {
 	parent := filepath.Dir(dir)
 	if err := os.MkdirAll(parent, 0755); err != nil {
 		return err
@@ -226,6 +254,11 @@ func createContainer(dir string, b binding) error {
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "image.json"), data, 0644); err != nil {
 		return err
+	}
+	if init != nil {
+		if err := init(tmp); err != nil {
+			return err
+		}
 	}
 	return os.Rename(tmp, dir)
 }

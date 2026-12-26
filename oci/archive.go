@@ -44,6 +44,31 @@ func (w *countingWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+type imageMetadata struct {
+	raw, manifest []byte
+	config, desc  v1.Descriptor
+}
+
+func singleLayer(platform string, cfg v1.Config, h v1.Hash, n int64) (imageMetadata, error) {
+	layer := v1.Descriptor{MediaType: types.OCIUncompressedLayer, Digest: h, Size: n}
+	arch := strings.TrimPrefix(platform, "linux/")
+	raw, config, err := jsonBlob(types.OCIConfigJSON, v1.ConfigFile{
+		OS: "linux", Architecture: arch, Config: cfg,
+		RootFS: v1.RootFS{Type: "layers", DiffIDs: []v1.Hash{h}},
+	})
+	if err != nil {
+		return imageMetadata{}, err
+	}
+	manifest, desc, err := jsonBlob(types.OCIManifestSchema1, v1.Manifest{
+		SchemaVersion: 2, MediaType: types.OCIManifestSchema1, Config: config, Layers: []v1.Descriptor{layer},
+	})
+	if err != nil {
+		return imageMetadata{}, err
+	}
+	desc.Platform = &v1.Platform{OS: "linux", Architecture: arch}
+	return imageMetadata{raw, manifest, config, desc}, nil
+}
+
 // WriteTo emits a single-layer OCI layout tar, also readable as a Docker
 // archive. It contains the image only, never a container's writable layer.
 func (i *Image) WriteTo(w io.Writer) (int64, error) {
@@ -55,26 +80,15 @@ func (i *Image) writeTo(ctx context.Context, w io.Writer) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	layer := v1.Descriptor{MediaType: types.OCIUncompressedLayer, Digest: h, Size: n}
-	arch := strings.TrimPrefix(i.platform, "linux/")
-	raw, config, err := jsonBlob(types.OCIConfigJSON, v1.ConfigFile{
-		OS: "linux", Architecture: arch, Config: i.config,
-		RootFS: v1.RootFS{Type: "layers", DiffIDs: []v1.Hash{h}},
-	})
+	meta, err := singleLayer(i.platform, i.config, h, n)
 	if err != nil {
 		return 0, err
 	}
-	manifest, desc, err := jsonBlob(types.OCIManifestSchema1, v1.Manifest{
-		SchemaVersion: 2, MediaType: types.OCIManifestSchema1, Config: config, Layers: []v1.Descriptor{layer},
-	})
-	if err != nil {
-		return 0, err
-	}
-	desc.Platform = &v1.Platform{OS: "linux", Architecture: arch}
+	desc := meta.desc
 	index := v1.IndexManifest{
 		SchemaVersion: 2, MediaType: types.OCIImageIndex, Annotations: map[string]string{sourceDigest: i.digest},
 	}
-	docker := tarball.Descriptor{Config: blobPath(config.Digest), Layers: []string{blobPath(h)}}
+	docker := tarball.Descriptor{Config: blobPath(meta.config.Digest), Layers: []string{blobPath(h)}}
 	for _, ref := range i.refs {
 		tag, err := name.NewTag(ref)
 		if err != nil {
@@ -110,8 +124,8 @@ func (i *Image) writeTo(ctx context.Context, w io.Writer) (int64, error) {
 		{"index.json", idx},
 		{"oci-layout", []byte(`{"imageLayoutVersion":"1.0.0"}`)},
 		{"manifest.json", compat},
-		{blobPath(desc.Digest), manifest},
-		{blobPath(config.Digest), raw},
+		{blobPath(desc.Digest), meta.manifest},
+		{blobPath(meta.config.Digest), meta.raw},
 	} {
 		if err := header(f.name, int64(len(f.body))); err != nil {
 			return out.n, err

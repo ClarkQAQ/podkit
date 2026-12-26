@@ -217,7 +217,11 @@ func cacheImage(ctx context.Context, dir string, digest v1.Hash, refs []name.Ref
 	} else if err != nil {
 		return nil, err
 	}
-	// Only the local publication step competes with image removal.
+	return commitImage(ctx, dir, stage, digest, refs, platform, multi)
+}
+
+// Only the local publication step competes with image removal.
+func commitImage(ctx context.Context, dir, stage string, digest v1.Hash, refs []name.Reference, platform string, multi bool) (*image, error) {
 	var img *image
 	err := withStoreLock(dir, func() error {
 		if err := ctx.Err(); err != nil {
