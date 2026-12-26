@@ -69,6 +69,8 @@ func TestDiskStats(t *testing.T) {
 
 func TestGuestLog(t *testing.T) {
 	p := notificationTask(t)
+	checkCall(t, p, -1, 116, 10)
+	p.EffectiveCaps |= 1 << capSyslog
 	n := int64(len(p.log.Data))
 	checkCall(t, p, logCapacity, 116, 10)
 	checkCall(t, p, n, 116, 9)

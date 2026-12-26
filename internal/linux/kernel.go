@@ -44,6 +44,7 @@ type Options struct {
 	Commands                map[string]hostcmd.Handler
 }
 type Kernel struct {
+	cadDisabled   bool
 	bpfID         uint32
 	secretCharges map[uint32]*uint64
 	perf          map[uint64]*perfEvent
@@ -169,8 +170,8 @@ type taskState struct {
 	Limits                                        map[uint64][2]uint64
 	IOPriority                                    int
 	Personality                                   uint32
-	UserIDs, GroupIDs                             *savedIDs
 	FSUID, FSGID                                  *uint32
+	UserIDs, GroupIDs                             *savedIDs
 	Groups                                        []uint32
 	Terminal                                      *terminal
 	DetachUntil                                   time.Time
@@ -205,12 +206,12 @@ type taskState struct {
 	Nice                         int32
 	Policy                       uint32
 	Affinity                     []byte
-	EffectiveCaps, PermittedCaps uint64
 	NoNewPrivs                   bool
 	SeccompMode                  uint8
 	SeccompFilters               []seccompFilter
 	SeccompWait                  *seccompNotification
 	KeepCaps                     bool
+	EffectiveCaps, PermittedCaps uint64
 	Comm                         [16]byte
 	Cmd                          Command
 	Mask                         uint64
@@ -314,6 +315,7 @@ func New(ctx context.Context, fs *vfs.FS, cfg Options) (*Kernel, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	k := &Kernel{ptys: map[int]*file{}, Options: cfg, FS: fs, ctx: ctx, cancel: cancel, tasks: map[int]*task{}, started: time.Now()}
 	k.usage.Busy = make([]time.Duration, k.CPUs)
+	k.syncQuotaClock()
 	for _, p := range []string{"/proc/net", "/sys/devices/system/cpu", "/dev/shm", "/dev/pts", "/tmp", "/run/host/bin", "/root", "/etc"} {
 		if err := fs.MkdirAll(p, 0755); err != nil {
 			cancel()

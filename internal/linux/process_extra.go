@@ -11,18 +11,42 @@ import (
 	"github.com/ClarkQAQ/podkit/internal/vfs"
 )
 
-func (t *task) setWallTime(ptr uint64, unit time.Duration) int64 {
-	var data [16]byte
-	if !t.Read(ptr, data[:]) {
+func (t *task) setWallTime(ptr, timezone uint64, unit time.Duration) int64 {
+	var v time.Duration
+	if ptr != 0 || unit == time.Nanosecond {
+		var data [16]byte
+		if !t.Read(ptr, data[:]) {
+			return -14
+		}
+		var valid bool
+		v, valid = timerDuration(data[:], unit)
+		if !valid {
+			return -22
+		}
+	}
+	var tz [8]byte
+	if timezone != 0 && !t.Read(timezone, tz[:]) {
 		return -14
 	}
-	v, ok := timerDuration(data[:], unit)
-	if !ok || v < time.Since(t.started) {
-		return -22
+	if !t.hasCapability(capSysTime) {
+		return -1
 	}
-	t.wallOffset = int64(v) - time.Now().UnixNano()
-	t.adjust.Start = time.Since(t.started)
-	t.adjust.Offset = 0
+	if timezone != 0 {
+		west := int32(le.Uint32(tz[:]))
+		if west < -900 || west > 900 {
+			return -22
+		}
+		t.adjust.Timezone = le.Uint64(tz[:])
+	}
+	if ptr != 0 {
+		if v < time.Since(t.started) {
+			return -22
+		}
+		t.wallOffset = int64(v) - time.Now().UnixNano()
+		t.adjust.Start = time.Since(t.started)
+		t.adjust.Offset = 0
+		t.syncQuotaClock()
+	}
 	return 0
 }
 

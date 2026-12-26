@@ -16,11 +16,16 @@ func (t *task) readTimespec(ptr uint64) (time.Duration, int64) {
 
 func (t *task) clockTime(num, clock, ptr uint64) int64 {
 	if num == 169 {
-		if clock == 0 {
-			return 0
+		if clock != 0 {
+			ns := t.realtime()
+			if err := t.words(clock, uint64(ns/1e9), uint64(ns%1e9/1000)); err != 0 {
+				return err
+			}
 		}
-		ns := t.realtime()
-		return t.words(clock, uint64(ns/1e9), uint64(ns%1e9/1000))
+		if ptr != 0 && !t.Put64(ptr, t.adjust.Timezone) {
+			return -14
+		}
+		return 0
 	}
 	var now time.Duration
 	switch id := int32(clock); id {

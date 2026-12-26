@@ -10,6 +10,9 @@ import (
 const acctOpenFlags = 1 | 1024 // O_WRONLY | O_APPEND
 
 func (t *task) acct(ptr uint64) int64 {
+	if !t.hasCapability(capSysPacct) {
+		return -1
+	}
 	var next *vfs.Node
 	if ptr != 0 {
 		name, ok := t.String(ptr)

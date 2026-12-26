@@ -6,6 +6,7 @@ import (
 )
 
 type clockAdjustment struct {
+	Timezone                     uint64
 	Start, Offset                time.Duration
 	Frequency, Tick              int64
 	MaxError, EstError, Constant int64
@@ -24,9 +25,20 @@ func (a clockAdjustment) correction(now time.Duration) (int64, time.Duration) {
 }
 
 func (k *Kernel) realtime() int64 {
+	return k.adjust.realtime(k.started, k.wallOffset)
+}
+
+func (a clockAdjustment) realtime(started time.Time, offset int64) int64 {
 	now := time.Now()
-	drift, _ := k.adjust.correction(now.Sub(k.started))
-	return now.UnixNano() + k.wallOffset + drift
+	drift, _ := a.correction(now.Sub(started))
+	return now.UnixNano() + offset + drift
+}
+
+func (k *Kernel) syncQuotaClock() {
+	adjust, started, offset := k.adjust, k.started, k.wallOffset
+	k.FS.SetQuotaClock(func() int64 {
+		return adjust.realtime(started, offset) / int64(time.Second)
+	})
 }
 
 func (k *Kernel) wallClock(id int32) time.Duration {
@@ -43,6 +55,9 @@ func (t *task) adjtimex(ptr uint64) int64 {
 		return -14
 	}
 	mode := le.Uint32(buf[:])
+	if mode != 0 && mode != 0xa001 && !t.hasCapability(capSysTime) {
+		return -1
+	}
 	now := time.Since(t.started)
 	a := t.adjust
 	if a.Tick == 0 {
@@ -118,6 +133,7 @@ func (t *task) adjtimex(ptr uint64) int64 {
 	if mode != 0 && mode != 0xa001 {
 		t.wallOffset += drift + jump
 		t.adjust = a
+		t.syncQuotaClock()
 	}
 	clear(buf[4:])
 	write := func(offset int, v int64) { le.PutUint64(buf[offset:], uint64(v)) }

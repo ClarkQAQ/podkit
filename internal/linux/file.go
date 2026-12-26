@@ -193,6 +193,17 @@ func (t *task) freeFD(base int) int {
 	}
 	return base
 }
+func (t *task) hasOpenInode(id uint64, write bool) bool {
+	for _, task := range t.tasks {
+		for _, f := range task.fds {
+			if f.node != nil && (!write || f.flags&3 != 0) && f.node.Stat().Ino == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (t *task) addfd(f *file, base int, clo bool) int64 {
 	if base < 0 {
 		return -22
@@ -229,6 +240,13 @@ func (t *task) virtual(name string) []byte {
 		return []byte("Linux\n")
 	case "/proc/sys/kernel/version":
 		return []byte(kernelBuild + "\n")
+	case "/proc/sys/kernel/ctrl-alt-del":
+		if t.cadDisabled {
+			return []byte("0\n")
+		}
+		return []byte("1\n")
+	case "/proc/sys/kernel/dmesg_restrict":
+		return []byte("1\n")
 	case "/proc/sys/kernel/unprivileged_bpf_disabled":
 		return []byte(strconv.Itoa(int(t.UnprivilegedBPFDisabled)) + "\n")
 	case "/proc/sys/kernel/hostname", "/etc/hostname":

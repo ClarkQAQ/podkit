@@ -25,6 +25,9 @@ func (t *task) signalForeground(term *terminal, sig int) {
 }
 
 func (t *task) vhangup() int64 {
+	if !t.hasCapability(capSysTTYConfig) {
+		return -1
+	}
 	term := t.Terminal
 	if term == nil {
 		return 0

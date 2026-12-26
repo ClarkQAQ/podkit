@@ -1287,10 +1287,14 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return t.getTimer(timer, b, time.Microsecond)
 		}
 		return t.setitimer(timer, uint32(a), b, c)
-	case 104, 142, 294: // kexec_load, reboot, kexec_file_load
-		return t.machineControl(capSysBoot)
+	case 104:
+		return t.kexecLoad(b, c, d)
+	case 142:
+		return t.reboot(uint32(a), uint32(b), uint32(c), d)
+	case 294:
+		return t.kexecFileLoad(int32(a), e)
 	case 105, 106, 273: // init_module, delete_module, finit_module
-		return t.machineControl(capSysModule)
+		return t.module(num, a, b, c)
 	case 107, 108, 109, 110, 111:
 		return t.posixTimer(num, int32(a), b, c, d)
 	case 113, 114, 169:
@@ -1401,17 +1405,13 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return -14
 		}
 		return 0
-	case 112, 170:
-		if num == 112 {
-			if a != 0 {
-				return -22
-			}
-			return t.setWallTime(b, time.Nanosecond)
+	case 112:
+		if int32(a) != 0 {
+			return -22
 		}
-		if a == 0 {
-			return 0
-		}
-		return t.setWallTime(a, time.Microsecond)
+		return t.setWallTime(b, 0, time.Nanosecond)
+	case 170:
+		return t.setWallTime(a, b, time.Microsecond)
 	case 165:
 		return t.getrusage(int32(a), b)
 	case 166:
@@ -1462,7 +1462,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			if b > 40 {
 				return -22
 			}
-			return 0
+			return int64(t.Cmd.Capabilities >> b & 1)
 		case 0x41555856: // PR_GET_AUXV returns the entire saved capacity, even on short copies.
 			if d|e != 0 {
 				return -22
@@ -1603,9 +1603,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		return 0
 	case 224:
-		return t.swapOn(uint32(b))
+		return t.swap(a, uint32(b), true)
 	case 225:
-		return t.machineControl(capSysAdmin)
+		return t.swap(a, 0, false)
 	case 226, 288:
 		if a&memory.Mask != 0 || c&^uint64(7) != 0 {
 			return -22

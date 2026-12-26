@@ -110,3 +110,69 @@ func TestX86ProbeOutsideTrampoline(t *testing.T) {
 		t.Fatal("uretprobe signal handler context")
 	}
 }
+
+func TestPrivilegedControlValidation(t *testing.T) {
+	p := notificationTask(t)
+	p.EffectiveCaps = 1<<capSysAdmin | 1<<capSysModule | 1<<capSysBoot
+	const bad = ^uint64(0)
+	checkCall(t, p, -22, 142, 0, 0, 0)
+	checkCall(t, p, -22, 142, 0xfee1dead, 672274793, bad)
+	checkCall(t, p, 0, 142, 0xfee1dead, 672274793, 0)
+	if string(p.virtual("/proc/sys/kernel/ctrl-alt-del")) != "0\n" {
+		t.Fatal("CAD still enabled")
+	}
+	p = restoreIPC(t, p).tasks[p.ID]
+	if string(p.virtual("/proc/sys/kernel/ctrl-alt-del")) != "0\n" {
+		t.Fatal("lost CAD state")
+	}
+	checkCall(t, p, 0, 142, 0xfee1dead, 672274793, 0x89abcdef)
+	checkCall(t, p, 0, 104, 0, 0, 0, 0)
+	checkCall(t, p, -22, 104, 0, 17, 0, 0)
+	checkCall(t, p, -14, 104, 0, 1, 0, 0)
+	checkCall(t, p, 0, 294, bad, bad, 0, 0, 1)
+	checkCall(t, p, -9, 294, bad, bad, 0, 0, 0)
+	checkCall(t, p, -22, 294, bad, bad, 0, 0, bad)
+	checkCall(t, p, -8, 105, 0, 63)
+	checkCall(t, p, -14, 105, 0, 64)
+	checkCall(t, p, -9, 273, bad, 0, 0)
+	checkCall(t, p, -22, 273, bad, 0, 8)
+	checkCall(t, p, -2, 106, 0x1000)
+	checkCall(t, p, -14, 106, 0)
+	p.Write(0x1000, []byte("/tmp/missing-swap\x00"))
+	for _, nr := range []uint64{224, 225} {
+		checkCall(t, p, -2, nr, 0x1000)
+		checkCall(t, p, -14, nr, 0)
+	}
+}
+
+func TestInvalidKernelFiles(t *testing.T) {
+	p := notificationTask(t)
+	p.EffectiveCaps = 1<<capSysAdmin | 1<<capSysModule
+	const name = "/tmp/bad-image"
+	p.Write(0x1000, []byte(name+"\x00"))
+	p.Write(0x1100, []byte("\x7fELF"))
+	checkCall(t, p, -8, 105, 0x1100, 64)
+	for _, tc := range []struct {
+		size int
+		want int64
+	}{{0, -22}, {63, -8}, {4096, -8}, {8192, -8}} {
+		if err := p.fs().WriteFile(name, make([]byte, tc.size), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fd := p.open(name, 0, 0)
+		if fd < 0 {
+			t.Fatalf("open: %d", fd)
+		}
+		checkCall(t, p, tc.want, 273, uint64(fd))
+		writer := p.open(name, 1, 0)
+		if writer < 0 {
+			t.Fatalf("open writer: %d", writer)
+		}
+		checkCall(t, p, -9, 273, uint64(writer))
+		checkCall(t, p, -26, 273, uint64(fd))
+		checkCall(t, p, 0, 57, uint64(writer))
+		checkCall(t, p, 0, 57, uint64(fd))
+		checkCall(t, p, -22, 224, 0x1000)
+		checkCall(t, p, -22, 225, 0x1000)
+	}
+}

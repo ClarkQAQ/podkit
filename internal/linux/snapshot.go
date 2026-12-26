@@ -92,6 +92,7 @@ type taskImage struct {
 	Process [3]int
 }
 type Machine struct {
+	CADDisabled           bool
 	BPFID                 uint32
 	Platform              string
 	FilterID              uint64
@@ -147,6 +148,7 @@ func (k *Kernel) Snapshot(ctx context.Context, shared *shm.Device, keys func() (
 	img := Machine{Platform: k.Platform, Next: k.next, Hostname: k.Hostname, CPUs: k.CPUs, MemoryMiB: k.MemoryMiB, Uptime: now.Sub(k.started), Devices: devices}
 	img.Usage = k.usage
 	img.DiskUsage, img.Log = k.diskUsage, k.log
+	img.CADDisabled = k.cadDisabled
 	img.ClockAdjustment = k.adjust
 	img.FilterID = k.filterID
 	img.PerfID, img.PerfActive = k.perfID, k.perfActive
@@ -556,6 +558,7 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 	}
 	k.nsSeq = img.NSSeq
 	k.next = img.Next
+	k.cadDisabled = img.CADDisabled
 	k.adjust = img.ClockAdjustment
 	k.filterID = img.FilterID
 	k.perfID = max(k.perfID, img.PerfID)
@@ -577,6 +580,7 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 	k.uts = img.UTS
 	k.wallOffset, k.domain = img.WallOffset, img.Domain
 	k.started = time.Now().Add(-img.Uptime)
+	k.syncQuotaClock()
 	if len(img.Usage.Busy) == k.CPUs {
 		k.usage = img.Usage
 	}

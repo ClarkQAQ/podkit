@@ -41,6 +41,9 @@ func (k *Kernel) logMessage(level int, format string, args ...any) {
 }
 
 func (t *task) syslog(action int32, ptr uint64, n int32) int64 {
+	if !t.hasCapability(capSyslog) {
+		return -1
+	}
 	l := &t.log
 	switch action {
 	case 0, 1:

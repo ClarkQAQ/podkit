@@ -211,7 +211,7 @@ func (t *task) fanMark(f *file, flags, mask, dirfd, ptr uint64) int64 {
 			if ignore == fanIgnore && node.IsDir() {
 				return -21
 			}
-			if t.fanHasOpen(id, true) {
+			if t.hasOpenInode(id, true) {
 				return 0
 			}
 		}
@@ -249,17 +249,6 @@ func (t *task) fanReadable(i vfs.Info) bool {
 	return i.Mode&0004 != 0
 }
 
-func (t *task) fanHasOpen(id uint64, write bool) bool {
-	for _, task := range t.tasks {
-		for _, f := range task.fds {
-			if f.node != nil && (!write || f.flags&3 != 0) && f.node.Stat().Ino == id {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func (g *fanGroup) match(id uint64, mask, required uint32) (uint32, uint32) {
 	w := g.Inodes[id]
 	if mask&inModify != 0 && w.Ignore != 0 && w.Flags&fanSurvive == 0 {
@@ -295,7 +284,7 @@ func (t *task) fanEvent(n *inotify, name string, id, parent uint64, mask, links 
 }
 
 func (t *task) fanDelete(n *inotify, name string, id uint64, dir uint32) {
-	if _, exists := n.Fan.Inodes[id]; exists && (dir != 0 || !t.fanHasOpen(id, false)) {
+	if _, exists := n.Fan.Inodes[id]; exists && (dir != 0 || !t.hasOpenInode(id, false)) {
 		t.fanNotify(n, name, id, 0, inDeleteSelf|dir)
 		delete(n.Fan.Inodes, id)
 	}

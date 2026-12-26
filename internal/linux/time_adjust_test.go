@@ -15,6 +15,8 @@ func TestAdjustGuestTime(t *testing.T) {
 		t.Fatal("tick length")
 	}
 	p.Put32(0x1000, 0x2182) // ADJ_NANO | ADJ_SETOFFSET | ADJ_TAI | ADJ_FREQUENCY
+	checkCall(t, p, -1, 171, 0x1000)
+	p.EffectiveCaps |= 1 << capSysTime
 	p.Put64(0x1010, 100<<16)
 	p.Put64(0x1030, 37)
 	p.words(0x1048, 1<<62, 0)
@@ -65,6 +67,8 @@ func TestVirtualHangup(t *testing.T) {
 	p.Terminal = newTerminal(p.ID, Command{})
 	p.Mask = 1
 	p.addfd(&file{tty: true, input: newStream()}, 0, false)
+	checkCall(t, p, -1, 58)
+	p.EffectiveCaps = 1 << capSysTTYConfig
 	checkCall(t, p, 0, 58)
 	if p.Terminal != nil || p.Pending&1 == 0 || p.ready(0, 1)&16 == 0 {
 		t.Fatal("terminal still attached or missing SIGHUP/POLLHUP")
@@ -76,6 +80,8 @@ func TestVirtualHangup(t *testing.T) {
 
 func TestGuestAccounting(t *testing.T) {
 	p := notificationTask(t)
+	checkCall(t, p, -1, 89, 0)
+	p.EffectiveCaps |= 1<<capSysPacct | 1<<capSysTime
 	p.Write(0x1000, []byte("/acct\x00"))
 	checkCall(t, p, -2, 89, 0x1000)
 	if err := p.FS.WriteFile("/acct", nil, 0600); err != nil {
