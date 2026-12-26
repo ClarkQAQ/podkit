@@ -229,6 +229,21 @@ func (t *task) posixTimer(num uint64, id int32, a, b, c uint64) int64 {
 	if num == 107 {
 		return t.createTimer(id, a, b)
 	}
+	var interval, value time.Duration
+	if num == 110 {
+		// Linux copies and validates the new setting before looking up the ID.
+		if b == 0 {
+			return -22
+		}
+		var err int64
+		interval, value, err = t.readTimerSpec(b, time.Nanosecond)
+		if err != 0 {
+			return err
+		}
+		if value == 0 {
+			interval = 0
+		}
+	}
 	if t.Timers == nil || t.Timers.POSIX[id] == nil {
 		return -22
 	}
@@ -239,19 +254,17 @@ func (t *task) posixTimer(num uint64, id int32, a, b, c uint64) int64 {
 	case 109:
 		return int64(p.Overrun)
 	case 110:
-		if a&^1 != 0 {
-			return -22
-		}
-		interval, value, err := t.readTimerSpec(b, time.Nanosecond)
-		if err != 0 {
-			return err
-		}
 		previous := p.Timer
-		p.Timer.Absolute = a&1 != 0
-		if !p.Timer.Absolute && value != 0 {
-			value = addDuration(p.Timer.now(t.Kernel), value)
+		// common_timer_get observes the hrtimer expiry even after a
+		// SIGEV_NONE timer is disarmed. Only its interval is cleared.
+		if value != 0 || p.Signal != 0 || p.Timer.Clock == 2 || p.Timer.Clock == 3 {
+			p.Timer.Absolute = a&1 != 0
+			if !p.Timer.Absolute && value != 0 {
+				value = addDuration(p.Timer.now(t.Kernel), value)
+			}
+			p.Timer.Deadline = value
 		}
-		p.Timer.Interval, p.Timer.Deadline = interval, value
+		p.Timer.Interval = interval
 		p.Overrun = 0
 		if c != 0 {
 			return t.getTimer(&previous, c, time.Nanosecond)

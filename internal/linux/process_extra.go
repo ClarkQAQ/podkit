@@ -60,13 +60,17 @@ func (t *task) limit(resource uint64) [2]uint64 {
 		v = 8 << 20
 	case 6, 7:
 		v = 65536
+	case 13, 14: // RLIMIT_NICE and RLIMIT_RTPRIO
+		v = 0
 	}
 	return [2]uint64{v, v}
 }
 
 func (t *task) prlimit(pid, resource, set, get uint64) int64 {
-	if resource >= 16 {
-		return -22
+	pid, resource = uint64(uint32(pid)), uint64(uint32(resource))
+	var data [16]byte
+	if set != 0 && !t.Read(set, data[:]) {
+		return -14
 	}
 	p := t
 	if pid != 0 {
@@ -75,15 +79,17 @@ func (t *task) prlimit(pid, resource, set, get uint64) int64 {
 			return -3
 		}
 	}
+	if resource >= 16 {
+		return -22
+	}
 	old := p.limit(resource)
 	if set != 0 {
-		var data [16]byte
-		if !t.Read(set, data[:]) {
-			return -14
-		}
 		cur, maxVal := le.Uint64(data[:]), le.Uint64(data[8:])
 		if cur > maxVal {
 			return -22
+		}
+		if maxVal > old[1] && !t.hasCapability(capSysResource) {
+			return -1
 		}
 		if p.Limits == nil {
 			p.Limits = make(map[uint64][2]uint64)
@@ -454,13 +460,10 @@ func (t *task) ioprio(set bool, which, who, value uint64) int64 {
 }
 
 func (t *task) schedAttr(set bool, pid, ptr, size, flags uint64) int64 {
-	p := t
-	if pid != 0 {
-		p = t.tasks[int(pid)]
+	if int32(pid) < 0 || ptr == 0 {
+		return -22
 	}
-	if p == nil || p.Exited {
-		return -3
-	}
+	pid, size, flags = uint64(uint32(pid)), uint64(uint32(size)), uint64(uint32(flags))
 	var b [56]byte
 	if set {
 		if size != 0 {
@@ -473,22 +476,39 @@ func (t *task) schedAttr(set bool, pid, ptr, size, flags uint64) int64 {
 		if n == 0 {
 			n = 48
 		}
-		if n < 48 {
+		err := t.readStruct(ptr, uint64(n), 48, b[:])
+		if n < 48 || err == -7 {
+			t.Put32(ptr, uint32(len(b)))
 			return -7
 		}
-		if err := t.readStruct(ptr, uint64(n), 48, b[:]); err != 0 {
+		if err != 0 {
 			return err
 		}
+	} else if size < 48 || size > 4096 {
+		return -22
+	}
+	p := t
+	if pid != 0 {
+		p = t.tasks[int(pid)]
+	}
+	if p == nil || p.Exited {
+		return -3
+	}
+	if set {
 		policy := le.Uint32(b[4:])
 		if le.Uint64(b[8:]) != 0 || le.Uint32(b[20:]) != 0 || policy != 0 && policy != 3 && policy != 5 {
 			return -22
 		}
-		p.Nice = min(19, max(-20, int32(le.Uint32(b[16:]))))
+		nice := min(19, max(-20, int32(le.Uint32(b[16:]))))
+		if !t.canRaiseNice(p, nice) {
+			return -1
+		}
+		p.Nice = nice
 		p.Policy = policy
 		t.updatePI()
 		return 0
 	}
-	if flags != 0 || size < 48 || size > 4096 {
+	if flags != 0 {
 		return -22
 	}
 	size = min(size, uint64(len(b)))

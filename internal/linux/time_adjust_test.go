@@ -59,6 +59,9 @@ func TestRestartStoppedSleep(t *testing.T) {
 		t.Fatal("missing restart after SIGCONT")
 	}
 	checkCall(t, p, 0, 128, 0x1000)
+	checkCall(t, p, 0, 128)
+	p.words(0x1000, 0, 0)
+	checkCall(t, p, 0, 101, 0x1000)
 	checkCall(t, p, -4, 128)
 }
 

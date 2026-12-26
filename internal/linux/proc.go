@@ -31,6 +31,13 @@ func (t *task) tgid() int {
 	return t.ID
 }
 
+func (t *task) ppid() int {
+	if parent := t.tasks[t.leader().Parent]; parent != nil {
+		return parent.tgid()
+	}
+	return 0
+}
+
 func (t *task) procTask(id string) *task {
 	pid, err := strconv.Atoi(id)
 	if err != nil || pid < 0 || strconv.Itoa(pid) != id {
@@ -291,13 +298,7 @@ func (e procEntry) stats(comm string) []byte {
 	case e.waiting || e.VForkChild != 0 || e.stopHost != nil:
 		state = "S (sleeping)"
 	}
-	parent := e.Parent
-	if leader := e.tasks[e.tgid()]; leader != nil {
-		parent = leader.Parent
-	}
-	if p := e.tasks[parent]; p != nil {
-		parent = p.tgid()
-	}
+	parent := e.ppid()
 	threads, cpu := 1, e.CPUTime
 	if !e.thread {
 		cpu += e.ExitedCPU

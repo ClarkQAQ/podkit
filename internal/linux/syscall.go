@@ -1254,6 +1254,10 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 90, 91:
 		return t.capabilities(num, a, b)
 	case 92:
+		// arm64_personality rejects PER_LINUX32 without AArch32 EL0.
+		if uint8(a) == perLinux32 && !t.isX86() {
+			return -22
+		}
 		old := t.Personality
 		if uint32(a) != 0xffffffff {
 			t.Personality = uint32(a)
@@ -1279,12 +1283,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 99, 100:
 		return t.robustList(num, a, b, c)
 	case 128:
-		switch t.Restart {
-		case 98, 101, 115:
-			t.X[8], t.Restart = t.Restart, 0
-			return t.syscall(t.X[8], args)
-		}
-		return -4
+		return t.restartSyscall(args)
 	case 133:
 		if b != 8 {
 			return -22
@@ -1295,19 +1294,14 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		return t.block()
 	case 132:
-		old := t.AltStack
-		if a != 0 {
-			t.AltStack = [3]uint64{t.Uint64(a), t.Uint64(a+8) & 0xffffffff, t.Uint64(a + 16)}
-		}
-		if b != 0 {
-			return t.words(b, old[:]...)
-		}
-		return 0
+		return t.sigaltstack(a, b)
 	case 136:
-		if b != 8 {
+		if b > 8 {
 			return -22
 		}
-		return t.words(a, t.Pending&t.Mask)
+		var pending [8]byte
+		le.PutUint64(pending[:], t.Pending&t.Mask)
+		return t.copyout(a, pending[:b])
 	case 139:
 		return t.sigreturn()
 	case 124, 227:
@@ -1373,22 +1367,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 137:
 		return t.sigtimedwait(a, b, c, d)
 	case 140, 141:
-		if a != 0 {
-			return -22
-		}
-		target := t
-		if b != 0 {
-			target = t.tasks[int(b)]
-			if target == nil {
-				return -3
-			}
-		}
-		if num == 141 {
-			return 20 - int64(target.Nice)
-		}
-		target.Nice = min(19, max(-20, int32(c)))
-		t.updatePI()
-		return 0
+		return t.priority(num == 140, uint32(a), uint32(b), int32(c))
 	case 143, 144, 145, 146, 147, 149, 151, 152:
 		return t.setIDs(num, uint32(a), uint32(b), uint32(c))
 	case 148, 150:
@@ -1532,7 +1511,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 172:
 		return int64(t.Group)
 	case 173:
-		return int64(t.Parent)
+		return int64(t.ppid())
 	case 174:
 		return int64(t.ids(false).Real)
 	case 175:

@@ -64,6 +64,29 @@ func (t *task) capabilities(num, header, data uint64) int64 {
 }
 
 func (t *task) scheduler(num, pid, arg, ptr uint64) int64 {
+	pid = uint64(uint32(pid))
+	if num <= 121 && int32(pid) < 0 {
+		return -22
+	}
+	var priority [4]byte
+	switch num {
+	case 118, 119:
+		if num == 118 {
+			ptr = arg
+		} else if int32(arg) < 0 {
+			return -22
+		}
+		if ptr == 0 {
+			return -22
+		}
+		if !t.Read(ptr, priority[:]) {
+			return -14
+		}
+	case 121:
+		if arg == 0 {
+			return -22
+		}
+	}
 	target := t
 	if pid != 0 {
 		target = t.tasks[int(pid)]
@@ -72,13 +95,10 @@ func (t *task) scheduler(num, pid, arg, ptr uint64) int64 {
 		}
 	}
 	switch num {
-	case 118, 119: // sched_setparam, sched_setscheduler
+	case 118, 119:
+		arg = uint64(uint32(arg))
 		if num == 118 {
-			ptr, arg = arg, uint64(target.Policy)
-		}
-		var priority [4]byte
-		if !t.Read(ptr, priority[:]) {
-			return -14
+			arg = uint64(target.Policy)
 		}
 		if arg != 0 && arg != 3 && arg != 5 || le.Uint32(priority[:]) != 0 {
 			return -22
@@ -127,4 +147,54 @@ func (t *task) scheduler(num, pid, arg, ptr uint64) int64 {
 		return -14
 	}
 	return int64(n)
+}
+
+func (t *task) canRaiseNice(target *task, nice int32) bool {
+	return nice >= target.Nice || uint64(20-nice) <= target.limit(13)[0] || t.hasCapability(capSysNice)
+}
+
+// Linux returns 20 - nice, choosing the largest such value over the selected threads.
+func (t *task) priority(set bool, which, who uint32, nice int32) int64 {
+	if which > 2 {
+		return -22
+	}
+	if who == 0 {
+		switch which {
+		case 0:
+			who = uint32(t.ID)
+		case 1:
+			who = uint32(t.pgid())
+		case 2:
+			who = t.ids(false).Real
+		}
+	}
+	nice = min(19, max(-20, nice))
+	result := int64(-3)
+	changed := false
+	for _, p := range t.tasks {
+		if p.Exited || which == 0 && uint32(p.ID) != who || which == 1 && uint32(p.pgid()) != who || which == 2 && p.ids(false).Real != who {
+			continue
+		}
+		if !set {
+			result = max(result, 20-int64(p.Nice))
+			continue
+		}
+		if t.UID != p.UID && t.UID != p.ids(false).Real && !t.hasCapability(capSysNice) {
+			result = -1
+			continue
+		}
+		if !t.canRaiseNice(p, nice) {
+			result = -13
+			continue
+		}
+		p.Nice = nice
+		changed = true
+		if result == -3 {
+			result = 0
+		}
+	}
+	if changed {
+		t.updatePI()
+	}
+	return result
 }

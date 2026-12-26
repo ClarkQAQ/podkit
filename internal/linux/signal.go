@@ -154,16 +154,65 @@ func (t *task) setAction(sig int, action [4]uint64) {
 	}
 }
 
+func (t *task) sigaltstack(ptr, old uint64) int64 {
+	const (
+		disable    = 2
+		autoDisarm = 1 << 31
+	)
+	prev := t.AltStack
+	prev[1] &= autoDisarm
+	sp := t.X[31]
+	onStack := prev[1] == 0 && sp > prev[0] && sp-prev[0] <= prev[2]
+	if prev[2] == 0 {
+		prev[1] |= disable
+	} else if onStack {
+		prev[1] |= 1
+	}
+	if ptr != 0 {
+		var buf [24]byte
+		if !t.Read(ptr, buf[:]) {
+			return -14
+		}
+		if onStack {
+			return -1
+		}
+		stack := [3]uint64{le.Uint64(buf[:]), uint64(le.Uint32(buf[8:])), le.Uint64(buf[16:])}
+		switch stack[1] &^ autoDisarm {
+		case disable:
+			stack[0], stack[2] = 0, 0
+		case 0, 1:
+			minimum := uint64(5120)
+			if t.isX86() {
+				minimum = 2048
+			}
+			if stack[2] < minimum {
+				return -12
+			}
+		default:
+			return -22
+		}
+		t.AltStack = stack
+	}
+	if old != 0 {
+		return t.words(old, prev[:]...)
+	}
+	return 0
+}
+
 func (t *task) sigaction(sig, ptr, old, size uint64) int64 {
-	if sig == 0 || sig > 64 || size != 8 || ptr != 0 && (sig == 9 || sig == 19) {
+	if size != 8 {
+		return -22
+	}
+	var data [32]byte
+	if ptr != 0 && !t.Read(ptr, data[:]) {
+		return -14
+	}
+	sig = uint64(uint32(sig))
+	if sig == 0 || sig > 64 || ptr != 0 && (sig == 9 || sig == 19) {
 		return -22
 	}
 	previous := t.Actions[sig]
 	if ptr != 0 {
-		var data [32]byte
-		if !t.Read(ptr, data[:]) {
-			return -14
-		}
 		var action [4]uint64
 		for i := range action {
 			action[i] = le.Uint64(data[i*8:])
@@ -311,7 +360,13 @@ func (t *task) setStopped(stopped bool, sig int) {
 			if stopped && thread.waiting {
 				switch thread.X[8] {
 				case 98, 101, 115:
+					if thread.X[8] == 115 && (thread.X[1]&1 != 0 || thread.Until.IsZero()) {
+						continue
+					}
 					thread.Restart, thread.X[8] = thread.X[8], 128
+					if thread.X86 != nil {
+						thread.X86.R[0] = 219
+					}
 				}
 			}
 		}
@@ -389,6 +444,9 @@ func (t *task) signalMask() uint64 {
 }
 
 func (t *task) interruptWait(restart bool) {
+	if t.X86 != nil && t.X86Call == 34 { // pause is never restarted by SA_RESTART.
+		restart = false
+	}
 	if tr := t.Ptrace; tr != nil {
 		tr.Pending, tr.Recheck = false, false
 	}
@@ -401,7 +459,7 @@ func (t *task) interruptWait(restart bool) {
 			return
 		}
 	}
-	if t.X[8] == 128 && t.Restart != 0 {
+	if t.X[8] == 128 && (t.Restart == 98 || t.Restart == 101 || t.Restart == 115) {
 		t.X[8], t.Restart = t.Restart, 0
 	}
 	result, interrupt := t.interruptSocket()
@@ -543,6 +601,7 @@ func (t *task) deliverARM(sig int, info signalInfo, a [4]uint64, sp uint64) {
 	t.X[30], t.X[31], t.PC = ret, frame, a[0]
 }
 func (t *task) sigreturn() int64 {
+	t.Restart = 0
 	if t.X86 != nil {
 		return t.sigreturnX86()
 	}

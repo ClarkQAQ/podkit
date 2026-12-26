@@ -648,6 +648,7 @@ func (t *task) execFile(name string, args, env []string, node *vfs.Node) error {
 		t.engine.Invalidate()
 	}
 	t.resetSignalHandlers()
+	t.Restart = 0
 	t.AltStack = [3]uint64{0, 2, 0}
 	t.Rseq = rseqRegistration{}
 	t.ThreadKeyring, t.ProcessKeyring = 0, 0
@@ -1085,6 +1086,7 @@ func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
 		return -22
 	}
 	c := *t
+	c.Restart = 0
 	c.SeccompWait = nil
 	c.Ptrace = nil
 	if flags&cloneClearSighand != 0 {

@@ -64,7 +64,39 @@ func (t *task) clockTime(num, clock, ptr uint64) int64 {
 	return t.words(ptr, uint64(now/time.Second), uint64(now%time.Second))
 }
 
+// A restarted relative sleep retains its absolute expiry in the kernel
+// restart block. A subsequent explicit restart sees that expired deadline.
+const expiredSleep = ^uint64(0)
+
+func (t *task) restartSyscall(args [6]uint64) int64 {
+	switch t.Restart {
+	case expiredSleep:
+		return 0
+	case 101, 115:
+		if !t.Until.IsZero() && !t.timeout(0) {
+			return t.block()
+		}
+		t.Restart = expiredSleep
+		return 0
+	case 98:
+		ret := t.futex(98, args)
+		if !t.waiting {
+			t.Restart = 0
+		}
+		return ret
+	}
+	return -4
+}
+
 func (t *task) nanosleep(clock int32, flags, ptr uint64) int64 {
+	t.Restart = 0
+	switch clock {
+	case 0, 1, 2, 3, 7, 8, 9, 11:
+	case 4, 5, 6:
+		return -95
+	default:
+		return -22
+	}
 	delay, err := t.readTimespec(ptr)
 	if err != 0 {
 		return err
@@ -95,9 +127,7 @@ func (t *task) nanosleep(clock int32, flags, ptr uint64) int64 {
 		}
 		t.SleepCPU = 0
 		return 0
-	case 4, 5, 6:
-		return -95
-	default:
+	case 3:
 		return -22
 	}
 	if t.timeout(delay) {
