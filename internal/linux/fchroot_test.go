@@ -14,6 +14,7 @@ func checkWorkingDirectory(t *testing.T, p *task, want string) {
 
 func TestFchrootDirectory(t *testing.T) {
 	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysChroot
 	if err := p.FS.MkdirAll("/box/sub", 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +70,7 @@ func TestFchrootErrors(t *testing.T) {
 
 func TestFailFSRoot(t *testing.T) {
 	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysChroot
 	if p.open("/", 0x204000, 0) != 0 {
 		t.Fatal("open root")
 	}

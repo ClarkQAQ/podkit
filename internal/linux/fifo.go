@@ -43,12 +43,12 @@ func (t *task) mknodat(name string, mode, dev uint32) int64 {
 		if dev != 0 {
 			return -1
 		}
-	case 0060000:
+	case vfs.Directory, 0060000:
 		return -1
 	default:
 		return -22
 	}
-	if err := t.fs().CreateNode(name, mode&0177777&^t.Umask); err != nil {
+	if err := t.creator().CreateNode(name, mode&0177777&^t.Umask); err != nil {
 		return errno(err)
 	}
 	t.pathEvent(name, inCreate, 0)

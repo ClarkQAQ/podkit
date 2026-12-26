@@ -309,7 +309,10 @@ func (t *task) changeRoot(ptr uint64) int64 {
 	if !n.IsDir() {
 		return -20
 	}
-	if t.UID != 0 {
+	if code := t.checkAccess(n.Stat(), 1, true); code != 0 {
+		return code
+	}
+	if !t.hasCapability(capSysChroot) {
 		return -1
 	}
 	cwd := t.cwdPath()
@@ -346,12 +349,10 @@ func (t *task) directoryFD(fd int32) (string, int64) {
 }
 
 func (t *task) checkAccess(info vfs.Info, mode uint32, effective bool) int64 {
-	uid, gid := t.UID, t.GID
-	if effective && t.FSUID != nil {
-		uid = *t.FSUID
-	}
-	if effective && t.FSGID != nil {
-		gid = *t.FSGID
+	user, group := t.ids(false), t.ids(true)
+	uid, gid := user.Real, group.Real
+	if effective {
+		uid, gid = user.FS, group.FS
 	}
 	if uid == 0 {
 		if mode&1 != 0 && info.Mode&vfs.TypeMask == vfs.Regular && info.Mode&0111 == 0 {
@@ -378,7 +379,7 @@ func (t *task) fchroot(fd int32, flags uint32) int64 {
 	if err != 0 {
 		return err
 	}
-	if t.UID != 0 {
+	if !t.hasCapability(capSysChroot) {
 		if fd != fdFailFSRoot || !t.NoNewPrivs {
 			return -1
 		}

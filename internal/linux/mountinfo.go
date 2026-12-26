@@ -128,6 +128,20 @@ func mountOptions(m vfs.GuestMount) string {
 	if m.Size != 0 {
 		opts += fmt.Sprintf(",size=%d", m.Size)
 	}
+	if m.QuotaTypes&1 != 0 {
+		opts += ",usrquota"
+	}
+	if m.QuotaTypes&2 != 0 {
+		opts += ",grpquota"
+	}
+	for i, kind := range []string{"usrquota", "grpquota"} {
+		if m.QuotaBytes[i] != 0 {
+			opts += fmt.Sprintf(",%s_block_hardlimit=%d", kind, m.QuotaBytes[i])
+		}
+		if m.QuotaInodes[i] != 0 {
+			opts += fmt.Sprintf(",%s_inode_hardlimit=%d", kind, m.QuotaInodes[i])
+		}
+	}
 	return opts
 }
 

@@ -2,6 +2,16 @@ package linux
 
 import "github.com/ClarkQAQ/podkit/internal/memory"
 
+const (
+	sealSeal = 1 << iota
+	sealShrink
+	sealGrow
+	sealWrite
+	sealFutureWrite
+	sealExec
+	sealWrites = sealWrite | sealFutureWrite
+)
+
 func (t *task) sealed(addr, n uint64) bool {
 	if n == 0 {
 		return false
@@ -82,7 +92,7 @@ func (t *task) remapFilePages(addr, n, prot, offset, flags uint64) int64 {
 	defer node.Close()
 	pages := make([]*[memory.PageSize]byte, n/memory.PageSize)
 	for i := range pages {
-		pages[i], err = node.SharedPage(int64(offset+uint64(i)) * memory.PageSize)
+		pages[i], err = node.SharedPageAs(int64(offset+uint64(i))*memory.PageSize, t.hasCapability(capSysResource))
 		if err != nil {
 			return errno(err)
 		}

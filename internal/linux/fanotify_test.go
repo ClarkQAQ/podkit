@@ -84,6 +84,8 @@ func TestFanotifyFIDQueueAndHandle(t *testing.T) {
 	if len(q.fds) != 2 || q.ready(0, 1) != 0 {
 		t.Fatal("FID delivery allocated descriptors or left unread events")
 	}
+	checkCall(t, q, -1, 265, 1, 0x2124, 0)
+	q.EffectiveCaps |= 1 << capDACReadSearch
 	checkCall(t, q, 2, 265, 1, 0x2124, 0)
 	checkCall(t, q, 0, 57, 2)
 	checkCall(t, q, -11, 63, 0, 0x2000, 60)

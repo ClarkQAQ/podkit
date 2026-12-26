@@ -35,12 +35,13 @@ func errno(e error) int64 {
 	}{
 		{syscall.EPERM, 1}, {fs.ErrNotExist, 2}, {syscall.ENOEXEC, 8},
 		{syscall.EBADF, 9}, {syscall.EAGAIN, 11}, {syscall.ENOMEM, 12},
-		{fs.ErrPermission, 13}, {syscall.EBUSY, 16}, {fs.ErrExist, 17},
+		{fs.ErrPermission, 13}, {syscall.EBUSY, 16},
+		{syscall.ENOTEMPTY, 39}, {fs.ErrExist, 17}, // ENOTEMPTY also matches fs.ErrExist.
 		{syscall.EXDEV, 18}, {syscall.ENODEV, 19}, {syscall.ENOTDIR, 20},
 		{syscall.EISDIR, 21}, {syscall.EINVAL, 22}, {syscall.ENOTTY, 25},
 		{syscall.ENOSPC, 28}, {syscall.EROFS, 30}, {io.ErrClosedPipe, 32},
-		{syscall.EPIPE, 32}, {syscall.ENOTEMPTY, 39}, {syscall.ELOOP, 40},
-		{syscall.ENOTSUP, 95}, {syscall.ENAMETOOLONG, 36}, {syscall.EFBIG, 27},
+		{syscall.EPIPE, 32}, {syscall.ELOOP, 40},
+		{syscall.ENOTSUP, 95}, {syscall.ENAMETOOLONG, 36}, {syscall.EFBIG, 27}, {syscall.EDQUOT, 122}, {syscall.ERANGE, 34},
 	} {
 		if errors.Is(e, item.e) {
 			return -item.n
@@ -408,6 +409,10 @@ func (t *task) procMaps(details bool) []byte {
 	return b
 }
 
+func (t *task) creator() vfs.Creator {
+	return t.fs().As(t.ids(false).FS, t.ids(true).FS, t.hasCapability(capSysResource))
+}
+
 func (t *task) open(name string, flags int, mode uint32) int64 {
 	return t.openFile(name, flags, mode, false)
 }
@@ -488,7 +493,7 @@ func (t *task) openFile(name string, flags int, mode uint32, anonymous bool) int
 			_, err := t.fs().Lookup(name, false)
 			creating = errors.Is(err, fs.ErrNotExist)
 		}
-		n, err := t.fs().OpenAs(name, flags, mode&^t.Umask, t.ids(false).FS, t.ids(true).FS)
+		n, err := t.creator().Open(name, flags, mode&^t.Umask)
 		if err != nil {
 			return errno(err)
 		}
@@ -792,7 +797,7 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 			if f.seals&8 != 0 || f.seals&4 != 0 && *offset+int64(len(b)) > f.node.Stat().Size {
 				return -1
 			}
-			n, err = f.node.WriteAt(b, *offset)
+			n, err = f.node.WriteAtAs(b, *offset, t.hasCapability(capSysResource))
 		default:
 			return -9
 		}
@@ -993,7 +998,7 @@ func (s commandStream) Write(buf []byte) (int, error) {
 	if f.node == nil {
 		return 0, io.ErrClosedPipe
 	}
-	n, err := f.node.WriteAt(buf, f.offset)
+	n, err := f.node.WriteAtAs(buf, f.offset, s.t.hasCapability(capSysResource))
 	f.offset += int64(n)
 	return n, err
 }
@@ -1005,12 +1010,19 @@ func (f *file) resize(size int64) int64 {
 	}
 	return errno(f.node.Truncate(size))
 }
-func (f *file) allocate(mode, off, length uint64) int64 {
+func (f *file) allocate(mode, off, length uint64, exempt bool) int64 {
 	if f == nil || f.node == nil || f.flags&3 == 0 {
 		return -9
 	}
 	if int64(off) < 0 || int64(length) <= 0 || int64(off+length) < 0 {
 		return -22
+	}
+	if mode <= 1 && f.node.QuotaTypes() != 0 {
+		end := int64(off + length)
+		if mode == 0 && f.seals&sealGrow != 0 && end > f.node.Stat().Size {
+			return -1
+		}
+		return errno(f.node.Preallocate(int64(off), end, mode == 1, exempt))
 	}
 	switch mode {
 	case 0:

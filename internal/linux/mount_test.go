@@ -12,6 +12,7 @@ import (
 
 func TestMountAPI(t *testing.T) {
 	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysAdmin
 	for i, s := range []string{"tmpfs", "mode", "0700", "/tmp/a", "", "/tmp/b", "/tmp/c", "/tmp/d"} {
 		p.Write(0x1000+uint64(i)*0x100, []byte(s+"\x00"))
 		if strings.HasPrefix(s, "/") {
@@ -67,6 +68,7 @@ func TestMountAPI(t *testing.T) {
 
 func TestPivotGuest(t *testing.T) {
 	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysAdmin
 	for i, s := range []string{"tmpfs", "/tmp/root", "/tmp/root/old", "/old", "/old/proc", "/proc", "proc"} {
 		p.Write(0x1000+uint64(i)*0x100, []byte(s+"\x00"))
 	}
@@ -139,6 +141,7 @@ func TestRootfsFreeSpace(t *testing.T) {
 
 func TestRecursiveBindAndRemount(t *testing.T) {
 	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysAdmin
 	for i, s := range []string{"tmpfs", "/tmp/src", "/tmp/dst", "/tmp/src/nested", "size=8k", "/tmp/dst/nested", "size=4k", "/tmp/moved"} {
 		p.Write(0x1000+uint64(i)*0x100, []byte(s+"\x00"))
 	}
@@ -181,9 +184,9 @@ func TestQuotaInactive(t *testing.T) {
 	checkCall(t, p, -15, 60, 0x80000500, 0x1000)
 	checkCall(t, p, -9, 443, 0, 0x80000400)
 	checkCall(t, p, 0, 56, atCWD, 0x1000, 0)
-	checkCall(t, p, -3, 443, 0, 0x80000400)
-	checkCall(t, p, -3, 443, 0, 0x80000501)
-	checkCall(t, p, -95, 443, 0, 0x80000200)
+	checkCall(t, p, -38, 443, 0, 0x80000400)
+	checkCall(t, p, -38, 443, 0, 0x80000501)
+	checkCall(t, p, -38, 443, 0, 0x80000200)
 }
 
 func TestAlpineMount(t *testing.T) {
@@ -218,7 +221,7 @@ umount /tmp/s
 umount /tmp/b
 umount /tmp/a
 cat /tmp/a/old`
-	proc, err := k.Spawn(ctx, Command{Path: "sh", Args: []string{"-c", cmd}})
+	proc, err := k.Spawn(ctx, Command{Path: "sh", Args: []string{"-c", cmd}, Capabilities: 1 << capSysAdmin})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,4 +231,99 @@ cat /tmp/a/old`
 	if err != nil || result.ExitCode != 0 || string(out) != "new\nsecond\n0\ncovered\n" || len(stderr) != 0 {
 		t.Fatalf("exit=%+v err=%v stdout=%q stderr=%q", result, err, out, stderr)
 	}
+}
+
+func TestMountCredentialChecks(t *testing.T) {
+	p := notificationTask(t)
+	p.Write(0x1000, []byte("tmpfs\x00"))
+	p.Write(0x1100, []byte("/tmp\x00"))
+	checkCall(t, p, -1, 39, 0x1100, 0)
+	checkCall(t, p, -1, 40, 0x1000, 0x1100, 0x1000)
+	checkCall(t, p, -1, 41, 0x1100, 0x1100)
+	checkCall(t, p, -1, 51, 0x1100)
+	checkCall(t, p, -1, 428, atCWD, 0x1100, 1)
+	checkCall(t, p, -1, 429, atCWD, 0, atCWD, 0, 1<<31)
+	checkCall(t, p, -1, 430, 0x1000, 0)
+	checkCall(t, p, -22, 431, ^uint64(0), 6)
+	checkCall(t, p, -22, 432, ^uint64(0), 4)
+	checkCall(t, p, -1, 432, ^uint64(0), 0)
+	checkCall(t, p, -1, 433, atCWD, 0x1100, 0)
+	checkCall(t, p, -22, 442, atCWD, 0x1100, 0, 0, 31)
+	checkCall(t, p, -1, 442, atCWD, 0x1100, 0, 0, 32)
+	checkCall(t, p, -22, 467, atCWD, 0x1100, 1, 0, 32)
+
+	const caps = 1<<capSysAdmin | 1<<capSysChroot
+	p.PermittedCaps = caps
+	p.Put64(0x1200, 0x20080522)
+	checkCall(t, p, 0, 90, 0x1200, 0x1300)
+	if p.Uint64(0x1300) != caps<<32 {
+		t.Fatal("incorrect permitted set")
+	}
+	p.Put32(0x1300, caps)
+	checkCall(t, p, 0, 91, 0x1200, 0x1300)
+	checkCall(t, p, 0, 430, 0x1000, 0)
+	p.Put64(0x1300, 0)
+	checkCall(t, p, 0, 91, 0x1200, 0x1300)
+	checkCall(t, p, -1, 430, 0x1000, 0)
+	p.Put64(0x1300, caps<<32|caps)
+	checkCall(t, p, -1, 91, 0x1200, 0x1300)
+}
+
+func TestMountContextLifecycle(t *testing.T) {
+	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysAdmin
+	p.Write(0x1000, []byte("tmpfs\x00"))
+	p.Write(0x1100, []byte("mode\x00"))
+	p.Write(0x1200, []byte("0755\x00"))
+	checkCall(t, p, 0, 430, 0x1000, 1)
+	checkCall(t, p, -22, 431, 0, 6, 0, 0, 1)
+	checkCall(t, p, -22, 431, 0, 1, 0x1100, 0)
+	checkCall(t, p, -16, 431, 0, 7)
+	checkCall(t, p, -22, 432, 0)
+	checkCall(t, p, 0, 431, 0, 1, 0x1100, 0x1200)
+	checkCall(t, p, 0, 431, 0, 6)
+	checkCall(t, p, -16, 431, 0, 6)
+	checkCall(t, p, -16, 431, 0, 1, 0x1100, 0x1200)
+	checkCall(t, p, 1, 432, 0)
+	checkCall(t, p, -16, 432, 0)
+}
+
+func TestTmpfsQuotaAccounting(t *testing.T) {
+	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysAdmin
+	for i, s := range []string{"tmpfs", "/tmp", "usrquota", "/tmp/file", "/tmp/link"} {
+		p.Write(0x1000+uint64(i)*0x100, []byte(s+"\x00"))
+	}
+	checkCall(t, p, 0, 40, 0x1000, 0x1100, 0x1000, 0, 0x1200)
+	checkCall(t, p, 0, 56, atCWD, 0x1100, 0)
+	checkCall(t, p, 0, 443, 0, 0x80000100)
+	checkCall(t, p, -22, 443, 0, 0x80000102)
+	checkCall(t, p, -3, 443, 0, 0x80000401)
+	checkCall(t, p, -14, 443, 0, 0x80000400)
+	checkCall(t, p, 0, 443, 0, 0x80000400, 0, 0x1500)
+	if p.Uint64(0x1500) != 5 {
+		t.Fatal("wrong quota format")
+	}
+	checkCall(t, p, 0, 443, 0, 0x80000500, 0, 0x1500)
+	if p.Uint64(0x1500) != 604800 || p.Uint64(0x1510) != 7<<32|1<<16 {
+		t.Fatal("wrong grace period or quota flags")
+	}
+	usage := func(space, inodes uint64) {
+		t.Helper()
+		checkCall(t, p, 0, 443, 0, 0x80000700, 0, 0x1500)
+		if p.Uint64(0x1510) != space || p.Uint64(0x1528) != inodes || p.Uint64(0x1540) != 63 {
+			t.Fatalf("quota usage %d bytes, %d inodes, want %d bytes and %d inodes", p.Uint64(0x1510), p.Uint64(0x1528), space, inodes)
+		}
+	}
+	usage(0, 1)
+	checkCall(t, p, 1, 56, atCWD, 0x1300, 0x42, 0600)
+	checkCall(t, p, 1, 64, 1, 0x1800, 1)
+	checkCall(t, p, 0, 37, atCWD, 0x1300, atCWD, 0x1400)
+	usage(4096, 2)
+	checkCall(t, p, 0, 35, atCWD, 0x1300)
+	checkCall(t, p, 0, 35, atCWD, 0x1400)
+	checkCall(t, p, 1, 68, 1, 0x1800, 1, 1<<20)
+	usage(8192, 2)
+	checkCall(t, p, 0, 57, 1)
+	usage(0, 1)
 }

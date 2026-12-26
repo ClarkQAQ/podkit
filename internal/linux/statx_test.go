@@ -31,6 +31,7 @@ func TestStatxMountID(t *testing.T) {
 func TestStatxMountNamespace(t *testing.T) {
 	const path, kind, out = 0x1000, 0x1100, 0x1200
 	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysAdmin
 	if err := p.fs().Mkdir("/tmp/statx", 0755); err != nil {
 		t.Fatal(err)
 	}

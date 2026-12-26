@@ -35,6 +35,7 @@ func TestResourceLimits(t *testing.T) {
 
 func TestOpenat2AndChroot(t *testing.T) {
 	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysChroot
 	p.Write(0x1000, []byte("/jail\x00"))
 	checkCall(t, p, 0, 34, atCWD, 0x1000, 0755)
 	checkCall(t, p, 0, 56, atCWD, 0x1000, 0x204000)
@@ -122,6 +123,7 @@ func TestInotifyHardlinkAndPrivateMount(t *testing.T) {
 	}
 	checkCall(t, p, 2, 27, 0, 0x1300, inCreate|inModify)
 	q := ipcPeer(p)
+	q.EffectiveCaps = 1 << capSysAdmin
 	checkCall(t, q, 0, 97, cloneMount)
 	checkCall(t, q, 0, 40, 0x1200, 0x1300, 0x1200, 0, 0)
 	checkCall(t, q, 0, 56, atCWD, 0x1000, 0x42, 0600)
@@ -215,6 +217,7 @@ func TestClonePidFDAndRemoteIO(t *testing.T) {
 
 func TestNamespaceIsolation(t *testing.T) {
 	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysAdmin
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Interpret, p.Stopped, p.next = true, true, p.ID
@@ -253,6 +256,7 @@ func TestNamespaceIsolation(t *testing.T) {
 
 func TestNamespaceSnapshot(t *testing.T) {
 	p := notificationTask(t)
+	p.EffectiveCaps = 1 << capSysAdmin
 	p.Write(0x1100, []byte("/tmp\x00"))
 	p.Write(0x1200, []byte("tmpfs\x00"))
 	checkCall(t, p, 0, 97, cloneMount|cloneUTS)
@@ -278,6 +282,8 @@ func TestFileHandlesAndAttributes(t *testing.T) {
 	checkCall(t, p, -75, 264, atCWD, 0x1000, 0x1200, 0x1300, 0)
 	checkCall(t, p, 0, 264, atCWD, 0x1000, 0x1200, 0x1300, 0)
 	checkCall(t, p, 0, 38, atCWD, 0x1000, atCWD, 0x1100)
+	checkCall(t, p, -1, 265, 0, 0x1200, 0)
+	p.EffectiveCaps |= 1 << capDACReadSearch
 	checkCall(t, p, 1, 265, 0, 0x1200, 0)
 	checkCall(t, p, 3, 68, 0, 0x1000, 3, 8192)
 	checkCall(t, p, 0, 451, 1, 0x1400, 0x1500, 0)

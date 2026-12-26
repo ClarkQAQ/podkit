@@ -202,7 +202,7 @@ func (t *task) rename(old, name string, flags uint64) int64 {
 	if len(t.notifiers) != 0 && flags&vfs.RenameExchange == 0 {
 		replaced, _ = t.fs().Lookup(name, false)
 	}
-	if err := t.fs().RenameAt2(old, name, uint32(flags)); err != nil {
+	if err := t.creator().RenameAt2(old, name, uint32(flags)); err != nil {
 		return errno(err)
 	}
 	if len(t.notifiers) != 0 && old != name {

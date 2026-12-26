@@ -199,7 +199,7 @@ func (t *task) splice(num uint64, in, out *file, src, dst, size, flags uint64) i
 		if out.seals&8 != 0 || out.seals&4 != 0 && positions[1]+int64(n) > out.node.Stat().Size {
 			return -1
 		}
-		n, err = out.node.WriteAt(buf, positions[1])
+		n, err = out.node.WriteAtAs(buf, positions[1], t.hasCapability(capSysResource))
 	default:
 		return -22
 	}

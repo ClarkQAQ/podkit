@@ -69,6 +69,9 @@ func (t *task) unshare(flags uint64) int64 {
 	if flags & ^uint64(cloneUTS|cloneMount|0x600) != 0 {
 		return -22
 	}
+	if flags&(cloneUTS|cloneMount) != 0 && !t.hasCapability(capSysAdmin) {
+		return -1
+	}
 	if flags&cloneUTS != 0 {
 		id := t.UTS
 		t.newUTS()
@@ -113,6 +116,9 @@ func (t *task) setns(f *file, flags uint64) int64 {
 		if flags == 0 || flags&^(uint64(cloneUTS|cloneMount)) != 0 {
 			return -22
 		}
+		if !t.hasCapability(capSysAdmin) {
+			return -1
+		}
 		if flags&cloneMount != 0 {
 			t.MntNS = p.MntNS
 			t.FSGroup = 0
@@ -124,6 +130,9 @@ func (t *task) setns(f *file, flags uint64) int64 {
 	}
 	if f.ns.ID == 0 || flags != 0 && flags != f.ns.Type {
 		return -22
+	}
+	if !t.hasCapability(capSysAdmin) {
+		return -1
 	}
 	if f.ns.Type == cloneMount {
 		t.MntNS = f.ns.ID

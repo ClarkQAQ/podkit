@@ -1,6 +1,8 @@
 package linux
 
 import (
+	"time"
+
 	"github.com/ClarkQAQ/podkit/internal/vfs"
 )
 
@@ -60,15 +62,25 @@ func (t *task) nameHandle(fd, ptr, handle, id, flags uint64) int64 {
 }
 
 func (t *task) openHandle(f *file, ptr, flags uint64) int64 {
+	var h [24]byte
+	if !t.Read(ptr, h[:8]) {
+		return -14
+	}
+	length, kind := le.Uint32(h[:]), le.Uint32(h[4:])
+	if length == 0 || length > 128 || int32(kind) < 0 {
+		return -22
+	}
 	if f == nil || f.node == nil {
 		return -9
 	}
-	var h [24]byte
-	if !t.Read(ptr, h[:]) {
-		return -14
+	if !t.hasCapability(capDACReadSearch) {
+		return -1
 	}
-	if le.Uint32(h[:]) != 16 || le.Uint32(h[4:]) != 1 {
+	if length != 16 || kind != 1 {
 		return -22
+	}
+	if !t.Read(ptr+8, h[8:]) {
+		return -14
 	}
 	m := mountFor(t.mountTable(), f.node.Path())
 	if m.ID != le.Uint64(h[16:]) {
@@ -172,4 +184,50 @@ func (t *task) fileFlags(f *file, set bool, ptr uint64) int64 {
 		return -14
 	}
 	return 0
+}
+
+func (t *task) utimensat(fd, path, ptr uint64, flags uint32) int64 {
+	const (
+		now  = 0x3fffffff
+		omit = 0x3ffffffe
+	)
+	var raw [32]byte
+	nsec := [2]uint64{now, now}
+	if ptr != 0 {
+		if !t.Read(ptr, raw[:]) {
+			return -14
+		}
+		nsec = [2]uint64{le.Uint64(raw[8:]), le.Uint64(raw[24:])}
+		// Linux skips even pathname and flag checks when both times are omitted.
+		if nsec[0] == omit && nsec[1] == omit {
+			return 0
+		}
+	}
+	byFD := path == 0 && int32(fd) != -100
+	if flags&^(atNoFollow|atEmptyPath) != 0 || byFD && flags != 0 {
+		return -22
+	}
+	if byFD {
+		flags = atEmptyPath
+	}
+	n, code := t.attributeNode(fd, path, uint64(flags), !byFD)
+	if code != 0 {
+		return code
+	}
+	stat := n.Stat()
+	times := [2]int64{stat.Atime, stat.Mtime}
+	stamp := time.Now().UnixNano()
+	for i, ns := range nsec {
+		switch ns {
+		case now:
+			times[i] = stamp
+		case omit:
+		default:
+			if ns >= 1_000_000_000 {
+				return -22
+			}
+			times[i] = int64(le.Uint64(raw[i*16:]))*1_000_000_000 + int64(ns)
+		}
+	}
+	return t.pathResult(n.Path(), inAttrib, n.Chtimes(times[0], times[1]))
 }

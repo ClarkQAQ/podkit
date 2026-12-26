@@ -3,6 +3,7 @@ package linux
 import (
 	"math"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -10,8 +11,8 @@ import (
 )
 
 type mountContext struct {
-	Mount       vfs.GuestMount
-	Tree, Ready bool
+	Mount                vfs.GuestMount
+	Tree, Ready, Mounted bool
 }
 
 func (t *task) mountPath(fd, ptr uint64, empty bool) (string, int64) {
@@ -79,6 +80,39 @@ func (t *task) mountOption(m *vfs.GuestMount, key, value string) int64 {
 	base := 10
 	mult := uint64(1)
 	switch key {
+	case "quota", "usrquota", "grpquota":
+		if m.Type != "tmpfs" || value != "" {
+			return -22
+		}
+		if key != "grpquota" {
+			m.QuotaTypes |= 1
+		}
+		if key != "usrquota" {
+			m.QuotaTypes |= 2
+		}
+		return 0
+	case "usrquota_block_hardlimit", "grpquota_block_hardlimit", "usrquota_inode_hardlimit", "grpquota_inode_hardlimit":
+		if m.Type != "tmpfs" || value == "" {
+			return -22
+		}
+		if shift := strings.IndexByte("kmgtpe", value[len(value)-1]|0x20); shift >= 0 {
+			mult <<= 10 * (shift + 1)
+			value = value[:len(value)-1]
+		}
+		v, err := strconv.ParseUint(value, 0, 64)
+		if err != nil || v == 0 || v > math.MaxInt64/mult {
+			return -22
+		}
+		kind := 0
+		if strings.HasPrefix(key, "grp") {
+			kind = 1
+		}
+		if strings.Contains(key, "_block_") {
+			m.QuotaBytes[kind] = v * mult
+		} else {
+			m.QuotaInodes[kind] = v * mult
+		}
+		return 0
 	case "mode":
 		base = 8
 	case "uid", "gid":
@@ -146,6 +180,9 @@ func (t *task) mountLegacy(srcPtr, dstPtr, kindPtr, flags, data uint64) int64 {
 	dst, err := t.mountPath(atCWD, dstPtr, false)
 	if err != 0 {
 		return err
+	}
+	if !t.hasCapability(capSysAdmin) {
+		return -1
 	}
 	if flags&0xffff0000 == 0xc0ed0000 {
 		flags &= 0xffff
@@ -218,13 +255,45 @@ func (t *task) mountLegacy(srcPtr, dstPtr, kindPtr, flags, data uint64) int64 {
 	return errno(t.fs().MountGuest(m))
 }
 
-func (t *task) configMount(f *file, cmd, key, value uint64) int64 {
+func (t *task) configMount(f *file, cmd, key, value uint64, aux int32) int64 {
+	cmd = uint64(uint32(cmd))
+	switch cmd {
+	case 0:
+		if key == 0 || value != 0 || aux != 0 {
+			return -22
+		}
+	case 1:
+		if key == 0 || value == 0 || aux != 0 {
+			return -22
+		}
+	case 2:
+		if key == 0 || value == 0 || aux <= 0 || aux > 1<<20 {
+			return -22
+		}
+	case 3, 4:
+		if key == 0 || value == 0 || aux < 0 && aux != -100 {
+			return -22
+		}
+	case 5:
+		if key == 0 || value != 0 || aux < 0 {
+			return -22
+		}
+	case 6, 7, 8:
+		if key != 0 || value != 0 || aux != 0 {
+			return -22
+		}
+	default:
+		return -95
+	}
 	if f == nil {
 		return -9
 	}
 	ctx := f.mount
-	if ctx == nil || ctx.Tree || ctx.Ready {
+	if ctx == nil || ctx.Tree {
 		return -22
+	}
+	if ctx.Ready {
+		return -16
 	}
 	switch cmd {
 	case 0, 1:
@@ -241,14 +310,14 @@ func (t *task) configMount(f *file, cmd, key, value uint64) int64 {
 		}
 		return t.mountOption(&ctx.Mount, k, v)
 	case 6, 8:
-		if ctx.Mount.Target != "" {
-			return -22
+		if ctx.Mounted || ctx.Mount.Target != "" {
+			return -16
 		}
 		ctx.Ready = true
 		return 0
 	case 7:
 		if ctx.Mount.Target == "" {
-			return -22
+			return -16
 		}
 		return errno(t.fs().RemountGuest(ctx.Mount))
 	}
@@ -257,6 +326,15 @@ func (t *task) configMount(f *file, cmd, key, value uint64) int64 {
 
 func (t *task) mountAttr(ptr, size uint64) (uint64, uint64, int64) {
 	var attr [32]byte
+	if size > 4096 {
+		return 0, 0, -7
+	}
+	if size < 32 {
+		return 0, 0, -22
+	}
+	if !t.hasCapability(capSysAdmin) {
+		return 0, 0, -1
+	}
 	if err := t.readStruct(ptr, size, 32, attr[:]); err != 0 {
 		return 0, 0, err
 	}
@@ -268,16 +346,29 @@ func (t *task) mountAttr(ptr, size uint64) (uint64, uint64, int64) {
 }
 
 func (t *task) pivotRoot(newPtr, oldPtr uint64) int64 {
+	dir := func(ptr uint64) (string, int64) {
+		n, err := t.attributeNode(atCWD, ptr, 0, true)
+		if err != 0 {
+			return "", err
+		}
+		if !n.IsDir() {
+			return "", -20
+		}
+		return n.Path(), 0
+	}
+	root, err := dir(newPtr)
+	if err != 0 {
+		return err
+	}
+	old, err := dir(oldPtr)
+	if err != 0 {
+		return err
+	}
+	if !t.hasCapability(capSysAdmin) {
+		return -1
+	}
 	if t.Root != "" {
 		return -22
-	}
-	root, err := t.mountPath(atCWD, newPtr, false)
-	if err != 0 {
-		return err
-	}
-	old, err := t.mountPath(atCWD, oldPtr, false)
-	if err != 0 {
-		return err
 	}
 	if ex := t.fs().PivotGuest(root, old); ex != nil {
 		return errno(ex)
@@ -335,8 +426,7 @@ func (t *task) relocateMounts(relocate func(string) string) {
 	}
 }
 
-// Guest filesystems have no active user, group or project quota accounting.
-func (t *task) quota(num, a, b uint64) int64 {
+func (t *task) quota(num, a, b, id, ptr uint64) int64 {
 	cmd := uint32(a)
 	if num == 443 {
 		if t.fds[int(a)] == nil {
@@ -348,17 +438,19 @@ func (t *task) quota(num, a, b uint64) int64 {
 		return -22
 	}
 	op := cmd >> 8
-	if num == 60 {
-		if b == 0 && op == 0x800001 {
-			return 0
-		}
-		name, err := t.mountPath(atCWD, b, false)
-		if err != 0 {
-			return err
-		}
-		if !strings.HasPrefix(name, "/dev/vd") || len(name) != 8 {
-			return -15
-		}
+	if num == 443 {
+		f := t.fds[int(a)]
+		return t.tmpfsQuota(f.node, op, cmd&255, uint32(id), ptr)
+	}
+	if b == 0 && op == 0x800001 {
+		return 0
+	}
+	name, err := t.mountPath(atCWD, b, false)
+	if err != 0 {
+		return err
+	}
+	if !strings.HasPrefix(name, "/dev/vd") || len(name) != 8 {
+		return -15
 	}
 	switch op {
 	case 0x800001:
@@ -371,17 +463,118 @@ func (t *task) quota(num, a, b uint64) int64 {
 	return -22
 }
 
+func (t *task) tmpfsQuota(n *vfs.Node, op, kind, id uint32, ptr uint64) int64 {
+	if n == nil {
+		return -38
+	}
+	types := n.QuotaTypes()
+	if types == 0 {
+		return -38
+	}
+	if kind >= 2 {
+		return -22
+	}
+	switch op {
+	case 0x800001: // Q_SYNC
+		return 0
+	case 0x800004, 0x800005: // Q_GETFMT, Q_GETINFO
+	case 0x800007: // Q_GETQUOTA
+		own := kind == 0 && t.UID == id || kind == 1 && (t.GID == id || slices.Contains(t.Groups, id))
+		if !own && !t.hasCapability(capSysAdmin) {
+			return -1
+		}
+	default:
+		if !t.hasCapability(capSysAdmin) {
+			return -1
+		}
+	}
+	active := types&(1<<kind) != 0
+	if !active {
+		switch op {
+		case 0x800002:
+			return -22
+		case 0x800003:
+			return -17
+		case 0x800004, 0x800005:
+			return -3
+		}
+	}
+	switch op {
+	case 0x800002, 0x800003: // Q_QUOTAON, Q_QUOTAOFF
+		return errno(n.QuotaEnforce(kind, op == 0x800002))
+	case 0x800004: // Q_GETFMT
+		if !t.Put32(ptr, 5) {
+			return -14
+		}
+		return 0
+	case 0x800005: // Q_GETINFO
+		space, inodes := n.QuotaGrace(kind, 0, 0, 0)
+		return t.words(ptr, space, inodes, 7<<32|1<<16) // IIF_ALL, DQF_SYS_FILE
+	case 0x800006: // Q_SETINFO
+		var b [24]byte
+		if !t.Read(ptr, b[:]) {
+			return -14
+		}
+		valid := le.Uint32(b[20:])
+		if valid&^7 != 0 || valid&4 != 0 && le.Uint32(b[16:]) != 0 {
+			return -22
+		}
+		if !active {
+			return -3
+		}
+		n.QuotaGrace(kind, valid, le.Uint64(b[:]), le.Uint64(b[8:]))
+		return 0
+	case 0x800007, 0x800009: // Q_GETQUOTA, Q_GETNEXTQUOTA
+		if id == math.MaxUint32 {
+			return -22
+		}
+		if !active {
+			return -3
+		}
+		q, found, err := n.GetQuota(kind, id, op == 0x800009)
+		if err != nil {
+			return errno(err)
+		}
+		valid := uint64(63) // QIF_ALL
+		if op == 0x800009 {
+			valid |= uint64(found) << 32
+		}
+		return t.words(ptr, (q.Space.Hard+1023)>>10, (q.Space.Soft+1023)>>10, q.Space.Used, q.Inodes.Hard, q.Inodes.Soft, q.Inodes.Used, q.Space.Expires, q.Inodes.Expires, valid)
+	case 0x800008: // Q_SETQUOTA
+		var b [72]byte
+		if !t.Read(ptr, b[:]) {
+			return -14
+		}
+		if id == math.MaxUint32 {
+			return -22
+		}
+		if !active {
+			return -3
+		}
+		valid := le.Uint32(b[64:])
+		q := vfs.Quota{
+			Space:  vfs.QuotaLimit{Hard: le.Uint64(b[:]) << 10, Soft: le.Uint64(b[8:]) << 10, Used: le.Uint64(b[16:]), Expires: le.Uint64(b[48:])},
+			Inodes: vfs.QuotaLimit{Hard: le.Uint64(b[24:]), Soft: le.Uint64(b[32:]), Used: le.Uint64(b[40:]), Expires: le.Uint64(b[56:])},
+		}
+		return errno(n.SetQuota(kind, id, valid, q))
+	}
+	return -22
+}
+
 func (t *task) mountCall(num uint64, args [6]uint64) int64 {
 	a, b, c, d, e := args[0], args[1], args[2], args[3], args[4]
 	f := t.fds[int(a)]
 	switch num {
 	case 39:
-		if b&^11 != 0 {
+		if b&^15 != 0 {
 			return -22
 		}
 		name, err := t.mountPath(atCWD, a, false)
 		if err != 0 {
 			return err
+		}
+		if !t.hasCapability(capSysAdmin) {
+			return -1
 		}
 		if b&2 == 0 {
 			for _, p := range t.tasks {
@@ -397,10 +590,20 @@ func (t *task) mountCall(num uint64, args [6]uint64) int64 {
 	case 41:
 		return t.pivotRoot(a, b)
 	case 60, 443:
-		return t.quota(num, a, b)
+		return t.quota(num, a, b, c, d)
 	case 428, 467:
-		if c&^(cloexec|1|0x100|0x800|0x1000|0x8000) != 0 || c&0x8000 != 0 && c&1 == 0 {
+		if num == 467 && d == 0 && e != 0 {
 			return -22
+		}
+		c = uint64(uint32(c))
+		if c&^(cloexec|3|0x100|0x800|0x1000|0x8000) != 0 || c&0x8000 != 0 && c&3 == 0 || c&3 == 3 {
+			return -22
+		}
+		if c&3 != 0 && !t.hasCapability(capSysAdmin) {
+			return -1
+		}
+		if c&2 != 0 {
+			return -95
 		}
 		name, err := t.mountPath(a, b, c&0x1000 != 0)
 		if err != 0 {
@@ -410,10 +613,7 @@ func (t *task) mountCall(num uint64, args [6]uint64) int64 {
 		if c&1 == 0 {
 			m.Target = name
 		}
-		if num == 467 && e != 0 {
-			if c&1 == 0 {
-				return -22
-			}
+		if num == 467 && d != 0 {
 			set, clear, err := t.mountAttr(d, e)
 			if err != 0 {
 				return err
@@ -430,6 +630,9 @@ func (t *task) mountCall(num uint64, args [6]uint64) int64 {
 		}
 		return id
 	case 429:
+		if !t.hasCapability(capSysAdmin) {
+			return -1
+		}
 		if e&^0x77 != 0 {
 			return -22
 		}
@@ -456,6 +659,9 @@ func (t *task) mountCall(num uint64, args [6]uint64) int64 {
 		}
 		return t.moveMount(from, to)
 	case 430:
+		if !t.hasCapability(capSysAdmin) {
+			return -1
+		}
 		if b&^1 != 0 {
 			return -22
 		}
@@ -469,18 +675,44 @@ func (t *task) mountCall(num uint64, args [6]uint64) int64 {
 		}
 		return t.addfd(&file{name: "anon_inode:[fscontext]", mount: &mountContext{Mount: m}}, 0, b != 0)
 	case 431:
-		return t.configMount(f, b, c, d)
+		if int32(a) < 0 {
+			return -22
+		}
+		return t.configMount(f, b, c, d, int32(e))
 	case 432:
+		if uint32(b)&^3 != 0 {
+			return -22
+		}
+		if !t.hasCapability(capSysAdmin) {
+			return -1
+		}
+		if b&2 != 0 {
+			return -95
+		}
 		if f == nil {
 			return -9
 		}
-		if b&^1 != 0 || c&^15 != 0 || f.mount == nil || !f.mount.Ready {
+		if c&^15 != 0 || f.mount == nil || f.mount.Tree {
+			return -22
+		}
+		if f.mount.Mounted || f.mount.Mount.Target != "" {
+			return -16
+		}
+		if !f.mount.Ready {
 			return -22
 		}
 		m := f.mount.Mount
 		m.Flags |= c
-		return t.addfd(&file{name: "anon_inode:[mount]", flags: 0x200000, mount: &mountContext{Mount: m, Tree: true}}, 0, b != 0)
+		fd := t.addfd(&file{name: "anon_inode:[mount]", flags: 0x200000, mount: &mountContext{Mount: m, Tree: true}}, 0, b != 0)
+		if fd >= 0 {
+			f.mount.Ready = false
+			f.mount.Mounted = true
+		}
+		return fd
 	case 433:
+		if !t.hasCapability(capSysAdmin) {
+			return -1
+		}
 		if c&^15 != 0 {
 			return -22
 		}
@@ -497,11 +729,11 @@ func (t *task) mountCall(num uint64, args [6]uint64) int64 {
 		if c&^0x9900 != 0 {
 			return -22
 		}
-		name, err := t.mountPath(a, b, c&0x1000 != 0)
+		set, clear, err := t.mountAttr(d, e)
 		if err != 0 {
 			return err
 		}
-		set, clear, err := t.mountAttr(d, e)
+		name, err := t.mountPath(a, b, c&0x1000 != 0)
 		if err != 0 {
 			return err
 		}

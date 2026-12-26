@@ -538,9 +538,12 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 		for i := uint64(0); i < n; i += memory.PageSize {
 			p := t.PageAt(addr + i)
 			if p.Shared {
-				if page, err := f.node.SharedPage(int64(off + i)); err == nil {
+				if page, err := f.node.SharedPageAs(int64(off+i), t.hasCapability(capSysResource)); err == nil {
 					p.Data = page
 					continue
+				} else if errno(err) == -122 {
+					t.Unmap(addr, n)
+					return -122
 				}
 			}
 			p.Data = new([4096]byte)
@@ -784,7 +787,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return t.mknodat(name, uint32(c), uint32(d))
 		}
 		if num == 34 {
-			return t.pathResult(name, inCreate|inDir, t.fs().Mkdir(name, uint32(c)&^t.Umask))
+			return t.pathResult(name, inCreate|inDir, t.creator().Mkdir(name, uint32(c)&^t.Umask))
 		}
 		mask := uint32(inDelete)
 		if c&512 != 0 {
@@ -811,7 +814,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		if err := t.landlockParent(name, llMakeSym); err != 0 {
 			return err
 		}
-		return t.pathResult(name, inCreate, t.fs().Symlink(s, name))
+		return t.pathResult(name, inCreate, t.creator().Symlink(s, name))
 	case 37:
 		return t.linkAt(args)
 	case 38, 276:
@@ -867,7 +870,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		return t.copyout(b, v)
 	case 47:
-		return f.allocate(b, c, d)
+		return f.allocate(b, c, d, t.hasCapability(capSysResource))
 	case 48, 439:
 		if num == 48 {
 			d = 0
@@ -891,7 +894,18 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return -95
 		}
 		return t.pathResult(n.Path(), inAttrib, n.Chmod(uint32(c)))
-	case 45, 46, 49, 52, 54, 55, 88:
+	case 54:
+		if uint32(e)&^(atNoFollow|atEmptyPath) != 0 {
+			return -22
+		}
+		n, code := t.attributeNode(a, b, uint64(uint32(e)), true)
+		if code != 0 {
+			return code
+		}
+		return t.pathResult(n.Path(), inAttrib, n.ChownAs(int(int32(c)), int(int32(d)), t.hasCapability(capSysResource)))
+	case 88:
+		return t.utimensat(a, b, c, uint32(d))
+	case 45, 46, 49, 52, 55:
 		if num == 46 && f != nil && f.secret != nil {
 			if int64(b) < 0 || f.secret.Size != 0 {
 				return -22
@@ -917,17 +931,6 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 				return code
 			}
 			n, err = t.fs().Lookup(name, true)
-		default:
-			if b == 0 && f != nil {
-				n = f.node
-			} else {
-				follow := !(num == 54 && e&256 != 0 || num == 88 && d&256 != 0)
-				name, code := t.resolvePath(a, b, follow)
-				if code != 0 {
-					return code
-				}
-				n, err = t.fs().Lookup(name, follow)
-			}
 		}
 		if err != nil {
 			return errno(err)
@@ -963,26 +966,8 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return 0
 		case 52:
 			return t.pathResult(n.Path(), inAttrib, n.Chmod(uint32(b)))
-		case 54:
-			return t.pathResult(n.Path(), inAttrib, n.Chown(int(int32(c)), int(int32(d))))
 		case 55:
-			return t.pathResult(n.Path(), inAttrib, n.Chown(int(int32(b)), int(int32(c))))
-		case 88:
-			now := time.Now().UnixNano()
-			times := [2]int64{now, now}
-			if c != 0 {
-				for i := range 2 {
-					p := c + uint64(i*16)
-					switch t.Uint64(p + 8) {
-					case 0x3fffffff:
-					case 0x3ffffffe:
-						times[i] = []int64{n.Stat().Atime, n.Stat().Mtime}[i]
-					default:
-						times[i] = int64(t.duration(p))
-					}
-				}
-			}
-			return t.pathResult(n.Path(), inAttrib, n.Chtimes(times[0], times[1]))
+			return t.pathResult(n.Path(), inAttrib, n.ChownAs(int(int32(b)), int(int32(c)), t.hasCapability(capSysResource)))
 		}
 	case 50:
 		name, code := t.directoryFD(int32(a))
@@ -1368,6 +1353,10 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 158, 159:
 		return t.groups(num == 159, a, b)
 	case 161, 162:
+		if !t.hasCapability(capSysAdmin) {
+			return -1
+		}
+		b = uint64(uint32(b))
 		if b > UTSNameLen {
 			return -22
 		}
