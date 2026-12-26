@@ -32,14 +32,30 @@ func (t *task) mountTable() []vfs.GuestMount {
 	return namespaceMounts(t.fs())
 }
 
-func namespaceMounts(fs *vfs.FS) []vfs.GuestMount {
-	table := []vfs.GuestMount{
+func builtinMounts() []vfs.GuestMount {
+	return []vfs.GuestMount{
 		{ID: 1, Source: "rootfs", Target: "/", Type: "rootfs"},
 		{ID: 2, Source: "proc", Target: "/proc", Type: "proc"},
 		{ID: 3, Source: "sysfs", Target: "/sys", Type: "sysfs", Flags: 1},
 		{ID: 4, Source: "tmpfs", Target: "/dev/shm", Type: "tmpfs"},
 		{ID: 5, Source: "devpts", Target: "/dev/pts", Type: "devpts"},
 	}
+}
+
+func (t *task) statxMountID(name string, node *vfs.Node) uint64 {
+	if node == nil {
+		return mountFor(t.mountTable(), name).ID
+	}
+	id, backing := node.MountIdentity()
+	if id > 1 {
+		return id
+	}
+	// The disk root is implicit until pivot_root assigns it ID 1.
+	return mountFor(builtinMounts(), backing).ID
+}
+
+func namespaceMounts(fs *vfs.FS) []vfs.GuestMount {
+	table := builtinMounts()
 	guests := fs.GuestMounts()
 	var root, old vfs.GuestMount
 	for _, m := range guests {

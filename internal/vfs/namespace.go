@@ -22,6 +22,17 @@ func (f *FS) View(id uint64) *FS {
 }
 func (n *Node) MountNamespace() uint64 { return n.fs.namespace }
 
+// MountIdentity preserves the mount of an open node across overmounts and
+// detaches. The backing path identifies built-in mounts on the disk root.
+func (n *Node) MountIdentity() (id uint64, backing string) {
+	n.fs.mu.Lock()
+	defer n.fs.mu.Unlock()
+	if n.guest != nil {
+		id = n.guest.ID
+	}
+	return id, n.name
+}
+
 func (f *FS) DropView(id uint64) {
 	if id == 0 {
 		return

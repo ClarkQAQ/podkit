@@ -110,7 +110,7 @@ func TestX86SyscallLayouts(t *testing.T) {
 	if p.legacyX86(7, [6]uint64{}) != 0 {
 		t.Fatal("poll timeout")
 	}
-	if p.stat(base, vfs.Info{Mode: 0100755, Nlink: 2, UID: 5, GID: 6, Size: 7}, false) != 0 || p.Uint64(base+16) != 2 || p.Uint64(base+24) != 5<<32|0100755 || p.Uint64(base+32) != 6 || p.Uint64(base+48) != 7 {
+	if p.stat(base, vfs.Info{Mode: 0100755, Nlink: 2, UID: 5, GID: 6, Size: 7}) != 0 || p.Uint64(base+16) != 2 || p.Uint64(base+24) != 5<<32|0100755 || p.Uint64(base+32) != 6 || p.Uint64(base+48) != 7 {
 		t.Fatal("stat layout")
 	}
 }

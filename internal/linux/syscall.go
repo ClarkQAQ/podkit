@@ -1132,6 +1132,12 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			ptr = e
 			flags = c
 		}
+		writeStat := func(name string, node *vfs.Node, info vfs.Info) int64 {
+			if num != 291 {
+				return t.stat(ptr, info)
+			}
+			return t.statx(ptr, info, d, t.statxMountID(name, node))
+		}
 		var raw string
 		if num != 80 && b != 0 {
 			var valid bool
@@ -1145,9 +1151,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 				return -9
 			}
 			if entry, ok := t.lookupProc(f.name); ok {
-				return t.stat(ptr, entry.info(f.flags&0x8000 == 0), num == 291)
+				return writeStat(f.name, f.node, entry.info(f.flags&0x8000 == 0))
 			}
-			return t.stat(ptr, f.info(), num == 291)
+			return writeStat(f.name, f.node, f.info())
 		}
 		if raw == "" && flags&4096 != 0 && int32(a) == -100 {
 			raw = "."
@@ -1158,24 +1164,24 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		if entry, ok := t.lookupProc(name); ok {
 			if flags&256 != 0 || entry.mode&vfs.TypeMask != vfs.Symlink {
-				return t.stat(ptr, entry.info(flags&256 == 0), num == 291)
+				return writeStat(name, nil, entry.info(flags&256 == 0))
 			}
 			if entry.ns.ID != 0 {
-				return t.stat(ptr, (&file{ns: entry.ns}).info(), num == 291)
+				return writeStat(name, nil, (&file{ns: entry.ns}).info())
 			}
 			if entry.fd != nil {
-				return t.stat(ptr, entry.fd.info(), num == 291)
+				return writeStat(entry.fd.name, entry.fd.node, entry.fd.info())
 			}
 			name = entry.link
 		}
 		if data := t.virtual(name); data != nil {
-			return t.stat(ptr, (&file{data: data}).info(), num == 291)
+			return writeStat(name, nil, (&file{data: data}).info())
 		}
 		n, err := t.fs().Lookup(name, flags&256 == 0)
 		if err != nil {
 			return errno(err)
 		}
-		return t.stat(ptr, n.Stat(), num == 291)
+		return writeStat(name, n, n.Stat())
 	case 81, 267:
 		return errno(t.fs().Sync())
 	case 82, 83:

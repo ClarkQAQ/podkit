@@ -557,51 +557,57 @@ func (f *file) info() vfs.Info {
 	}
 	return i
 }
-func (t *task) stat(ptr uint64, i vfs.Info, extended bool) int64 {
-	b := make([]byte, 128)
-	if extended {
-		b = make([]byte, 256)
-		le.PutUint32(b, 0x7ff)
-		le.PutUint32(b[4:], 4096)
-		le.PutUint32(b[16:], i.Nlink)
-		le.PutUint32(b[20:], i.UID)
-		le.PutUint32(b[24:], i.GID)
-		le.PutUint16(b[28:], uint16(i.Mode))
-		le.PutUint64(b[32:], i.Ino)
-		le.PutUint64(b[40:], uint64(i.Size))
-		le.PutUint64(b[48:], uint64(i.Size+511)/512)
-		for j, v := range []int64{i.Atime, 0, i.Ctime, i.Mtime} {
-			le.PutUint64(b[64+j*16:], uint64(v/1e9))
-			le.PutUint32(b[72+j*16:], uint32(v%1e9))
-		}
-	} else {
-		le.PutUint64(b, 1)
-		le.PutUint64(b[8:], i.Ino)
-		if t.isX86() {
-			b = append(b, make([]byte, 16)...)
-			le.PutUint64(b[16:], uint64(i.Nlink))
-			le.PutUint32(b[24:], i.Mode)
-			le.PutUint32(b[28:], i.UID)
-			le.PutUint32(b[32:], i.GID)
-		} else {
-			le.PutUint32(b[16:], i.Mode)
-			le.PutUint32(b[20:], i.Nlink)
-			le.PutUint32(b[24:], i.UID)
-			le.PutUint32(b[28:], i.GID)
-		}
-		le.PutUint64(b[48:], uint64(i.Size))
-		le.PutUint32(b[56:], 4096)
-		le.PutUint64(b[64:], uint64(i.Size+511)/512)
-		for j, v := range []int64{i.Atime, i.Mtime, i.Ctime} {
-			le.PutUint64(b[72+j*16:], uint64(v/1e9))
-			le.PutUint64(b[80+j*16:], uint64(v%1e9))
-		}
+func (t *task) statx(ptr uint64, i vfs.Info, mask, id uint64) int64 {
+	const mountID, uniqueID = 0x1000, 0x4000
+	var b [256]byte
+	// Both variants occupy stx_mnt_id. The unique ID takes precedence.
+	idType := uint32(mountID)
+	if mask&uniqueID != 0 {
+		idType = uniqueID
 	}
-	if !t.Write(ptr, b) {
-		return -14
+	le.PutUint32(b[:], 0x7ff|idType)
+	le.PutUint32(b[4:], 4096)
+	le.PutUint32(b[16:], i.Nlink)
+	le.PutUint32(b[20:], i.UID)
+	le.PutUint32(b[24:], i.GID)
+	le.PutUint16(b[28:], uint16(i.Mode))
+	le.PutUint64(b[32:], i.Ino)
+	le.PutUint64(b[40:], uint64(i.Size))
+	le.PutUint64(b[48:], uint64(i.Size+511)/512)
+	for j, v := range []int64{i.Atime, 0, i.Ctime, i.Mtime} {
+		le.PutUint64(b[64+j*16:], uint64(v/1e9))
+		le.PutUint32(b[72+j*16:], uint32(v%1e9))
 	}
-	return 0
+	le.PutUint64(b[144:], id)
+	return t.copyout(ptr, b[:])
 }
+
+func (t *task) stat(ptr uint64, i vfs.Info) int64 {
+	b := make([]byte, 128)
+	le.PutUint64(b, 1)
+	le.PutUint64(b[8:], i.Ino)
+	if t.isX86() {
+		b = append(b, make([]byte, 16)...)
+		le.PutUint64(b[16:], uint64(i.Nlink))
+		le.PutUint32(b[24:], i.Mode)
+		le.PutUint32(b[28:], i.UID)
+		le.PutUint32(b[32:], i.GID)
+	} else {
+		le.PutUint32(b[16:], i.Mode)
+		le.PutUint32(b[20:], i.Nlink)
+		le.PutUint32(b[24:], i.UID)
+		le.PutUint32(b[28:], i.GID)
+	}
+	le.PutUint64(b[48:], uint64(i.Size))
+	le.PutUint32(b[56:], 4096)
+	le.PutUint64(b[64:], uint64(i.Size+511)/512)
+	for j, v := range []int64{i.Atime, i.Mtime, i.Ctime} {
+		le.PutUint64(b[72+j*16:], uint64(v/1e9))
+		le.PutUint64(b[80+j*16:], uint64(v%1e9))
+	}
+	return t.copyout(ptr, b)
+}
+
 func (t *task) dirents(f *file, ptr, size uint64, legacy bool) int64 {
 	if f == nil || f.flags&0x200000 != 0 {
 		return -9
