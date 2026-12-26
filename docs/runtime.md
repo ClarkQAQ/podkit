@@ -120,27 +120,50 @@ PodKit targets the Linux 7.3.0 user-space ABI on arm64 and amd64.
 `uname -r`, `/proc/version` and `/proc/sys/kernel/osrelease` report the
 guest release `7.3.0`. This identifies the compatibility layer. Use the
 [syscall audit](../tools/abi/README.md#audit-the-syscall-inventory) to check
-which syscall numbers have handlers. Use the [ABI probes](../tools/abi/README.md)
-to compare observed return values and errors against native Linux.
+which syscall numbers have handlers. The [per-syscall comparison](../tools/abi/README.md#compare-paths-for-each-syscall)
+shows which normal, error and boundary cases have matching Linux observations.
 
 - Root commands in CLI image containers receive `CAP_SETUID` and `CAP_SETGID`
   so package managers can switch to a service account. They start with
   `no_new_privs` set so download helpers can apply Landlock rules before
   switching users. Other users, raw rootfs runs and SDK commands start with
   empty capability sets by default.
-  Module loading, swapping,
-  kernel replacement and reboot follow the guest permission checks.
+  Guest mounts require `CAP_SYS_ADMIN`. Changing the process root to a directory
+  requires `CAP_SYS_CHROOT`. See [CLI capability flags](cli.md) or
+  [SDK commands](sdk.md). These settings affect the guest only.
+- The loader publishes the ELF auxiliary vector through the initial stack,
+  `/proc/self/auxv` and `PR_GET_AUXV`. It accepts the original 32-byte
+  `rseq` registration and the extended ABI with 64-byte alignment. Time
+  slice extensions are disabled, so `rseq_slice_yield` returns `ENOSYS`.
 - Seccomp runs classic BPF filters against the guest's original syscall
   number and arguments. BPF maps are guest objects. Loading eBPF programs
   and attaching them to a host kernel are unsupported.
 - Landlock implements guest filesystem, network and process restrictions.
-  The available LSMs do not provide security labels or an audit stream.
+  The guest reports capability, Landlock and the AppArmor label interface.
+  It exposes the `unconfined` label through procfs and the LSM attribute
+  calls. Loading AppArmor profiles and streaming audit events are unsupported.
+- A parent can use `PTRACE_O_TRACEEXIT` to inspect the pending exit status
+  before memory teardown. `process_mrelease` can reclaim private pages at
+  that stop if no live process still uses the address space.
+- Anonymous memory supports `MADV_DONTFORK`, `MADV_WIPEONFORK` and their
+  inverses. Guard pages retain their protection through `mprotect`, fork
+  and snapshots. Removing a guard restores the current mapping permissions.
+- The in-memory filesystem supports atomic `RENAME_EXCHANGE` and
+  `RENAME_WHITEOUT`. Host directory mounts return `EOPNOTSUPP` for these
+  operations. Unprivileged fanotify groups report file identifiers.
+  Guest tmpfs mounts support user and group quotas, including block and
+  inode limits, grace periods and quota queries via `quotactl_fd`.
 - Userfaultfd supports missing pages and write protection in private
   anonymous mappings. Shared registrations and minor faults are unsupported.
   Secret memory is isolated within the guest memory model.
-- The guest CPUs do not expose hardware shadow stacks. x86-64 does not
-  advertise AVX. Some x87 transcendental operations use binary64
-  approximations. The timestamp counter is simulated.
+- The guest CPUs do not expose hardware shadow stacks. x86-64 supports
+  protection keys, execute-only mappings and standard XSAVE state for
+  x87, SSE and PKRU, including signal frames. AVX is unavailable. Some
+  x87 transcendental operations use binary64 approximations. The timestamp
+  counter is simulated.
+- Machine control calls validate guest permissions and arguments. The
+  runtime cannot load Linux kernel modules, boot a kernel image or activate
+  a swap device.
 
 - Use `--trace` to inspect guest system calls. Unimplemented calls usually
   return `ENOSYS` (`-38`).
