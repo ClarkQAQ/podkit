@@ -41,6 +41,37 @@ func TestEpollRefill(t *testing.T) {
 	}
 }
 
+func TestEventfdUndrainedEdges(t *testing.T) {
+	p := notificationTask(t)
+	checkCall(t, p, 0, 19, 0, nonblock)
+	checkCall(t, p, 1, 20)
+	p.words(0x1100, 1<<31|1, 42)
+	checkCall(t, p, 0, 21, 1, 1, 0, 0x1100)
+	p.Put64(0x1200, 1)
+	for range 2 {
+		checkCall(t, p, 8, 64, 0, 0x1200, 8)
+		checkCall(t, p, 1, 22, 1, 0x1300, 1, 0)
+		checkCall(t, p, 0, 22, 1, 0x1300, 1, 0)
+	}
+	ref := ioRef{f: p.fds[0]}
+	ref.notify()
+	ref.notify()
+	checkCall(t, p, 1, 22, 1, 0x1300, 1, 0)
+	checkCall(t, p, 0, 22, 1, 0x1300, 1, 0)
+	p.Put64(0x1200, ^uint64(1))
+	checkCall(t, p, -11, 64, 0, 0x1200, 8)
+	checkCall(t, p, 0, 22, 1, 0x1300, 1, 0)
+	p.words(0x1100, 1<<31|4, 43)
+	checkCall(t, p, 0, 21, 1, 3, 0, 0x1100)
+	checkCall(t, p, 1, 22, 1, 0x1300, 1, 0)
+	checkCall(t, p, 8, 63, 0, 0x1400, 8)
+	if got := p.Uint64(0x1400); got != 4 {
+		t.Fatalf("eventfd counter = %d, want 4", got)
+	}
+	checkCall(t, p, 1, 22, 1, 0x1300, 1, 0)
+	checkCall(t, p, 0, 22, 1, 0x1300, 1, 0)
+}
+
 func TestEpollFileIdentity(t *testing.T) {
 	p := notificationTask(t)
 	checkCall(t, p, 0, 59, 0x1000, nonblock)

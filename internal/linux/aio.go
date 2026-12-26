@@ -30,7 +30,7 @@ func (r *ioRef) drop() {
 
 func (r *ioRef) notify() {
 	if r.f != nil && r.f.event != nil && r.f.event.Value != ^uint64(0) {
-		r.f.event.Value++
+		r.f.signalEvent(1)
 	}
 }
 

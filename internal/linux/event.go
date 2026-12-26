@@ -7,6 +7,15 @@ type event struct {
 	Semaphore bool
 }
 
+// An eventfd write wakes EPOLLIN waiters even if the previous notification
+// has not been drained. Edge-triggered consumers may rely on this wakeup.
+func (f *file) signalEvent(value uint64) {
+	f.event.Value += value
+	for _, w := range f.watchers {
+		w.Last &^= 1
+	}
+}
+
 func (t *task) eventIO(f *file, addr, n uint64, write bool) int64 {
 	if n < 8 || write && n != 8 {
 		return -22
@@ -22,7 +31,7 @@ func (t *task) eventIO(f *file, addr, n uint64, write bool) int64 {
 			return -22
 		}
 		if ev.Value+v >= ev.Value && ev.Value+v != ^uint64(0) {
-			ev.Value += v
+			f.signalEvent(v)
 			return 8
 		}
 	} else if ev.Value != 0 {
@@ -31,6 +40,9 @@ func (t *task) eventIO(f *file, addr, n uint64, write bool) int64 {
 			v = 1
 		}
 		ev.Value -= v
+		for _, w := range f.watchers {
+			w.Last &^= 4
+		}
 		if !t.Put64(addr, v) {
 			return -14
 		}
