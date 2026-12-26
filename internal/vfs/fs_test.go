@@ -300,6 +300,71 @@ func TestUnlinkedSnapshot(t *testing.T) {
 	checkFile(t, r, "/temp", "new")
 }
 
+func TestDirectoryExtentReuse(t *testing.T) {
+	dir := t.TempDir()
+	f := New()
+	check(t, f.Persist("", dir))
+	open := func(name string) *Node {
+		n, err := f.Open(name, oCreate|2, 0600)
+		check(t, err)
+		_, err = n.WriteAt([]byte("abcd"), 0)
+		check(t, err)
+		return n
+	}
+	unchanged := open("/keep")
+	written := open("/write")
+	punched := open("/hole")
+	mapped := open("/shared")
+	check(t, f.Sync())
+	ino := unchanged.Stat().Ino
+	refs := f.disk.current.byInode[ino]
+	if len(refs) != 1 || len(f.disk.current.parts) != 1 {
+		t.Fatal("expected a single shared extent")
+	}
+
+	check(t, unchanged.Chmod(0644))
+	_, err := written.WriteAt([]byte("x"), 1)
+	check(t, err)
+	check(t, punched.PunchHole(1, 2))
+	p, err := mapped.SharedPage(0)
+	check(t, err)
+	p[0] = 'y'
+	check(t, written.Sync())
+	if got := f.disk.current.byInode[ino]; len(got) != 1 || &got[0] != &refs[0] {
+		t.Fatal("metadata update rebuilt unchanged file extents")
+	}
+	check(t, f.Close())
+
+	r := New()
+	check(t, r.Persist("", dir))
+	defer r.Close()
+	checkFile(t, r, "/keep", "abcd")
+	checkFile(t, r, "/write", "axcd")
+	checkFile(t, r, "/hole", "a\x00\x00d")
+	checkFile(t, r, "/shared", "ybcd")
+}
+
+func TestRestoredWriteBeforeDiskAttach(t *testing.T) {
+	dir := t.TempDir()
+	f := New()
+	check(t, f.Persist("", dir))
+	check(t, f.WriteFile("/file", []byte("old"), 0600))
+	snapshot, err := f.Snapshot()
+	check(t, err)
+	check(t, f.Close())
+
+	restored, err := Restore(snapshot)
+	check(t, err)
+	check(t, restored.WriteFile("/file", []byte("new"), 0600))
+	check(t, restored.Persist("", dir))
+	check(t, restored.Close())
+
+	r := New()
+	check(t, r.Persist("", dir))
+	defer r.Close()
+	checkFile(t, r, "/file", "new")
+}
+
 func TestDirectoryExtents(t *testing.T) {
 	dir := t.TempDir()
 	f := New()

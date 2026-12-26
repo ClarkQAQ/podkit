@@ -13,6 +13,17 @@ import (
 
 const extentSize = 8 << 20
 
+// A directory disk can reuse a file's extents until a write, resize,
+// hole punch or shared mapping changes its contents.
+type extentIndex struct {
+	parts   map[[32]byte]bool
+	byInode map[uint64][][32]byte
+}
+
+func newExtentIndex() extentIndex {
+	return extentIndex{parts: make(map[[32]byte]bool), byInode: make(map[uint64][][32]byte)}
+}
+
 func (d *store) extent(sum [32]byte) string {
 	return filepath.Join(d.dir, hex.EncodeToString(sum[:])+".extent")
 }
@@ -20,8 +31,15 @@ func (d *store) extent(sum [32]byte) string {
 // A directory-backed disk only rewrites changed extents. The metadata file
 // is atomically replaced after all referenced data is on disk.
 func (d *store) saveExtents(img *image) error {
-	d.next = map[[32]byte]bool{}
+	d.next = newExtentIndex()
 	for ino, r := range img.Nodes {
+		if len(r.Extents) != 0 {
+			d.next.byInode[ino] = r.Extents
+			for _, sum := range r.Extents {
+				d.next.parts[sum] = true
+			}
+			continue
+		}
 		if len(r.Pages) == 0 {
 			continue
 		}
@@ -36,7 +54,7 @@ func (d *store) saveExtents(img *image) error {
 				offsets = offsets[1:]
 			}
 			sum := sha256.Sum256(b)
-			if !d.parts[sum] && !d.next[sum] {
+			if !d.current.parts[sum] && !d.next.parts[sum] {
 				f, err := os.CreateTemp(d.dir, ".extent-*")
 				if err != nil {
 					return err
@@ -53,16 +71,17 @@ func (d *store) saveExtents(img *image) error {
 					return err
 				}
 			}
-			d.next[sum] = true
+			d.next.parts[sum] = true
 			r.Extents = append(r.Extents, sum)
 		}
 		r.Pages = nil
+		d.next.byInode[ino] = r.Extents
 		img.Nodes[ino] = r
 	}
 	return nil
 }
 func (d *store) loadExtents(img *image) error {
-	d.parts = map[[32]byte]bool{}
+	d.current = newExtentIndex()
 	for ino, r := range img.Nodes {
 		if len(r.Extents) == 0 {
 			continue
@@ -79,13 +98,14 @@ func (d *store) loadExtents(img *image) error {
 			if sha256.Sum256(b) != sum || len(b)%(8+pageSize) != 0 {
 				return errors.New("corrupt filesystem extent")
 			}
-			d.parts[sum] = true
+			d.current.parts[sum] = true
 			for len(b) > 0 {
 				off := int64(binary.LittleEndian.Uint64(b))
 				r.Pages[off] = b[8 : 8+pageSize : 8+pageSize]
 				b = b[8+pageSize:]
 			}
 		}
+		d.current.byInode[ino] = r.Extents
 		img.Nodes[ino] = r
 	}
 	return nil

@@ -24,9 +24,9 @@ type identity struct {
 
 type store struct {
 	identity
-	path, dir   string
-	lock        *os.File
-	parts, next map[[32]byte]bool
+	path, dir     string
+	lock          *os.File
+	current, next extentIndex
 }
 
 type fileRecord struct {
@@ -69,10 +69,13 @@ func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
 			if n.original {
 				rec.Data = nil
 			}
+			if refs := f.disk.current.byInode[n.Ino]; len(refs) != 0 {
+				rec.Extents, rec.Pages = refs, nil
+			}
 			// A machine snapshot needs live mappings past EOF. A disk image
 			// must omit them, including unused bytes of a partial last page.
 			cloned := false
-			for off, page := range n.pages {
+			for off, page := range rec.Pages {
 				if n.Size-off >= pageSize {
 					continue
 				}
@@ -277,6 +280,8 @@ func (f *FS) PersistPlatform(file, dir, platform string) (err error) {
 		if img.Disk != f.disk.identity {
 			return errors.New("guest disk generation mismatch")
 		}
+		// Restored memory can have changes made before reattaching the disk.
+		f.disk.current.byInode = nil
 	} else {
 		if img.Disk.Base != f.disk.Base {
 			return errors.New("root filesystem mismatch: use the original image or a new guest disk")
@@ -311,12 +316,12 @@ func (f *FS) sync() error {
 	if err = os.Rename(tmp.Name(), f.disk.path); err != nil {
 		return err
 	}
-	for sum := range f.disk.parts {
-		if !f.disk.next[sum] {
+	for sum := range f.disk.current.parts {
+		if !f.disk.next.parts[sum] {
 			os.Remove(f.disk.extent(sum))
 		}
 	}
-	f.disk.parts, f.disk.next = f.disk.next, nil
+	f.disk.current, f.disk.next = f.disk.next, extentIndex{}
 	f.disk.identity = disk
 	f.dirty = false
 	return nil

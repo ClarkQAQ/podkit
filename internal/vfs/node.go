@@ -113,6 +113,7 @@ func (n *Node) change() {
 
 func (n *Node) resize(size int64) {
 	i := n.inode
+	delete(n.fs.disk.current.byInode, i.Ino)
 	if size < i.Size {
 		i.data = i.data[:min(size, int64(len(i.data)))]
 		for base, p := range i.pages {
@@ -386,6 +387,7 @@ func (f *FS) checkShared() {
 			}
 			if sum := sha256.Sum256(data); sum != previous {
 				offsets[off] = sum
+				delete(f.disk.current.byInode, i.Ino)
 				i.Ctime = time.Now().UnixNano()
 				i.Mtime = i.Ctime
 				f.dirty = true
@@ -428,6 +430,7 @@ func (n *Node) PunchHole(start, length int64) error {
 		return nil
 	}
 	i := n.inode
+	delete(n.fs.disk.current.byInode, i.Ino)
 	for base := start &^ (pageSize - 1); base < min(end, int64(len(i.data))); base += pageSize {
 		i.page(base)
 	}
