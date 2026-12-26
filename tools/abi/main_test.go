@@ -2,6 +2,7 @@ package main
 
 import (
 	"debug/elf"
+	"encoding/csv"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -145,6 +146,49 @@ func TestComparisonExit(t *testing.T) {
 	}
 }
 
+func checkSyscallCoverage(t *testing.T, r report.Report) {
+	t.Helper()
+	f, err := os.Open("coverage/linux-7.3.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := map[string]bool{}
+	for k := range r.Checks {
+		if key, ok := strings.CutPrefix(k, "sys."); ok {
+			name, rest, _ := strings.Cut(key, ".")
+			kind, detail, _ := strings.Cut(rest, ".")
+			if detail == "" || kind != "ok" && kind != "error" && kind != "edge" {
+				t.Errorf("malformed observation %q", k)
+			}
+			observed[name] = true
+		}
+	}
+	for _, s := range rows[1:] {
+		if s[0] != r.Platform {
+			continue
+		}
+		if !observed[s[2]] {
+			t.Errorf("no observation for %s #%s %s", s[0], s[1], s[2])
+		}
+		if s[3] == "stub" {
+			for _, label := range []string{"error.zero", "edge.ones"} {
+				if v := r.Checks["sys."+s[2]+"."+label]; v.Errno != 38 {
+					t.Errorf("stub %s %s: %+v", s[2], label, v)
+				}
+			}
+		}
+		delete(observed, s[2])
+	}
+	if len(observed) != 0 {
+		t.Errorf("unknown syscall labels %v", observed)
+	}
+}
+
 func TestGuestProbes(t *testing.T) {
 	o := options{out: t.TempDir(), arch: "both", timeout: 2 * time.Minute, mountProfile: true}
 	if err := o.run(t.Context()); err != nil {
@@ -178,6 +222,7 @@ func TestGuestProbes(t *testing.T) {
 			if r.Source != "podkit-jit" || r.Checks["kernel.release"].Value == "" || r.Checks["kernel.release"] != r.Checks["kernel.proc_release"] {
 				t.Fatalf("source=%q uname=%+v proc=%+v", r.Source, r.Checks["kernel.release"], r.Checks["kernel.proc_release"])
 			}
+			checkSyscallCoverage(t, r)
 			for name, want := range map[string]report.Result{
 				"sys.mount.ok.tmpfs":                                  {},
 				"sys.clock_settime.ok.past_grace":                     {},

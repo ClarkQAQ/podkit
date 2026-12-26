@@ -96,7 +96,7 @@ func TestAudit(t *testing.T) {
 	}
 	var output, summary bytes.Buffer
 	d := dispatch{generic: map[int]string{63: "syscall"}, x86: map[int]int{0: 63}}
-	n, err := audit(calls, d, &output, &summary)
+	n, err := audit(calls, d, &output, &summary, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

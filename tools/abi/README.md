@@ -84,6 +84,7 @@ The following checks also run in the same ELF on the guest and the native refere
 
 | Group | Observations |
 | --- | --- |
+| `sys.<name>.<kind>.*` | Exercise assigned syscall numbers on each architecture, including legacy amd64 entry points and upstream stubs. See the [per-number audit](#compare-paths-for-each-syscall). |
 | `release.*`, `restart.*`, `signal.*` | Observe a ptrace exit stop before and after `process_mrelease`, restart an interrupted sleep and check signal delivery and mask restoration. |
 | `mounts.*`, `credential.*` | Check mount contexts and namespace transitions, filesystem identity changes and restoration. |
 | `elf.*`, `rseq.*`, `thread.*` | Compare ELF auxiliary vectors, legacy and extended rseq registration, futex timeouts, NUMA words, vector validation and robust unlocks. |
@@ -118,9 +119,33 @@ The [v7.3 inventory](coverage/linux-7.3.csv) is keyed by guest platform and numb
 | `upstream` | `entry` or `stub` in the architecture's Linux table. |
 | `dispatch` | `routed` means the static scan found a handler path. `missing` means it found none. |
 | `route` | The common syscall or socket handler and its number, an amd64 legacy handler, or the unhandled translation target. Empty if amd64 has no translation or legacy handler. |
-| `native_verification` | `pending` for all rows. This scan makes no behavioral claims. |
+| `native_verification` | `pending` in an offline audit. Supply both report directories to evaluate observations. |
 
 The scan follows the outer `syscall` and `socketcall` cases, socket creation, `x86Numbers`, the common amd64 range, and the explicit `translateX86` and `legacyX86` branches. A translation alone does not count as a handler. `-strict` returns a nonzero exit status after writing the CSV if any non-stub entry lacks a route. Review the scanner if the dispatch structure changes. A matching branch may still reject arguments or return an error. The probe observations above test selected behaviors and cannot certify entire syscall numbers.
+
+### Compare paths for each syscall
+
+Use the two-platform reports from the same profile. The guest directory must still contain both ELF files. The audit checks their hashes against the reports, validates both target kernels and rejects mixed guest engines.
+
+```sh
+go run ./tools/abi/coverage -strict -guest "$d/jit" -native "$d/linux" -out "$d/jit.csv"
+go run ./tools/abi/coverage -strict -guest "$d/interpreter" -native "$d/linux" -out "$d/interpreter.csv"
+go run ./tools/abi/coverage -require-complete -guest "$d/jit" -native "$d/linux"
+```
+
+Each `sys.<name>.<kind>.<case>` observation carries a value or a numeric errno. The kinds are `ok`, `error` and `edge`. A `.via.` label references a checked observation elsewhere in the same report. It adds no independent execution. The CSV counts matching `normal`, `error` and `boundary` observations. `missing_paths` lists any categories without matching evidence. `other` includes unavailable success paths such as a denied map creation. `differences` counts unequal or missing observations and unexpected stub results.
+
+The audit checks outcomes as well as labels. For example, `brk` and filesystem ID changes can fail without setting errno. The probe checks the unchanged state. A verified signal interruption completes `pause` and `rt_sigsuspend`, and an accepted asynchronous `io_cancel` returns `EINPROGRESS`. Invalid signal frames and direct calls to `uretprobe` are tested in children so their terminating signals can be compared.
+
+| State | Evidence |
+| --- | --- |
+| `pending` | No syscall observation. |
+| `partial` | Some observations match, with at least one path still missing. |
+| `matched` | At least one matching case in each of the three categories. |
+| `stub_verified` | Both zero and boundary argument probes return `ENOSYS` on each side. |
+| `divergent` | An observation differs, is missing on one side or contradicts the upstream stub contract. |
+
+Differential coverage fails on divergence. `-strict` also fails on missing routes and unobserved numbers. `-require-complete` additionally fails on partial entries, including calls with no ordinary error return such as `getpid`. Neither flag suppresses differences in the separate full-report comparison. Check its raw rows for release strings, kernel configuration and other effects outside the per-syscall labels. Matching all three categories only covers the cases exercised.
 
 ### Verify or regenerate
 
