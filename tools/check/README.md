@@ -17,9 +17,17 @@ The tool removes its temporary modules and build outputs on exit and returns a n
 
 ## Optional package manager integration
 
-This test runs each image in a fresh, unnamed container. It uses the image's
-configured mirrors to refresh indexes, install `tree`, query its package and
-run the binary. The Arch Linux ARM case initializes the rootfs keyring first.
+Both tests use fresh, unnamed containers and the mirrors configured in each
+image. The Arch Linux ARM case initializes the rootfs keyring first.
+
+`TestPackageManagers` refreshes indexes, installs `tree`, queries the package
+and runs the binary. `TestPackageLifecycle` installs curl, Git, Python, Node.js
+and nginx. It commits and clones a Git repository, queries SQLite, runs a
+JavaScript timer and fetches a response from a local nginx worker with curl.
+It requests upgrades, repeats the checks, then verifies removal by package
+and executable. Mirrors may already have supplied the latest versions during
+installation. On Arch, pacman depends on curl, so the test keeps system curl
+installed and removes the other four packages.
 
 ```sh
 export PODKIT_TEST_PACKAGES_HOME="$(mktemp -d)"
@@ -31,6 +39,7 @@ done
 go run ./cmd/podkit --home "$PODKIT_TEST_PACKAGES_HOME" pull --platform amd64 archlinux:base
 go run ./cmd/podkit --home "$PODKIT_TEST_PACKAGES_HOME" import --platform arm64 ArchLinuxARM-aarch64-latest.tar.gz local/archlinuxarm:latest
 CGO_ENABLED=0 go test -count=1 -timeout=20m ./cmd/podkit -run '^TestPackageManagers$'
+CGO_ENABLED=0 go test -count=1 -timeout=25m ./cmd/podkit -run '^TestPackageLifecycle$'
 ```
 
 ## Optional Redis integration
