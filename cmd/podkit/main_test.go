@@ -2,6 +2,7 @@ package main
 
 import (
 	"compress/gzip"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ClarkQAQ/podkit/internal/testguest"
 )
@@ -62,6 +64,47 @@ func cacheAlpine(t *testing.T, home, cfg string) string {
 		t.Fatal(err)
 	}
 	return "alpine@sha256:" + digest
+}
+
+func TestRunStdin(t *testing.T) {
+	home := t.TempDir()
+	ref := cacheAlpine(t, home, `{"os":"linux","architecture":"arm64"}`)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, script, input, output, remaining string
+	}{
+		{"unused", "echo guest", "echo next\n", "guest\n", "echo next\n"},
+		{"partial", "dd bs=1 count=1 2>/dev/null", "xecho next\n", "x", "echo next\n"},
+		{"poll", `read -t 2 line && echo "$line"`, "guest\necho next\n", "guest\n", "echo next\n"},
+		{"eof", "cat", "hello\nworld\n", "hello\nworld\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			_, err = io.WriteString(w, tc.input)
+			if err := errors.Join(err, w.Close()); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "podkit", "--home", home, "run", "--pull", "never", "--network", "off", ref, "sh", "-c", tc.script)
+			cmd.Stdin = r
+			out, err := cmd.CombinedOutput()
+			if err != nil || string(out) != tc.output {
+				t.Fatalf("guest output %q, %v, want %q", out, err, tc.output)
+			}
+			left, err := io.ReadAll(r)
+			if err != nil || string(left) != tc.remaining {
+				t.Fatalf("remaining stdin %q, %v, want %q", left, err, tc.remaining)
+			}
+		})
+	}
 }
 
 func TestDefaultHomeAndHostname(t *testing.T) {

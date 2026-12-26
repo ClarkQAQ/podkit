@@ -154,6 +154,9 @@ func (t *task) ioctl(f *file, req, ptr uint64) int64 {
 		if f.input != nil {
 			f.input.mu.Lock()
 			n = f.input.buf.Len()
+			if f.input.source != nil && !f.input.closed {
+				n += stdinAvailable(f.input.source)
+			}
 			f.input.mu.Unlock()
 		}
 		if !t.Put32(ptr, uint32(max(0, n))) {
@@ -329,6 +332,8 @@ func (t *task) readyFile(f *file, events uint16) uint16 {
 	}
 	if f.input.closed {
 		r |= 16
+	} else if f.input.source != nil {
+		r |= stdinEvents(f.input.source) & (events | 24)
 	}
 	f.input.mu.Unlock()
 	return r

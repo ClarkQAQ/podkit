@@ -19,6 +19,7 @@ import (
 	"syscall"
 
 	"github.com/ClarkQAQ/podkit"
+	"github.com/ClarkQAQ/podkit/internal/linux"
 	"github.com/ClarkQAQ/podkit/network"
 	"github.com/ClarkQAQ/podkit/network/local"
 	"github.com/ClarkQAQ/podkit/network/wisp"
@@ -412,8 +413,10 @@ func execute(action string, args []string) (int, error) {
 		if !launch.Interactive {
 			p.Stdin.Close()
 		}
-	} else {
+	} else if cmd.PTY || attach != "" {
 		go func() { io.Copy(p.Stdin, os.Stdin); p.Stdin.Close() }()
+	} else {
+		linux.BindStdin(p, os.Stdin)
 	}
 	var output sync.WaitGroup
 	output.Go(func() { io.Copy(stdout, p.Stdout) })

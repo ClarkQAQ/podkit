@@ -1179,6 +1179,7 @@ const pipeSize = 65536
 
 type stream struct {
 	fifo      *fifo
+	source    *os.File
 	pipe      bool
 	capacity  int
 	onInput   func([]byte) (int, error)
@@ -1191,6 +1192,38 @@ type stream struct {
 }
 
 func newStream() *stream { return &stream{capacity: pipeSize, wake: make(chan struct{}, 1)} }
+
+// BindStdin leaves the caller's input untouched until the guest reads it.
+func BindStdin(p *Process, src *os.File) {
+	s := p.Stdin.(*stream)
+	s.mu.Lock()
+	s.source = src
+	s.notify() // The guest may already be waiting for its first read.
+	s.mu.Unlock()
+}
+
+// Only one host read may be in flight, even when several tasks share fd 0.
+// Never block the scheduler or read past the guest's requested byte count.
+func (s *stream) readSource(limit int) {
+	src := s.source
+	s.source = nil
+	go func() {
+		buf := make([]byte, min(limit, pipeSize))
+		n, err := src.Read(buf)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			return
+		}
+		s.buf.Write(buf[:n])
+		if err != nil {
+			s.closed = true
+		} else {
+			s.source = src
+		}
+		s.notify()
+	}()
+}
 
 // waitStream subscribes to a change while checking the condition under the
 // same lock. Host writers can arrive between the failed read and this call.
@@ -1253,12 +1286,12 @@ func (s *stream) write(b []byte) (int, error) {
 	return n, nil
 }
 func (s *stream) take(b []byte) (int, error) {
-	return s.takeTo(len(b), func(src []byte) bool {
+	return s.takeTo(len(b), false, func(src []byte) bool {
 		copy(b, src)
 		return true
 	})
 }
-func (s *stream) takeTo(limit int, copyout func([]byte) bool) (int, error) {
+func (s *stream) takeTo(limit int, nonblocking bool, copyout func([]byte) bool) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.buf.Len() > 0 {
@@ -1272,6 +1305,12 @@ func (s *stream) takeTo(limit int, copyout func([]byte) bool) (int, error) {
 	}
 	if s.closed || s.fifo != nil && s.fifo.Writers == 0 {
 		return 0, io.EOF
+	}
+	if nonblocking && (s.source == nil || stdinEvents(s.source) == 0) {
+		return 0, syscall.EAGAIN
+	}
+	if s.source != nil && limit > 0 {
+		s.readSource(limit)
 	}
 	return 0, nil
 }

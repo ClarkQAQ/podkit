@@ -781,7 +781,7 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 		case streamRead:
 			// A userfault can restart this syscall, so consume bytes only
 			// after copying them to the guest succeeds.
-			n, err = f.input.takeTo(int(size), func(src []byte) bool { return t.Write(addr, src) })
+			n, err = f.input.takeTo(int(size), f.flags&nonblock != 0, func(src []byte) bool { return t.Write(addr, src) })
 			if err == syscall.EFAULT {
 				return -14
 			}
@@ -789,9 +789,6 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 				return -5
 			}
 			if n == 0 && err == nil {
-				if f.flags&nonblock != 0 {
-					return -11
-				}
 				if f.tty && t.terminalReadExpired(f) {
 					return 0
 				}
@@ -863,6 +860,10 @@ func (t *task) transfer(num uint64, f *file, ptr, size, off uint64) int64 {
 	}
 	var result int64
 	for i := range size {
+		// A partial readv must not start a host read for the next vector.
+		if num == 65 && result > 0 && f.input != nil && !f.input.ready() {
+			break
+		}
 		a := ptr + i*16
 		var vec [16]byte
 		if !t.Read(a, vec[:]) {
