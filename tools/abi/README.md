@@ -69,8 +69,10 @@ The following checks also run in the same ELF on the guest and the native refere
 
 | Group | Observations |
 | --- | --- |
+| `release.*`, `restart.*`, `signal.*` | Observe a ptrace exit stop before and after `process_mrelease`, restart an interrupted sleep and check signal delivery and mask restoration. |
 | `elf.*`, `rseq.*`, `thread.*` | Compare ELF auxiliary vectors, legacy and extended rseq registration, futex timeouts, NUMA words, vector validation and robust unlocks. |
 | `rename.*`, `mount.*`, `namespace.*`, `xattr.*` | Check file exchanges, whiteouts, mount and namespace enumeration, and descriptor-relative attribute operations. |
+| `advice.*`, `mapping.*`, `io_uring.*` | Compare fork inheritance, guard pages, mapping moves, seals and protections, NUMA policy, ring creation, registration and chained queries. |
 | `eventfd.*`, `timerfd.*`, `signalfd.*`, `pidfd.*`, `pipe.*`, `fcntl.*` | Verify descriptor flags, readiness, boundary values, sharing and errors. |
 | `socket.*`, `socketpair.*` | Check local address binding, socket options, Unix socket data, credentials and close behavior. |
 | `splice.*` | Transfer a five-byte payload through two nonblocking pipes with `vmsplice`, `tee` and `splice`. Verify both copies and the drained input. |
@@ -78,7 +80,7 @@ The following checks also run in the same ELF on the guest and the native refere
 | `uffd.*` | Negotiate user-mode-only `userfaultfd`, register anonymous pages, copy and zero pages, wake and unregister. The probe populates pages before reading them, so it needs no blocking fault handler. |
 | `secret.*` | Check `memfd_secret` mapping modes, partial user copies, local and remote transfer semantics, and page pinning. |
 | `seccomp.*`, `landlock.*`, `lsm.*`, `fanotify.*` | Query actions, notification sizes and active security modules. Apply Landlock whiteout rules to a disposable probe thread and mark only probe-owned files and directories for fanotify events. |
-| `x86.*` | Read the default LDT on amd64. |
+| `x86.*`, `pkey.*` and amd64 syscall cases | Check the default LDT, FS/GS access, CPUID, protection keys, execute-only mappings, XSAVE signal state and invalid probe trampolines. |
 
 Use the same ordinary user and security profile for repeated reference runs. BPF policy, seccomp, enabled LSMs, filesystem support and kernel build options can change individual results. The `context.*` rows include Landlock ABI and errata, LSM module IDs, fanotify FID group availability and the response to invalid shadow-stack flags. Unsupported hardware can reject that call before checking flags. A denied creation remains in the output with its errno. Dependent observations may then be absent.
 

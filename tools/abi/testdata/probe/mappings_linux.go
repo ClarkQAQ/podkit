@@ -146,6 +146,21 @@ func (c checks) remapRanges() {
 		c.mappingByte("retain_source", a+2*p)
 		c.mappingByte("retain_target", a+13*p)
 	}
+	shared, err := unix.Mmap(-1, 0, int(3*p), mapRW, unix.MAP_SHARED|unix.MAP_ANON)
+	if !c.record("mapping.move_shared", nil, err) {
+		return
+	}
+	defer unix.Munmap(shared)
+	s := uintptr(unsafe.Pointer(&shared[0]))
+	shared[0] = 20
+	if move("duplicate_shared", s, 0, p, moveFixed, s+p) {
+		shared[0] = 21
+		c.mappingByte("duplicate_alias", s+p)
+	}
+	if move("retain_shared", s, p, p, moveFixed|unix.MREMAP_DONTUNMAP, s+2*p) {
+		c.mappingByte("retain_shared_source", s)
+		c.mappingByte("retain_shared_target", s+2*p)
+	}
 }
 
 func (c checks) sealedRanges() {
@@ -247,6 +262,7 @@ func (c checks) memfdSeals() {
 	_, err = unix.Pread(fd, b[:], 0)
 	c.record("mapping.memfd_existing", b[0], err)
 	c.record("mapping.memfd_old_read", nil, unix.Mprotect(mem, unix.PROT_READ))
+	add("write_busy_readonly", fd, unix.F_SEAL_WRITE)
 	c.record("mapping.memfd_old_write", nil, unix.Mprotect(mem, mapRW))
 	c.record("mapping.memfd_unmap", nil, unix.Munmap(mem))
 	if m, err := unix.Mmap(fd, 0, p, mapRW, unix.MAP_SHARED); c.record("mapping.memfd_new_write", nil, err) {
@@ -258,6 +274,13 @@ func (c checks) memfdSeals() {
 	if m, err := unix.Mmap(fd, 0, p, unix.PROT_READ, unix.MAP_SHARED); c.record("mapping.memfd_new_read", nil, err) {
 		c.record("mapping.memfd_upgrade", nil, unix.Mprotect(m, mapRW))
 		add("seal_write", fd, unix.F_SEAL_WRITE)
+		if dst, err := unix.Mmap(-1, 0, p, mapRW, mapAnon); c.record("mapping.memfd_move_space", nil, err) {
+			from, to := uintptr(unsafe.Pointer(&m[0])), uintptr(unsafe.Pointer(&dst[0]))
+			if c.remapCall("memfd_move", from, uintptr(p), uintptr(p), moveFixed, to) {
+				c.record("mapping.memfd_moved_upgrade", nil, unix.Mprotect(dst, mapRW))
+			}
+			unix.Munmap(dst)
+		}
 		unix.Munmap(m)
 	}
 	add("size_seals", fd, unix.F_SEAL_GROW|unix.F_SEAL_SHRINK)

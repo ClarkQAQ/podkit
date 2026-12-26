@@ -253,6 +253,9 @@ func (c checks) epoll() {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--abi-child" {
+		return
+	}
 	source := "linux"
 	if len(os.Args) == 2 && (os.Args[1] == "podkit-jit" || os.Args[1] == "podkit-interpreter") {
 		source = os.Args[1]
