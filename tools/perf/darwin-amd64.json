@@ -1,0 +1,1315 @@
+{
+  "OS": "darwin",
+  "Architecture": "amd64",
+  "GoVersion": "go1.27.5",
+  "Rosetta": true,
+  "CPUs": 1,
+  "MemoryMiB": 256,
+  "Integers": 30000,
+  "InputSHA256": "6fc811d906b54e29a77fd10dfcb8e6e567c6fe47434d944a18f0007c3a83f835",
+  "JITStartup": {
+    "ColdMS": 37.583791,
+    "RootSHA256": "4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de",
+    "BusyBoxSHA256": "97d52efa149563c8d886e3670e2496d4140d3c54138017afd3a105e0397fae2e",
+    "FirstProcess": {
+      "MS": 8.72825,
+      "Native": 152296,
+      "Interpreted": 11,
+      "Blocks": 23478,
+      "Compiled": 578,
+      "CompileMS": 0.847005
+    }
+  },
+  "InterpreterStartup": {
+    "ColdMS": 34.293917,
+    "RootSHA256": "4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de",
+    "BusyBoxSHA256": "97d52efa149563c8d886e3670e2496d4140d3c54138017afd3a105e0397fae2e",
+    "FirstProcess": {
+      "MS": 2.660792,
+      "Native": 0,
+      "Interpreted": 152307,
+      "Blocks": 0,
+      "Compiled": 0,
+      "CompileMS": 0
+    }
+  },
+  "Warmup": {
+    "First": "interpreter",
+    "JIT": {
+      "Process": {
+        "MS": 0.671834,
+        "Native": 152296,
+        "Interpreted": 11,
+        "Blocks": 23478,
+        "Compiled": 0,
+        "CompileMS": 0
+      },
+      "PackageQuery": {
+        "MS": 32.358083,
+        "Native": 7856136,
+        "Interpreted": 599903,
+        "Blocks": 1302957,
+        "Compiled": 2169,
+        "CompileMS": 1.523328
+      },
+      "Sort": {
+        "MS": 104.193041,
+        "Native": 291545056,
+        "Interpreted": 177110,
+        "Blocks": 31441161,
+        "Compiled": 148,
+        "CompileMS": 0.180755
+      },
+      "Gzip": {
+        "MS": 41.062792,
+        "Native": 75023141,
+        "Interpreted": 179141,
+        "Blocks": 7783116,
+        "Compiled": 109,
+        "CompileMS": 0.18266500000000002
+      },
+      "PeakRSSBytes": 50733056
+    },
+    "Interpreter": {
+      "Process": {
+        "MS": 1.894833,
+        "Native": 0,
+        "Interpreted": 152307,
+        "Blocks": 0,
+        "Compiled": 0,
+        "CompileMS": 0
+      },
+      "PackageQuery": {
+        "MS": 166.559334,
+        "Native": 0,
+        "Interpreted": 8456039,
+        "Blocks": 0,
+        "Compiled": 0,
+        "CompileMS": 0
+      },
+      "Sort": {
+        "MS": 4086.615708,
+        "Native": 0,
+        "Interpreted": 291722166,
+        "Blocks": 0,
+        "Compiled": 0,
+        "CompileMS": 0
+      },
+      "Gzip": {
+        "MS": 935.801041,
+        "Native": 0,
+        "Interpreted": 75202282,
+        "Blocks": 0,
+        "Compiled": 0,
+        "CompileMS": 0
+      },
+      "PeakRSSBytes": 45285376
+    }
+  },
+  "Pairs": [
+    {
+      "First": "jit",
+      "JIT": {
+        "Process": {
+          "MS": 0.22975,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 10.362375,
+          "Native": 8227682,
+          "Interpreted": 228357,
+          "Blocks": 1354142,
+          "Compiled": 207,
+          "CompileMS": 0.221411
+        },
+        "Sort": {
+          "MS": 101.127375,
+          "Native": 291711555,
+          "Interpreted": 10611,
+          "Blocks": 31459936,
+          "Compiled": 4,
+          "CompileMS": 0.012541
+        },
+        "Gzip": {
+          "MS": 38.183834,
+          "Native": 75172958,
+          "Interpreted": 29324,
+          "Blocks": 7799669,
+          "Compiled": 19,
+          "CompileMS": 0.047707
+        },
+        "PeakRSSBytes": 51548160
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 2.257125,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 165.195583,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4081.860917,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 938.209791,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 45416448
+      }
+    },
+    {
+      "First": "interpreter",
+      "JIT": {
+        "Process": {
+          "MS": 0.66075,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 9.112667,
+          "Native": 8311847,
+          "Interpreted": 144192,
+          "Blocks": 1365306,
+          "Compiled": 113,
+          "CompileMS": 0.142459
+        },
+        "Sort": {
+          "MS": 101.482,
+          "Native": 291714308,
+          "Interpreted": 7858,
+          "Blocks": 31460161,
+          "Compiled": 2,
+          "CompileMS": 0.004625
+        },
+        "Gzip": {
+          "MS": 37.749333,
+          "Native": 75184041,
+          "Interpreted": 18241,
+          "Blocks": 7801372,
+          "Compiled": 16,
+          "CompileMS": 0.033292999999999996
+        },
+        "PeakRSSBytes": 51843072
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.858542,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 166.595458,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4084.490875,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 932.325084,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 45772800
+      }
+    },
+    {
+      "First": "jit",
+      "JIT": {
+        "Process": {
+          "MS": 0.130167,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 7.650208,
+          "Native": 8340509,
+          "Interpreted": 115530,
+          "Blocks": 1369137,
+          "Compiled": 65,
+          "CompileMS": 0.090372
+        },
+        "Sort": {
+          "MS": 101.323791,
+          "Native": 291715834,
+          "Interpreted": 6332,
+          "Blocks": 31460332,
+          "Compiled": 7,
+          "CompileMS": 0.016917
+        },
+        "Gzip": {
+          "MS": 36.939709,
+          "Native": 75186795,
+          "Interpreted": 15487,
+          "Blocks": 7801802,
+          "Compiled": 5,
+          "CompileMS": 0.012584000000000001
+        },
+        "PeakRSSBytes": 52027392
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.946833,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 165.541666,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4088.621208,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 933.442375,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 45854720
+      }
+    },
+    {
+      "First": "interpreter",
+      "JIT": {
+        "Process": {
+          "MS": 0.427875,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 7.62625,
+          "Native": 8358767,
+          "Interpreted": 97272,
+          "Blocks": 1371806,
+          "Compiled": 70,
+          "CompileMS": 0.089047
+        },
+        "Sort": {
+          "MS": 100.850083,
+          "Native": 291716839,
+          "Interpreted": 5327,
+          "Blocks": 31460456,
+          "Compiled": 2,
+          "CompileMS": 0.009749
+        },
+        "Gzip": {
+          "MS": 37.335833,
+          "Native": 75189478,
+          "Interpreted": 12804,
+          "Blocks": 7802073,
+          "Compiled": 9,
+          "CompileMS": 0.010790999999999999
+        },
+        "PeakRSSBytes": 52293632
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.912625,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 166.473583,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4097.551958,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 926.5980420000001,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 45879296
+      }
+    },
+    {
+      "First": "jit",
+      "JIT": {
+        "Process": {
+          "MS": 0.149667,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 8.4425,
+          "Native": 8380977,
+          "Interpreted": 75062,
+          "Blocks": 1375357,
+          "Compiled": 179,
+          "CompileMS": 0.160585
+        },
+        "Sort": {
+          "MS": 100.68075,
+          "Native": 291717605,
+          "Interpreted": 4561,
+          "Blocks": 31460548,
+          "Compiled": 7,
+          "CompileMS": 0.014208
+        },
+        "Gzip": {
+          "MS": 37.485,
+          "Native": 75191238,
+          "Interpreted": 11044,
+          "Blocks": 7802318,
+          "Compiled": 12,
+          "CompileMS": 0.032915
+        },
+        "PeakRSSBytes": 52867072
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.939542,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 165.954416,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4114.099,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 932.999375,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46026752
+      }
+    },
+    {
+      "First": "interpreter",
+      "JIT": {
+        "Process": {
+          "MS": 0.603667,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 7.402166,
+          "Native": 8395038,
+          "Interpreted": 61001,
+          "Blocks": 1377657,
+          "Compiled": 36,
+          "CompileMS": 0.06871
+        },
+        "Sort": {
+          "MS": 101.20925,
+          "Native": 291718361,
+          "Interpreted": 3805,
+          "Blocks": 31460642,
+          "Compiled": 1,
+          "CompileMS": 0.003
+        },
+        "Gzip": {
+          "MS": 37.311625,
+          "Native": 75192473,
+          "Interpreted": 9809,
+          "Blocks": 7802525,
+          "Compiled": 8,
+          "CompileMS": 0.011543000000000001
+        },
+        "PeakRSSBytes": 55291904
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.883875,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 166.500333,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4091.95975,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 936.958334,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46260224
+      }
+    },
+    {
+      "First": "jit",
+      "JIT": {
+        "Process": {
+          "MS": 0.126125,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 7.082417,
+          "Native": 8400047,
+          "Interpreted": 55992,
+          "Blocks": 1378422,
+          "Compiled": 28,
+          "CompileMS": 0.034416
+        },
+        "Sort": {
+          "MS": 101.378291,
+          "Native": 291718519,
+          "Interpreted": 3647,
+          "Blocks": 31460661,
+          "Compiled": 3,
+          "CompileMS": 0.007418
+        },
+        "Gzip": {
+          "MS": 37.339292,
+          "Native": 75193170,
+          "Interpreted": 9112,
+          "Blocks": 7802647,
+          "Compiled": 1,
+          "CompileMS": 0.008542
+        },
+        "PeakRSSBytes": 56160256
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 2.006542,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 167.915541,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4079.37775,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 941.6996670000001,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46297088
+      }
+    },
+    {
+      "First": "interpreter",
+      "JIT": {
+        "Process": {
+          "MS": 0.644042,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 7.257958,
+          "Native": 8404740,
+          "Interpreted": 51299,
+          "Blocks": 1379184,
+          "Compiled": 43,
+          "CompileMS": 0.079083
+        },
+        "Sort": {
+          "MS": 100.794125,
+          "Native": 291718986,
+          "Interpreted": 3180,
+          "Blocks": 31460745,
+          "Compiled": 3,
+          "CompileMS": 0.007417
+        },
+        "Gzip": {
+          "MS": 37.338958,
+          "Native": 75193316,
+          "Interpreted": 8966,
+          "Blocks": 7802681,
+          "Compiled": 3,
+          "CompileMS": 0.012334
+        },
+        "PeakRSSBytes": 56262656
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.880375,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 165.86625,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4062.571958,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 931.235542,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46350336
+      }
+    },
+    {
+      "First": "jit",
+      "JIT": {
+        "Process": {
+          "MS": 0.215125,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 7.822333,
+          "Native": 8413625,
+          "Interpreted": 42414,
+          "Blocks": 1380618,
+          "Compiled": 98,
+          "CompileMS": 0.103003
+        },
+        "Sort": {
+          "MS": 97.335125,
+          "Native": 291719034,
+          "Interpreted": 3132,
+          "Blocks": 31460769,
+          "Compiled": 1,
+          "CompileMS": 0.006916
+        },
+        "Gzip": {
+          "MS": 36.788456999999994,
+          "Native": 75193471,
+          "Interpreted": 8811,
+          "Blocks": 7802710,
+          "Compiled": 2,
+          "CompileMS": 0.017043
+        },
+        "PeakRSSBytes": 57028608
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.924125,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 165.1735,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4107.899,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 944.449084,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46374912
+      }
+    },
+    {
+      "First": "interpreter",
+      "JIT": {
+        "Process": {
+          "MS": 0.377375,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 6.496334,
+          "Native": 8415312,
+          "Interpreted": 40727,
+          "Blocks": 1381249,
+          "Compiled": 29,
+          "CompileMS": 0.047167
+        },
+        "Sort": {
+          "MS": 95.992,
+          "Native": 291719036,
+          "Interpreted": 3130,
+          "Blocks": 31460769,
+          "Compiled": 1,
+          "CompileMS": 0.00225
+        },
+        "Gzip": {
+          "MS": 37.138917,
+          "Native": 75193760,
+          "Interpreted": 8522,
+          "Blocks": 7802765,
+          "Compiled": 5,
+          "CompileMS": 0.006708
+        },
+        "PeakRSSBytes": 57098240
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.952042,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 167.18075,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4117.330792,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 935.2384589999999,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46428160
+      }
+    },
+    {
+      "First": "jit",
+      "JIT": {
+        "Process": {
+          "MS": 0.133167,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 5.836291,
+          "Native": 8417774,
+          "Interpreted": 38265,
+          "Blocks": 1381662,
+          "Compiled": 21,
+          "CompileMS": 0.02554
+        },
+        "Sort": {
+          "MS": 96.335542,
+          "Native": 291719429,
+          "Interpreted": 2737,
+          "Blocks": 31460793,
+          "Compiled": 1,
+          "CompileMS": 0.002334
+        },
+        "Gzip": {
+          "MS": 37.286125999999996,
+          "Native": 75194597,
+          "Interpreted": 7685,
+          "Blocks": 7802869,
+          "Compiled": 8,
+          "CompileMS": 0.038208
+        },
+        "PeakRSSBytes": 57253888
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.951833,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 165.148084,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4090.237125,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 931.08375,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46452736
+      }
+    },
+    {
+      "First": "interpreter",
+      "JIT": {
+        "Process": {
+          "MS": 0.493708,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 6.176625,
+          "Native": 8418836,
+          "Interpreted": 37203,
+          "Blocks": 1381862,
+          "Compiled": 18,
+          "CompileMS": 0.036584
+        },
+        "Sort": {
+          "MS": 97.293708,
+          "Native": 291719479,
+          "Interpreted": 2687,
+          "Blocks": 31460800,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 36.416667000000004,
+          "Native": 75194689,
+          "Interpreted": 7593,
+          "Blocks": 7802891,
+          "Compiled": 2,
+          "CompileMS": 0.003457
+        },
+        "PeakRSSBytes": 57384960
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.962917,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 166.55475,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4089.369667,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 932.8358739999999,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46469120
+      }
+    },
+    {
+      "First": "jit",
+      "JIT": {
+        "Process": {
+          "MS": 0.14,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 5.724917,
+          "Native": 8419510,
+          "Interpreted": 36529,
+          "Blocks": 1381970,
+          "Compiled": 8,
+          "CompileMS": 0.021708
+        },
+        "Sort": {
+          "MS": 95.824125,
+          "Native": 291719575,
+          "Interpreted": 2591,
+          "Blocks": 31460820,
+          "Compiled": 2,
+          "CompileMS": 0.002959
+        },
+        "Gzip": {
+          "MS": 37.362916000000006,
+          "Native": 75195283,
+          "Interpreted": 6999,
+          "Blocks": 7802981,
+          "Compiled": 10,
+          "CompileMS": 0.016875
+        },
+        "PeakRSSBytes": 57421824
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.940709,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 166.158708,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4089.745667,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 930.0568740000001,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46485504
+      }
+    },
+    {
+      "First": "interpreter",
+      "JIT": {
+        "Process": {
+          "MS": 0.424209,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 6.189791,
+          "Native": 8420581,
+          "Interpreted": 35458,
+          "Blocks": 1382077,
+          "Compiled": 16,
+          "CompileMS": 0.042501
+        },
+        "Sort": {
+          "MS": 96.872459,
+          "Native": 291719666,
+          "Interpreted": 2500,
+          "Blocks": 31460831,
+          "Compiled": 2,
+          "CompileMS": 0.004041
+        },
+        "Gzip": {
+          "MS": 36.37225,
+          "Native": 75195596,
+          "Interpreted": 6686,
+          "Blocks": 7803016,
+          "Compiled": 5,
+          "CompileMS": 0.016249
+        },
+        "PeakRSSBytes": 57479168
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.871916,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 165.50425,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4047.170167,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 937.0063339999999,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46497792
+      }
+    },
+    {
+      "First": "jit",
+      "JIT": {
+        "Process": {
+          "MS": 0.129083,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 5.496708,
+          "Native": 8421179,
+          "Interpreted": 34860,
+          "Blocks": 1382148,
+          "Compiled": 2,
+          "CompileMS": 0.003125
+        },
+        "Sort": {
+          "MS": 96.1285,
+          "Native": 291720143,
+          "Interpreted": 2023,
+          "Blocks": 31460873,
+          "Compiled": 1,
+          "CompileMS": 0.006709
+        },
+        "Gzip": {
+          "MS": 36.444083000000006,
+          "Native": 75195657,
+          "Interpreted": 6625,
+          "Blocks": 7803025,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 57499648
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 2.076417,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 164.492208,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4067.341,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 941.318792,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46518272
+      }
+    },
+    {
+      "First": "interpreter",
+      "JIT": {
+        "Process": {
+          "MS": 0.415,
+          "Native": 152296,
+          "Interpreted": 11,
+          "Blocks": 23478,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 6.369875,
+          "Native": 8422152,
+          "Interpreted": 33887,
+          "Blocks": 1382307,
+          "Compiled": 23,
+          "CompileMS": 0.043541
+        },
+        "Sort": {
+          "MS": 96.832166,
+          "Native": 291720243,
+          "Interpreted": 1923,
+          "Blocks": 31460885,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 36.357375999999995,
+          "Native": 75195669,
+          "Interpreted": 6613,
+          "Blocks": 7803026,
+          "Compiled": 2,
+          "CompileMS": 0.004875
+        },
+        "PeakRSSBytes": 57552896
+      },
+      "Interpreter": {
+        "Process": {
+          "MS": 1.845542,
+          "Native": 0,
+          "Interpreted": 152307,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PackageQuery": {
+          "MS": 165.388709,
+          "Native": 0,
+          "Interpreted": 8456039,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Sort": {
+          "MS": 4075.17425,
+          "Native": 0,
+          "Interpreted": 291722166,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "Gzip": {
+          "MS": 923.903459,
+          "Native": 0,
+          "Interpreted": 75202282,
+          "Blocks": 0,
+          "Compiled": 0,
+          "CompileMS": 0
+        },
+        "PeakRSSBytes": 46530560
+      }
+    }
+  ],
+  "Sort": {
+    "InterpreterMS": 4088.9954374999998,
+    "JITMS": 99.0079375,
+    "Speedup": 41.299672942889046,
+    "CI95": [
+      40.40998830929805,
+      42.27686727076744
+    ]
+  },
+  "Gzip": {
+    "InterpreterMS": 933.220875,
+    "JITMS": 37.298875499999994,
+    "Speedup": 25.020080699215722,
+    "CI95": [
+      24.954641556949714,
+      25.454141232845394
+    ]
+  },
+  "Process": {
+    "InterpreterMS": 1.9401255000000002,
+    "JITMS": 0.3035625,
+    "Speedup": 6.3911896232242125,
+    "CI95": [
+      4.282546208463005,
+      13.884078571428569
+    ]
+  },
+  "PackageQuery": {
+    "InterpreterMS": 165.910333,
+    "JITMS": 7.170187500000001,
+    "Speedup": 23.138911360407242,
+    "CI95": [
+      21.636399690047647,
+      26.744306229402575
+    ]
+  }
+}

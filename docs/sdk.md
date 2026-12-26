@@ -1,0 +1,141 @@
+# Go SDK
+
+PodKit runs Linux arm64 programs inside your Go process. Each `*podkit.VM` owns a guest filesystem, process table and network stack. You can run several commands in one VM or open multiple VMs from the same image.
+
+The [examples](../examples/README.md) include instructions for using a local checkout from a separate Go module.
+
+## Run a command
+
+`oci.Open` prepares a VM and its initial command. You can edit the command, set up port forwarding and then start the guest process. This function passes a message through the guest environment and returns the output of an Alpine shell.
+
+```go
+package demo
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/ClarkQAQ/podkit"
+	"github.com/ClarkQAQ/podkit/oci"
+	"github.com/ClarkQAQ/podkit/storage"
+)
+
+func Echo(ctx context.Context, message string) ([]byte, error) {
+	vm, cmd, err := oci.Open(ctx, "alpine:3.22", oci.Options{
+		Home: storage.Home("./state"),
+		Args: []string{"sh", "-c", `printf '%s\n' "$MSG"`},
+	}, podkit.Config{})
+	if err != nil {
+		return nil, err
+	}
+	defer vm.Close()
+
+	cmd.Env["MSG"] = message
+	result, err := vm.Exec(ctx, cmd, nil)
+	if err != nil {
+		return nil, err
+	}
+	if result.ExitCode != 0 {
+		return nil, fmt.Errorf("guest exited with status %d: %s", result.ExitCode, result.Stderr)
+	}
+	return result.Stdout, nil
+}
+```
+
+`Args` replaces the image's `Cmd` and preserves its `Entrypoint`. Omit `Args` to run the image's default command. The returned `podkit.Command` also carries the image's environment, user and working directory.
+
+## Choose an image source
+
+With `oci.Open`, leave `Config.Image`, `RootFS` and `Restore` unset. For more control, call `podkit.Open` with one of those fields.
+
+| Source | How to open it |
+| --- | --- |
+| [Reusable OCI image](../examples/oci/main.go) | Call `oci.Pull` once and pass the image as `Config.Image` to each VM. Use `vm.Entrypoint()` for the default command or pass replacement arguments. |
+| [Saved image](../examples/archive/main.go) | Pass the result of `oci.Read(r)` as `Config.Image`. This reads a PodKit archive directly without touching the registry or cache. |
+| Root filesystem | Set `Config.RootFS` to an `io.Reader` containing a tar or tar.gz archive. Supply an explicit `podkit.Command`. |
+| [Snapshot](../examples/snapshot/main.go) | Set `Config.Restore` to the result of `snapshot.Decode(data)`. Use an explicit command or reattach to a saved session. |
+
+The caller owns the image and any input files. Close a reusable image after the last `podkit.Open` returns. Keep a file or `bytes.Reader` passed to `oci.Read` available while using the image. PodKit buffers non-seekable input in memory.
+
+### Cache and archives
+
+`oci.Options.Home` selects the same storage directory as the CLI's `--home`. The SDK uses `~/.podkit` when you omit it. The default policy, `oci.PullMissing`, checks the cache first. Use `oci.PullAlways` to check the registry or `oci.PullNever` to require a cached image. Set `Options.Progress` to receive serialized pull events, including per-layer byte counts. A local cache hit emits no events.
+
+- Export an image by reference with `oci.Save(ctx, ref, w, opts)` or write an open image with `img.WriteTo(w)`. The archive contains the merged base filesystem and image configuration. Container writes stay local.
+- Call `oci.Load(ctx, r, opts)` to keep archived tags or `oci.Import(ctx, r, tag, opts)` to assign a new tag. Both return an image to close.
+- Inspect and manage cached images with `oci.ListImages`, `oci.InspectImage` and `oci.RemoveImage`.
+
+## Keep files between runs
+
+Set `oci.Options.Name` to create a [named container](../examples/persist/main.go). PodKit pins its image digest and stores a writable layer under `containers/<name>/` in the selected home. Close the VM before reopening the container and check the close error for any failure to flush writes.
+
+`oci.Open` uses the container name as the guest hostname. Set `podkit.Config{Hostname: "builder"}` to override it. An unnamed VM uses `podkit`. Snapshots preserve the hostname.
+
+To reopen an existing container by name, pass an empty image reference to `oci.Open` with the same `Name` and `Home`. Supply the command overrides, port mappings and network configuration for each run. Use `oci.ListContainers`, `oci.InspectContainer`, `oci.RenameContainer` and `oci.RemoveContainer` to manage local containers.
+
+For an unnamed VM, choose `Config.DataFile` or `Config.DataDir` to persist writes. Leaving both empty gives the VM a temporary writable layer.
+
+## Control processes
+
+- `vm.Exec(ctx, cmd, stdin)` sends an optional byte slice, closes standard input and waits. It returns `Stdout`, `Stderr`, `ExitCode` and `Signal`. Check the exit code even when the Go error is nil.
+- `vm.Spawn(ctx, cmd)` returns a live process with `Stdin`, `Stdout` and `Stderr` streams. Close `Stdin` to send EOF. Use `Signal` to deliver a signal and `Wait` to collect the exit status.
+- For a detachable terminal, set `cmd.PTY = true` and give `cmd.DetachID` a unique session name. Call `proc.Resize(cols, rows)` to update the terminal size and `proc.Detach()` to leave it running. Find it with `vm.Sessions()` and reconnect with `vm.Attach(ctx, id, cols, rows, replay)`. Set `replay` to true to keep unread output.
+
+## Connect services
+
+With `Config.Network` unset, the SDK gives the VM a private loopback interface. Host access to guest loopback works in this mode. Use `vm.DialGuest(ctx, port)` for TCP or `&http.Client{Transport: vm.HTTPTransport()}` for HTTP.
+
+To expose a [guest service](../examples/service/main.go) to other host programs, call `vm.Publish("tcp", "127.0.0.1:0", 8080)` before `vm.Spawn`. The returned port's `Addr()` reports the assigned host address. Wait for the application to answer before sending work. The host listener can open before the guest service is ready. Use `"udp"` for datagrams. Close the port individually or close the VM to release all mappings.
+
+### Join a local network
+
+To reach containers started with `podkit run`, use the same home and join the built-in `podkit` network explicitly. Add the [network](../network) and [network/local](../network/local) imports to the example above. This function registers `web` with the alias `api` and serves one TCP client.
+
+```go
+func ServeOnce(ctx context.Context, home storage.Home) error {
+	endpoint, err := local.Join(home, local.DefaultName, "web", "api")
+	if err != nil {
+		return err
+	}
+	defer endpoint.Close()
+
+	opts := oci.Options{
+		Home: home,
+		Args: []string{"nc", "-l", "-s", "0.0.0.0", "-p", "8080", "-e", "/bin/echo", "hello"},
+	}
+	cfg := podkit.Config{Network: &network.Config{Tunnel: endpoint}}
+	vm, cmd, err := oci.Open(ctx, "alpine:3.22", opts, cfg)
+	if err != nil {
+		return err
+	}
+	defer vm.Close()
+
+	result, err := vm.Exec(ctx, cmd, nil)
+	if err != nil {
+		return err
+	}
+	if result.ExitCode != 0 {
+		return fmt.Errorf("nc exited with status %d: %s", result.ExitCode, result.Stderr)
+	}
+	return nil
+}
+```
+
+While `ServeOnce(ctx, "./state")` is listening, run `podkit --home ./state run alpine:3.22 nc api 8080` from the same working directory to receive `hello`.
+
+Bind the service to `0.0.0.0` or its assigned IPv4 address so peers can reach it. Close the VM before closing its endpoint to release the address and DNS names. For a custom network, call `local.Create` first. The [network example](../examples/network/main.go) creates two endpoints, starts a server and connects by alias.
+
+For direct outbound access, set `Config.Network` to `&network.Config{Mode: network.Direct}`. The network package also supports SOCKS5 and a [Wisp transport](../network/wisp).
+
+## Integrate with the host
+
+- Register Go handlers in `Config.Commands` to expose executables under `/run/host/bin`. Use `vm.SetCommands` to replace the set. Running commands keep their original handler.
+- Add host directories with `Config.Mounts` or manage them at runtime with `vm.Mount` and `vm.Unmount`. Call `vm.Sync` to flush disks and the filesystem. Access guest shared memory through `vm.SHM`.
+- Pass extra block devices in `Config.Disks`. Guest paths start at `/dev/vda`. The caller closes these disks. The VM takes ownership of [devices](../device) in `Config.Devices` when opening succeeds.
+- Use `vm.DialVsock` and `vm.ListenVsock` for host–guest communication. The [video decoder](../device/video) can serve requests on a vsock listener.
+
+## Save and restore a VM
+
+`vm.Snapshot(ctx)` captures guest tasks at an instruction boundary, including memory, shared pages, file descriptors, pending waits and the filesystem. Call `image.Encode(w)` to write the snapshot. Active Go handlers, open device handles and sockets prevent capture. A failed snapshot leaves the VM running.
+
+To restore, decode the saved bytes with [snapshot.Decode](../storage/snapshot) and pass the result to `podkit.Open` through `Config.Restore`. Supply the host mounts, matching devices and disks, and Go handlers again. The VM can rebuild its JIT cache. See the [snapshot example](../examples/snapshot/main.go) for the full round trip.

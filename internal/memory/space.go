@@ -1,0 +1,659 @@
+// Package memory maps guest addresses independently of the host's page size.
+package memory
+
+import (
+	"bytes"
+	"encoding/binary"
+	"maps"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+)
+
+const (
+	PageSize = 4096
+	Mask     = PageSize - 1
+	Read     = 1
+	Write    = 2
+	Exec     = 4
+	Limit    = 1 << 48
+)
+
+type backing uint8
+
+const (
+	owned backing = iota
+	anonymous
+	borrowed // immutable file or executable image
+)
+
+type Page struct {
+	Data     *[PageSize]byte
+	Prot     uint8
+	Shared   bool
+	Dirty    bool
+	backing  backing
+	forkRefs uint32 // extra private owners beyond the current one
+}
+
+func (p *Page) copyOnWrite() bool { return p.backing == borrowed || p.forkRefs != 0 }
+
+func (p *Page) Anonymous() bool { return p.backing == anonymous }
+
+// PrivateOwners counts processes sharing private page data via fork.
+// Shared and borrowed mappings need to be counted by backing address.
+func (p *Page) PrivateOwners() int {
+	if p.Shared || p.backing == borrowed {
+		return 0
+	}
+	return 1 + int(p.forkRefs)
+}
+
+type Reservation struct {
+	Start, End uint64
+	Prot       uint8 // zero for PROT_NONE, otherwise fault in private pages on access
+}
+type segment struct {
+	start, end uint64
+	pages      []*Page
+}
+
+type Space struct {
+	immutable            []segment
+	staticPages          uint64
+	identity             uint64
+	Reserved             []Reservation
+	Pages                map[uint64]*Page // excludes shared immutable image runs
+	Brk, Heap, Next      uint64
+	Version, CodeVersion uint64
+	MaxPages             uint64
+	Fault                uint64
+}
+
+func New(mib int) *Space {
+	return &Space{Pages: make(map[uint64]*Page), Next: 0x100000000, MaxPages: uint64(mib) * 256}
+}
+
+func Down(addr uint64) uint64   { return addr &^ Mask }
+func Up(addr uint64) uint64     { return Down(addr + Mask) }
+func Valid(addr, n uint64) bool { return addr < Limit && n <= Limit-addr }
+
+// FreezeImage shares immutable ELF mappings as contiguous runs. Mutable
+// mappings retain normal page-table entries and fork semantics.
+func (s *Space) FreezeImage() {
+	if len(s.immutable) != 0 {
+		return
+	}
+	small := make(map[uint64]*Page)
+	for _, addr := range slices.Sorted(maps.Keys(s.Pages)) {
+		p := s.Pages[addr]
+		if p.Shared || p.Prot&Write != 0 || p.Data == nil || p.forkRefs != 0 {
+			small[addr] = p
+			continue
+		}
+		p.backing = borrowed
+		if len(s.immutable) == 0 || s.immutable[len(s.immutable)-1].end != addr {
+			s.immutable = append(s.immutable, segment{start: addr})
+		}
+		last := &s.immutable[len(s.immutable)-1]
+		last.end = addr + PageSize
+		last.pages = append(last.pages, p)
+		s.staticPages++
+	}
+	s.Pages = small
+}
+
+// PageAt looks up an existing mapping without faulting in a stack page.
+func (s *Space) PageAt(addr uint64) *Page {
+	for _, r := range s.immutable {
+		if addr >= r.start && addr < r.end {
+			return r.pages[(addr-r.start)/PageSize]
+		}
+	}
+	return s.Pages[Down(addr)]
+}
+
+// AllPages includes immutable image mappings for snapshots and /proc.
+func (s *Space) AllPages(yield func(uint64, *Page) bool) {
+	for a, p := range s.Pages {
+		if !yield(a, p) {
+			return
+		}
+	}
+	for _, r := range s.immutable {
+		for i, p := range r.pages {
+			if !yield(r.start+uint64(i)*PageSize, p) {
+				return
+			}
+		}
+	}
+}
+
+// Materialize the shared page table only when a mapping operation touches
+// a frozen range. A fork retains its own original mappings.
+func (s *Space) splitImage(addr, n uint64) {
+	for _, r := range s.immutable {
+		if addr >= r.end || addr+n <= r.start {
+			continue
+		}
+		for _, r := range s.immutable {
+			for i, p := range r.pages {
+				s.Pages[r.start+uint64(i)*PageSize] = p
+			}
+		}
+		s.staticPages = 0
+		s.immutable = nil
+		return
+	}
+}
+
+func (s *Space) conflict(addr, n uint64) uint64 {
+	for _, r := range s.immutable {
+		if addr < r.end && addr+n > r.start {
+			return r.end
+		}
+	}
+	for _, r := range s.Reserved {
+		if r.End > addr && r.Start < addr+n {
+			return r.End
+		}
+	}
+	if n/PageSize > uint64(len(s.Pages)) {
+		for a := range s.Pages {
+			if a >= Down(addr) && a < addr+n {
+				return a + PageSize
+			}
+		}
+	} else {
+		for a := Down(addr); a < addr+n; a += PageSize {
+			if s.Pages[a] != nil {
+				return a + PageSize
+			}
+		}
+	}
+	return 0
+}
+func (s *Space) Free(addr, n uint64) bool { return Valid(addr, n) && s.conflict(addr, n) == 0 }
+func (s *Space) Alloc(n uint64) uint64 {
+	if n == 0 || n >= Limit {
+		return 0
+	}
+	for a := s.Next; Valid(a, n); {
+		next := s.conflict(a, n)
+		if next == 0 {
+			s.Next = a + Up(n)
+			return a
+		}
+		a = next
+	}
+	return 0
+}
+func (s *Space) release(start, end uint64) {
+	for i := 0; i < len(s.Reserved); {
+		r := s.Reserved[i]
+		if end <= r.Start || start >= r.End {
+			i++
+			continue
+		}
+		s.Reserved = slices.Delete(s.Reserved, i, i+1)
+		if r.Start < start {
+			s.Reserved = append(s.Reserved, Reservation{r.Start, start, r.Prot})
+		}
+		if r.End > end {
+			s.Reserved = append(s.Reserved, Reservation{end, r.End, r.Prot})
+		}
+	}
+}
+func (s *Space) Reserve(addr, n uint64) bool {
+	if n == 0 || addr&Mask != 0 || !Valid(addr, n) {
+		return false
+	}
+	s.Unmap(addr, n)
+	s.Reserved = append(s.Reserved, Reservation{addr, Up(addr + n), 0})
+	return true
+}
+
+// Stack reserves the address range for the process stack. A process that only
+// uses its first page does not need thousands of empty page descriptors.
+func (s *Space) Stack(addr, n uint64) bool {
+	if n == 0 || addr&Mask != 0 || !s.Free(addr, n) || s.CommittedPages()+Up(n)/PageSize > s.MaxPages {
+		return false
+	}
+	s.Reserved = append(s.Reserved, Reservation{addr, Up(addr + n), Read | Write})
+	return true
+}
+
+// CommittedPages includes private stack pages that have not yet faulted in.
+// PROT_NONE reservations consume address space only.
+func (s *Space) CommittedPages() uint64 {
+	count := uint64(len(s.Pages)) + s.staticPages
+	for _, r := range s.Reserved {
+		if r.Prot != 0 {
+			count += (r.End - r.Start) / PageSize
+		}
+	}
+	return count
+}
+
+func (s *Space) reservation(a uint64) (uint8, bool) {
+	for _, r := range s.Reserved {
+		if r.Start <= a && a < r.End {
+			return r.Prot, true
+		}
+	}
+	return 0, false
+}
+
+// Mapping returns permissions and sharing without faulting a page in.
+func (s *Space) Mapping(a uint64) (prot uint8, shared, ok bool) {
+	if p := s.PageAt(a); p != nil {
+		return p.Prot, p.Shared, true
+	}
+	prot, _ = s.reservation(a)
+	return prot, false, prot != 0
+}
+
+func (s *Space) faultPage(a uint64) *Page {
+	if prot, _ := s.reservation(a); prot != 0 && s.MapAnonymous(a, PageSize, prot) {
+		return s.Pages[a]
+	}
+	return nil
+}
+
+func (s *Space) Map(addr, n uint64, prot uint8, shared bool) bool {
+	return s.mapPages(addr, n, prot, shared, owned, nil)
+}
+
+// MapAnonymous maps private pages whose contents can be discarded and
+// faulted back in as zeros. File mappings retain their backing after COW.
+func (s *Space) MapAnonymous(addr, n uint64, prot uint8) bool {
+	return s.mapPages(addr, n, prot, false, anonymous, nil)
+}
+
+// MapImage borrows complete pages of an immutable file until a private
+// write. A short final page must be zero-padded independently.
+func (s *Space) MapImage(addr, n uint64, prot uint8, data []byte) bool {
+	return s.mapPages(addr, n, prot, false, owned, data)
+}
+
+func (s *Space) mapPages(addr, n uint64, prot uint8, shared bool, kind backing, data []byte) bool {
+	if n == 0 || addr&Mask != 0 || !Valid(addr, n) {
+		return false
+	}
+	s.splitImage(addr, n)
+	count := Up(n) / PageSize
+	if count > s.MaxPages {
+		return false
+	}
+	if used := s.CommittedPages(); used+count > s.MaxPages {
+		for a := addr; a < addr+n; a += PageSize {
+			if _, _, ok := s.Mapping(a); ok {
+				count--
+			}
+		}
+		if used+count > s.MaxPages {
+			return false
+		}
+	}
+	s.release(addr, Up(addr+n))
+	if prot&Exec != 0 {
+		s.CodeVersion++
+		s.identity = 0
+	}
+	for a := addr; a < addr+n; a += PageSize {
+		if old := s.Pages[a]; old != nil {
+			s.changed(old.Prot)
+			old.recycle()
+		}
+		p := &Page{Prot: prot, Shared: shared, backing: kind}
+		if len(data) >= PageSize {
+			p.Data, p.backing = (*[PageSize]byte)(data), borrowed
+			data = data[PageSize:]
+		} else if len(data) > 0 {
+			copy(p.bytes()[:], data)
+			data = nil
+		}
+		s.Pages[a] = p
+	}
+	return true
+}
+
+// Version tracks retired host page pointers. CodeVersion also changes
+// when previously inaccessible code becomes executable.
+func (s *Space) changed(prot uint8) {
+	s.Version++
+	if prot&Exec != 0 {
+		s.CodeVersion++
+		s.identity = 0
+	}
+}
+
+// Discard drops private anonymous data without unmapping pages. A hole
+// makes the result false but does not prevent discarding later pages.
+func (s *Space) Discard(addr, n uint64) bool {
+	if addr&Mask != 0 || !Valid(addr, n) {
+		return false
+	}
+	end := Up(addr + n)
+	remaining := end - addr
+	for _, r := range s.Reserved {
+		if lo, hi := max(addr, r.Start), min(end, r.End); lo < hi {
+			remaining -= hi - lo
+		}
+	}
+	drop := func(a uint64, p *Page) {
+		remaining -= PageSize
+		if !p.Anonymous() || p.Data == nil {
+			return
+		}
+		s.changed(p.Prot)
+		if p.forkRefs != 0 {
+			s.Pages[a] = &Page{Prot: p.Prot, backing: anonymous}
+		} else {
+			p.Dirty = false
+		}
+		p.recycle()
+	}
+	if (end-addr)/PageSize > uint64(len(s.Pages))+s.staticPages {
+		for a, p := range s.AllPages {
+			if a >= addr && a < end {
+				drop(a, p)
+			}
+		}
+	} else {
+		for a := addr; a < end; a += PageSize {
+			if p := s.PageAt(a); p != nil {
+				drop(a, p)
+			}
+		}
+	}
+	return remaining == 0
+}
+
+func (s *Space) Unmap(addr, n uint64) {
+	if !Valid(addr, n) {
+		return
+	}
+	s.splitImage(addr, n)
+	s.release(addr, Up(addr+n))
+	if n/PageSize > uint64(len(s.Pages)) {
+		for a, p := range s.Pages {
+			if a >= addr && a < addr+n {
+				s.changed(p.Prot)
+				p.recycle()
+				delete(s.Pages, a)
+			}
+		}
+		return
+	}
+	for a := addr; a < addr+n; a += PageSize {
+		if p := s.Pages[a]; p != nil {
+			s.changed(p.Prot)
+			p.recycle()
+		}
+		delete(s.Pages, a)
+	}
+}
+
+// Move transfers pages to a new, disjoint mapping. Retire the old
+// translations without recycling pages that still belong to the process.
+func (s *Space) Move(src, n, dst uint64) {
+	s.splitImage(src, n)
+	for off := uint64(0); off < n; off += PageSize {
+		if p := s.Pages[src+off]; p != nil {
+			s.changed(p.Prot)
+			s.Pages[dst+off] = p
+			delete(s.Pages, src+off)
+		}
+	}
+}
+
+func (s *Space) Protect(addr, n uint64, prot uint8) bool {
+	if addr&Mask != 0 || !Valid(addr, n) {
+		return false
+	}
+	s.splitImage(addr, n)
+	pages := s.CommittedPages()
+	for a := addr; a < addr+n; a += PageSize {
+		if s.Pages[a] != nil {
+			continue
+		}
+		old, ok := s.reservation(a)
+		if !ok {
+			return false
+		}
+		if old == 0 {
+			pages++
+			if pages > s.MaxPages {
+				return false
+			}
+		}
+	}
+	for a := addr; a < addr+n; a += PageSize {
+		p := s.Pages[a]
+		if p == nil {
+			if !s.MapAnonymous(a, PageSize, prot) {
+				return false
+			}
+			continue
+		}
+		if prot != p.Prot {
+			s.changed(prot | p.Prot)
+			// The descriptor may be shared with a fork or executable image.
+			if p.forkRefs != 0 {
+				p = s.detach(a, p)
+			} else if p.backing == borrowed || p.Shared {
+				q := *p
+				p = &q
+				s.Pages[a] = p
+			}
+			p.Prot = prot
+		}
+	}
+	return true
+}
+
+var nextIdentity atomic.Uint64
+
+// CodeIdentity is shared by forks until an executable page changes.
+func (s *Space) CodeIdentity() uint64 {
+	if s.identity == 0 {
+		s.identity = nextIdentity.Add(1)
+	}
+	return s.identity
+}
+
+func (s *Space) Fork() *Space {
+	s.CodeIdentity()
+	s.Version++
+	child := *s
+	child.Reserved = slices.Clone(s.Reserved)
+	child.Pages = maps.Clone(s.Pages)
+	for a, p := range s.Pages {
+		if p.Shared {
+			p.bytes()
+		} else if p.Data == nil {
+			child.Pages[a] = &Page{Prot: p.Prot, backing: p.backing}
+		} else if p.backing != borrowed {
+			p.forkRefs++
+		}
+	}
+	return &child
+}
+
+var privatePages = sync.Pool{New: func() any { return new([PageSize]byte) }}
+
+// Release requires the last user of this address space to have detached.
+// Private pages return to the pool once their last fork releases them.
+func (s *Space) Release() {
+	for _, p := range s.Pages {
+		p.recycle()
+	}
+	s.Pages = nil
+	s.immutable = nil
+	s.staticPages = 0
+	s.identity = 0
+}
+
+func (p *Page) recycle() {
+	if p.forkRefs != 0 {
+		p.forkRefs--
+	} else if p.Data != nil && !p.Shared && p.backing != borrowed {
+		privatePages.Put(p.Data)
+		p.Data = nil
+	}
+}
+
+func (p *Page) bytes() *[PageSize]byte {
+	if p.Data == nil {
+		p.Data = privatePages.Get().(*[PageSize]byte)
+		clear(p.Data[:])
+	}
+	return p.Data
+}
+
+// A private page's bytes and metadata stay shared until either process
+// writes. Installing a private copy retires any read-only TLB entry.
+func (s *Space) detach(addr uint64, p *Page) *Page {
+	data := privatePages.Get().(*[PageSize]byte)
+	*data = *p.Data
+	if p.forkRefs != 0 {
+		p.forkRefs--
+	}
+	q := &Page{Data: data, Prot: p.Prot, Dirty: p.Dirty}
+	if p.Anonymous() {
+		q.backing = anonymous
+	}
+	s.Pages[Down(addr)] = q
+	return q
+}
+
+func (s *Space) Fetch(addr uint64) (uint32, bool) {
+	p := s.PageAt(addr)
+	if addr&3 != 0 || p == nil || p.Prot&Exec == 0 || p.Data == nil {
+		s.Fault = addr
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(p.Data[addr&Mask:]), true
+}
+
+// CodePage lends a page until the next executable mapping change. Shared
+// mappings can change behind our back and must stay in the interpreter.
+func (s *Space) CodePage(addr uint64) *[PageSize]byte {
+	p := s.PageAt(addr)
+	if p == nil || p.Prot&Exec == 0 || p.Shared || addr&3 != 0 {
+		return nil
+	}
+	return p.Data
+}
+
+func (s *Space) Pointer(addr, n uint64, write bool) uintptr {
+	p := s.PageAt(addr)
+	if p == nil {
+		p = s.faultPage(Down(addr))
+	}
+	if p == nil || n > PageSize-(addr&Mask) {
+		return 0
+	}
+	if write {
+		if p.Prot&Write == 0 || p.Prot&Exec != 0 {
+			return 0
+		}
+		if p.copyOnWrite() {
+			s.Version++
+			p = s.detach(addr, p)
+		}
+		p.Dirty = true
+	} else if p.Prot&Read == 0 {
+		return 0
+	}
+	return uintptr(unsafe.Pointer(&p.bytes()[addr&Mask]))
+}
+
+func (s *Space) Read(addr uint64, dst []byte) bool {
+	for len(dst) > 0 {
+		p := s.PageAt(addr)
+		if p == nil {
+			p = s.faultPage(Down(addr))
+		}
+		if p == nil || p.Prot&Read == 0 {
+			s.Fault = addr
+			return false
+		}
+		n := copy(dst, p.bytes()[addr&Mask:])
+		addr += uint64(n)
+		dst = dst[n:]
+	}
+	return true
+}
+
+func (s *Space) Write(addr uint64, src []byte) bool { return s.put(addr, src, Write) }
+func (s *Space) Load(addr uint64, src []byte) bool  { return s.put(addr, src, 0) }
+func (s *Space) put(addr uint64, src []byte, required uint8) bool {
+	if required == 0 {
+		s.splitImage(addr, uint64(len(src)))
+	}
+	for len(src) > 0 {
+		p := s.PageAt(addr)
+		if p == nil {
+			p = s.faultPage(Down(addr))
+		}
+		if p == nil || p.Prot&required != required {
+			s.Fault = addr
+			return false
+		}
+		if p.Prot&Exec != 0 || p.copyOnWrite() {
+			s.changed(p.Prot)
+		}
+		if p.copyOnWrite() {
+			p = s.detach(addr, p)
+		}
+		if required == Write {
+			p.Dirty = true
+		}
+		n := copy(p.bytes()[addr&Mask:], src)
+		addr += uint64(n)
+		src = src[n:]
+	}
+	return true
+}
+
+func (s *Space) Uint64(addr uint64) uint64 {
+	var b [8]byte
+	s.Read(addr, b[:])
+	return binary.LittleEndian.Uint64(b[:])
+}
+func (s *Space) Put64(addr, v uint64) bool {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
+	return s.Write(addr, b[:])
+}
+func (s *Space) Put32(addr uint64, v uint32) bool {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	return s.Write(addr, b[:])
+}
+func (s *Space) String(addr uint64) (string, bool) {
+	var out []byte
+	for len(out) < 131072 {
+		p := s.PageAt(addr)
+		if p == nil {
+			p = s.faultPage(Down(addr))
+		}
+		if p == nil || p.Prot&Read == 0 {
+			return "", false
+		}
+		b := p.bytes()[addr&Mask:]
+		b = b[:min(len(b), 131072-len(out))]
+		if end := bytes.IndexByte(b, 0); end >= 0 {
+			if len(out) == 0 {
+				return string(b[:end]), true
+			}
+			return string(append(out, b[:end]...)), true
+		}
+		out = append(out, b...)
+		addr += uint64(len(b))
+	}
+	return "", false
+}

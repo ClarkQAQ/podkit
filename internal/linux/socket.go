@@ -1,0 +1,1257 @@
+package linux
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ClarkQAQ/podkit/network"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
+)
+
+type sockets struct {
+	netstack   *network.Guest
+	publishing sync.WaitGroup
+	unix       map[string]*socket
+	netlink    map[uint32]*socket
+	vsock      map[uint32]*socket
+	hosts      map[uint32]*vsListener
+}
+
+const (
+	afUnix        = 1
+	afInet        = 2
+	afInet6       = 10
+	afNetlink     = 16
+	afVsock       = 40
+	sockStream    = 1
+	sockDgram     = 2
+	sockRaw       = 3
+	sockSeqPacket = 5
+	nonblock      = 0x800
+	cloexec       = 0x80000
+	msgPeek       = 2
+	msgDontwait   = 64
+)
+
+type message struct {
+	data   []byte
+	from   []byte
+	rights []*file
+}
+
+type socket struct {
+	family, kind, protocol                 int
+	ep                                     tcpip.Endpoint
+	listening, closed, shutRead, shutWrite bool
+	local, remote                          []byte
+	peer                                   *socket
+	pending                                []*socket
+	messages                               []message
+	release                                func()
+	rx, tx                                 *stream
+	pid                                    int
+	uid, gid                               uint32
+	options                                map[[2]uint64]int
+	timeout                                [2]time.Duration
+}
+
+func (k *Kernel) initSockets() error {
+	k.unix = make(map[string]*socket)
+	k.netlink = make(map[uint32]*socket)
+	k.vsock = make(map[uint32]*socket)
+	k.hosts = make(map[uint32]*vsListener)
+	if k.Network != nil {
+		var err error
+		k.netstack, err = network.OpenGuest(k.ctx, k.Network)
+		return err
+	}
+	return nil
+}
+
+func (k *Kernel) internet() (*network.Guest, error) {
+	if k.ctx.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	if k.netstack == nil {
+		g, err := network.OpenGuest(k.ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		k.netstack = g
+	}
+	return k.netstack, nil
+}
+
+func (k *Kernel) closeSockets() {
+	k.mu.Lock()
+	for _, l := range k.hosts {
+		l.shutdown()
+	}
+	g := k.netstack
+	k.mu.Unlock()
+	k.publishing.Wait()
+	if g != nil {
+		g.Close()
+	}
+}
+
+func guestLoopback(port uint16) tcpip.FullAddress {
+	return tcpip.FullAddress{Addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), Port: port}
+}
+
+func (k *Kernel) DialGuest(ctx context.Context, port uint16) (net.Conn, error) {
+	k.mu.Lock()
+	g, err := k.internet()
+	k.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	c, err := gonet.DialContextTCP(ctx, g.Stack, guestLoopback(port), ipv4.ProtocolNumber)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (k *Kernel) HTTPTransport() *http.Transport {
+	return &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return nil, errors.New("invalid guest HTTP port")
+		}
+		return k.DialGuest(ctx, uint16(n))
+	}}
+}
+
+// netFile exposes the same logical address space as the guest sockets.
+func (t *task) netFile(name string) []byte {
+	if name == "/etc/hosts" {
+		data, err := t.FS.ReadFile(name)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if len(data) == 0 {
+			data = []byte("127.0.0.1\tlocalhost\n::1\tlocalhost\n")
+		} else if data[len(data)-1] != '\n' {
+			data = append(data, '\n')
+		}
+		ip := "127.0.0.1"
+		if t.netstack != nil && t.netstack.Gateway != nil {
+			const eth0 = 2
+			if addr, err := t.netstack.GetMainNICAddress(eth0, ipv4.ProtocolNumber); err == nil {
+				ip = addr.Address.String()
+			}
+		}
+		data = fmt.Appendf(data, "%s\t%s", ip, t.Hostname)
+		if short, _, ok := strings.Cut(t.Hostname, "."); ok {
+			data = append(data, " "+short...)
+		}
+		return append(data, '\n')
+	}
+	if name == "/etc/resolv.conf" {
+		if t.Network == nil {
+			return nil
+		}
+		return []byte("nameserver 10.0.2.3\n")
+	}
+	data := []byte("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
+	protocol := int(udp.ProtocolNumber)
+	if name == "/proc/net/tcp" {
+		protocol = int(tcp.ProtocolNumber)
+	}
+	seen := make(map[*socket]bool)
+	for _, p := range t.tasks {
+		for _, f := range p.fds {
+			s := f.sock
+			if s == nil || seen[s] || s.family != afInet || s.protocol != protocol {
+				continue
+			}
+			local, _ := s.ep.GetLocalAddress()
+			if local.Port == 0 {
+				continue
+			}
+			peer, _ := s.ep.GetRemoteAddress()
+			state := 1
+			if s.listening {
+				state = 10
+			} else if s.kind == sockDgram && peer.Port == 0 {
+				state = 7
+			}
+			data = fmt.Appendf(data, "%4d: %08X:%04X %08X:%04X %02X 00000000:00000000 00:00000000 00000000 %d 0 %d\n", len(seen), ipWord(local), local.Port, ipWord(peer), peer.Port, state, s.uid, len(seen)+1)
+			seen[s] = true
+		}
+	}
+	return data
+}
+func ipWord(a tcpip.FullAddress) uint32 {
+	if a.Addr.Len() == 4 {
+		return le.Uint32(a.Addr.AsSlice())
+	}
+	return 0
+}
+
+func socketError(e tcpip.Error) int64 {
+	switch e.(type) {
+	case nil, *tcpip.ErrClosedForReceive:
+		return 0
+	case *tcpip.ErrWouldBlock:
+		return -11
+	case *tcpip.ErrClosedForSend:
+		return -32
+	case *tcpip.ErrBadBuffer, *tcpip.ErrBadAddress:
+		return -14
+	case *tcpip.ErrAddressFamilyNotSupported:
+		return -97
+	case *tcpip.ErrAlreadyConnected:
+		return -106
+	case *tcpip.ErrAlreadyConnecting:
+		return -114
+	case *tcpip.ErrBadLocalAddress:
+		return -99
+	case *tcpip.ErrConnectionRefused:
+		return -111
+	case *tcpip.ErrConnectStarted:
+		return -115
+	case *tcpip.ErrConnectionAborted, *tcpip.ErrAborted:
+		return -103
+	case *tcpip.ErrConnectionReset:
+		return -104
+	case *tcpip.ErrDestinationRequired:
+		return -89
+	case *tcpip.ErrMessageTooLong:
+		return -90
+	case *tcpip.ErrNetworkUnreachable, *tcpip.ErrNoNet:
+		return -101
+	case *tcpip.ErrHostUnreachable:
+		return -113
+	case *tcpip.ErrNotConnected:
+		return -107
+	case *tcpip.ErrPortInUse, *tcpip.ErrNoPortAvailable:
+		return -98
+	case *tcpip.ErrNotSupported:
+		return -95
+	case *tcpip.ErrTimeout:
+		return -110
+	case *tcpip.ErrNotPermitted, *tcpip.ErrBroadcastDisabled:
+		return -13
+	default:
+		return -22
+	}
+}
+
+func (t *task) newSocket(family, kind, proto int) (*socket, int64) {
+	s := &socket{family: family, kind: kind & 15, protocol: proto, pid: t.ID, uid: t.UID, gid: t.GID}
+	switch family {
+	case afInet, afInet6:
+		var transport tcpip.TransportProtocolNumber
+		switch {
+		case family == afInet && proto == int(icmp.ProtocolNumber4) && (s.kind == sockRaw || s.kind == sockDgram):
+			transport = icmp.ProtocolNumber4
+		case s.kind == sockDgram:
+			transport = udp.ProtocolNumber
+		case s.kind == sockStream:
+			transport = tcp.ProtocolNumber
+		default:
+			return nil, -94
+		}
+		if proto != 0 && proto != int(transport) {
+			return nil, -93
+		}
+		s.protocol = int(transport)
+		netProto := ipv4.ProtocolNumber
+		if family == afInet6 {
+			netProto = ipv6.ProtocolNumber
+		}
+		g, err := t.internet()
+		if err != nil {
+			return nil, -100
+		}
+		var e tcpip.Error
+		if s.kind == sockRaw {
+			s.ep, e = g.NewRawEndpoint(transport, netProto, new(waiter.Queue), true)
+		} else {
+			s.ep, e = g.NewEndpoint(transport, netProto, new(waiter.Queue))
+		}
+		if e != nil {
+			return nil, socketError(e)
+		}
+	case afNetlink:
+		if s.kind != sockRaw && s.kind != sockDgram {
+			return nil, -94
+		}
+		if proto != 0 { // NETLINK_ROUTE
+			return nil, -93
+		}
+	case afUnix:
+		if s.kind != sockStream && s.kind != sockDgram && s.kind != sockSeqPacket {
+			return nil, -94
+		}
+	case afVsock:
+		if s.kind != sockStream {
+			return nil, -94
+		}
+	default:
+		return nil, -97
+	}
+	return s, 0
+}
+
+func (t *task) sockFD(s *socket, flags int) int64 {
+	return t.addfd(&file{name: "socket", sock: s, flags: 2 | flags&nonblock}, 0, flags&cloexec != 0)
+}
+
+func (s *socket) close() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	if s.ep != nil {
+		s.ep.Close()
+	}
+	if s.release != nil {
+		s.release()
+	}
+	if s.rx != nil {
+		s.rx.Close()
+	}
+	if s.tx != nil {
+		s.tx.Close()
+	}
+	for _, peer := range s.pending {
+		peer.close()
+	}
+	for _, msg := range s.messages {
+		releaseRights(msg.rights)
+	}
+	s.pending, s.messages = nil, nil
+}
+
+func releaseRights(rights []*file) {
+	for _, f := range rights {
+		f.refs--
+		if f.refs == 0 {
+			if f.sock != nil {
+				f.sock.close()
+			}
+			if f.node != nil {
+				f.node.Close()
+			}
+			if f.dev != nil {
+				f.dev.Close()
+			}
+			if f.output != nil {
+				f.output.Close()
+			}
+		}
+	}
+}
+
+func (s *socket) poll(events uint16) uint16 {
+	if s.ep != nil {
+		return uint16(s.ep.Readiness(waiter.EventMask(events) | waiter.EventErr | waiter.EventHUp))
+	}
+	if s.listening {
+		if len(s.pending) > 0 {
+			return events & 1
+		}
+		return 0
+	}
+	ready := events & 4
+	if len(s.messages) > 0 || s.shutRead || s.rx != nil && s.rx.ready() {
+		ready |= events & 1
+	}
+	if s.peer != nil && (s.peer.closed || s.peer.shutWrite) {
+		ready |= events & (1 | 0x2000)
+		if s.peer.closed {
+			ready |= 16
+		}
+	}
+	return ready
+}
+
+func (t *task) sockAddr(family int, ptr, size uint64) ([]byte, int64) {
+	if ptr == 0 {
+		return nil, -14
+	}
+	if size < 2 || size > 128 {
+		return nil, -22
+	}
+	b := make([]byte, size)
+	if !t.Read(ptr, b) {
+		return nil, -14
+	}
+	domain := int(le.Uint16(b))
+	if domain == 0 {
+		return b[:2], 0
+	}
+	if domain != family {
+		return nil, -97
+	}
+	switch domain {
+	case afInet:
+		if size < 16 {
+			return nil, -22
+		}
+	case afInet6:
+		if size < 24 {
+			return nil, -22
+		}
+	case afNetlink:
+		if size < 12 {
+			return nil, -22
+		}
+		b = b[:12]
+	case afVsock:
+		if size < 16 {
+			return nil, -22
+		}
+	case afUnix:
+		if len(b) > 110 {
+			return nil, -22
+		}
+		if len(b) > 2 && b[2] != 0 {
+			p, _, _ := bytes.Cut(b[2:], []byte{0})
+			b = append(append(b[:2], t.abs(string(p))...), 0)
+		}
+	}
+	return b, 0
+}
+func inetAddr(b []byte) tcpip.FullAddress {
+	var a tcpip.FullAddress
+	if len(b) < 4 {
+		return a
+	}
+	a.Port = binary.BigEndian.Uint16(b[2:])
+	if le.Uint16(b) == afInet6 {
+		a.Addr = tcpip.AddrFrom16([16]byte(b[8:24]))
+	} else {
+		a.Addr = tcpip.AddrFrom4([4]byte(b[4:8]))
+	}
+	if a.Addr.Unspecified() {
+		a.Addr = tcpip.Address{}
+	}
+	return a
+}
+func inetBytes(family int, a tcpip.FullAddress) []byte {
+	var b [28]byte
+	le.PutUint16(b[:], uint16(family))
+	binary.BigEndian.PutUint16(b[2:], a.Port)
+	if family == afInet6 {
+		if a.Addr.Len() == 4 {
+			b[18] = 255
+			b[19] = 255
+			copy(b[20:], a.Addr.AsSlice())
+		} else {
+			copy(b[8:], a.Addr.AsSlice())
+		}
+		return b[:]
+	}
+	copy(b[4:8], a.Addr.AsSlice())
+	return b[:16]
+}
+
+func (t *task) putSockAddr(addr, length uint64, b []byte) int64 {
+	if addr == 0 {
+		return 0
+	}
+	var n [4]byte
+	if !t.Read(length, n[:]) || !t.Write(addr, b[:min(int(le.Uint32(n[:])), len(b))]) || !t.Put32(length, uint32(len(b))) {
+		return -14
+	}
+	return 0
+}
+
+func (s *socket) address(peer bool) ([]byte, int64) {
+	if s.family == afNetlink && (peer || s.local == nil) {
+		return netlinkAddr(0), 0
+	}
+	if s.ep != nil {
+		var a tcpip.FullAddress
+		var e tcpip.Error
+		if peer {
+			a, e = s.ep.GetRemoteAddress()
+		} else {
+			a, e = s.ep.GetLocalAddress()
+		}
+		if e != nil {
+			return nil, socketError(e)
+		}
+		return inetBytes(s.family, a), 0
+	}
+	b := s.local
+	if peer {
+		if s.peer == nil && s.rx == nil {
+			return nil, -107
+		}
+		b = s.remote
+	}
+	if len(b) == 0 {
+		b = []byte{byte(s.family), 0}
+	}
+	return b, 0
+}
+
+func unixPath(b []byte) string {
+	if len(b) < 3 {
+		return ""
+	}
+	if b[2] == 0 {
+		return string(b[2:])
+	}
+	name, _, _ := bytes.Cut(b[2:], []byte{0})
+	return string(name)
+}
+
+func (t *task) bindSocket(s *socket, b []byte) int64 {
+	if len(b) < 3 {
+		return -22
+	}
+	if s.ep != nil {
+		return socketError(s.ep.Bind(inetAddr(b)))
+	}
+	if len(s.local) != 0 {
+		return -22
+	}
+	if s.family == afNetlink {
+		if le.Uint32(b[8:]) != 0 {
+			return -95
+		}
+		return t.bindNetlink(s, le.Uint32(b[4:]))
+	}
+	if s.family == afUnix {
+		name := unixPath(b)
+		if name == "" {
+			return -22
+		}
+		if t.unix[name] != nil {
+			return -98
+		}
+		if name[0] != 0 {
+			if _, e := t.FS.Lookup(name, false); e == nil {
+				return -98
+			}
+			if e := t.FS.Mknod(name, 0140777&^t.Umask); e != nil {
+				return errno(e)
+			}
+		}
+		t.unix[name] = s
+		s.release = func() { delete(t.unix, name) }
+	} else {
+		port := le.Uint32(b[4:])
+		if port == 0xffffffff || port == 0 {
+			for port = 1024; t.vsock[port] != nil; port++ {
+			}
+			le.PutUint32(b[4:], port)
+		}
+		if t.vsock[port] != nil {
+			return -98
+		}
+		t.vsock[port] = s
+		s.release = func() { delete(t.vsock, port) }
+	}
+	s.local = b
+	return 0
+}
+
+func (t *task) connectSocket(f *file, b []byte) int64 {
+	s := f.sock
+	if s.family == afNetlink {
+		return t.connectNetlink(s, b)
+	}
+	if s.ep != nil {
+		if le.Uint16(b) == 0 {
+			return socketError(s.ep.Disconnect())
+		}
+		e := socketError(s.ep.Connect(inetAddr(b)))
+		if (e == -115 || e == -114) && f.flags&nonblock == 0 {
+			return t.block()
+		}
+		return e
+	}
+	if s.peer != nil || s.rx != nil {
+		return -106
+	}
+	var listener *socket
+	if s.family == afUnix {
+		name := unixPath(b)
+		if name == "" {
+			return -22
+		}
+		listener = t.unix[name]
+		if listener == nil && name[0] != 0 {
+			return -2
+		}
+		if s.kind == sockDgram && listener != nil && listener.kind == sockDgram {
+			s.peer = listener
+			s.remote = b
+			return 0
+		}
+	} else {
+		if len(b) < 16 {
+			return -22
+		}
+		port, cid := le.Uint32(b[4:]), le.Uint32(b[8:])
+		if cid == 2 {
+			l := t.hosts[port]
+			if l == nil {
+				return -111
+			}
+			if len(l.pending) == cap(l.pending) {
+				return -11
+			}
+			l.pending <- s.pipe()
+			s.remote = b
+			return 0
+		}
+		listener = t.vsock[port]
+	}
+	if listener == nil || !listener.listening {
+		return -111
+	}
+	if s.kind != listener.kind {
+		return -91
+	}
+	conn := &socket{family: s.family, kind: s.kind, local: listener.local, remote: s.local, peer: s, pid: listener.pid, uid: listener.uid, gid: listener.gid}
+	s.peer = conn
+	s.remote = listener.local
+	listener.pending = append(listener.pending, conn)
+	return 0
+}
+
+func (t *task) sockWait(f *file, flags uint64, write bool) int64 {
+	if f.flags&nonblock != 0 || flags&msgDontwait != 0 {
+		return -11
+	}
+	i := 0
+	if write {
+		i = 1
+	}
+	if d := f.sock.timeout[i]; d > 0 && t.timeout(d) {
+		return -11
+	}
+	return t.block()
+}
+
+func (t *task) acceptSocket(f *file, addr, size, flags uint64) int64 {
+	s := f.sock
+	if !s.listening {
+		return -22
+	}
+	var conn *socket
+	if s.ep != nil {
+		ep, _, err := s.ep.Accept(nil)
+		if err != nil {
+			if socketError(err) == -11 {
+				return t.sockWait(f, 0, false)
+			}
+			return socketError(err)
+		}
+		conn = &socket{family: s.family, kind: s.kind, protocol: s.protocol, ep: ep}
+	} else {
+		if len(s.pending) == 0 {
+			return t.sockWait(f, 0, false)
+		}
+		conn, s.pending = s.pending[0], s.pending[1:]
+	}
+	t.Until = time.Time{}
+	b, _ := conn.address(true)
+	if e := t.putSockAddr(addr, size, b); e != 0 {
+		conn.close()
+		return e
+	}
+	return t.sockFD(conn, int(flags))
+}
+
+func (t *task) socketcall(num uint64, args [6]uint64) int64 {
+	a, b, c, d, e, g := args[0], args[1], args[2], args[3], args[4], args[5]
+	if num == 198 || num == 199 {
+		if num == 199 && a != afUnix {
+			return -97
+		}
+		s, err := t.newSocket(int(a), int(b), int(c))
+		if err != 0 {
+			return err
+		}
+		fd := t.sockFD(s, int(b))
+		if num == 198 {
+			return fd
+		}
+		other, _ := t.newSocket(int(a), int(b), int(c))
+		s.peer, other.peer = other, s
+		fd2 := t.sockFD(other, int(b))
+		if !t.Put64(d, uint64(fd)|uint64(fd2)<<32) {
+			t.closefd(int(fd))
+			t.closefd(int(fd2))
+			return -14
+		}
+		return 0
+	}
+	if !(num >= 200 && num <= 212 || num == 242 || num == 243 || num == 269) {
+		return -38
+	}
+	f := t.fds[int(a)]
+	if f == nil {
+		return -9
+	}
+	s := f.sock
+	if s == nil {
+		return -88
+	}
+	switch num {
+	case 200, 203:
+		addr, err := t.sockAddr(s.family, b, c)
+		if err != 0 {
+			return err
+		}
+		if num == 200 {
+			return t.bindSocket(s, addr)
+		}
+		return t.connectSocket(f, addr)
+	case 201:
+		if s.kind == sockDgram || s.family == afNetlink {
+			return -95
+		}
+		if s.ep != nil {
+			if err := s.ep.Listen(int(b)); err != nil {
+				return socketError(err)
+			}
+		} else if len(s.local) == 0 {
+			return -22
+		}
+		s.listening = true
+		return 0
+	case 202:
+		return t.acceptSocket(f, b, c, 0)
+	case 242:
+		return t.acceptSocket(f, b, c, d)
+	case 204, 205:
+		addr, err := s.address(num == 205)
+		if err != 0 {
+			return err
+		}
+		return t.putSockAddr(b, c, addr)
+	case 206, 207:
+		return t.socketBuffer(f, b, c, d, e, g, num == 206)
+	case 208, 209:
+		return t.socketOption(s, b, c, d, e, num == 208)
+	case 210:
+		if b > 2 {
+			return -22
+		}
+		if s.ep != nil {
+			return socketError(s.ep.Shutdown(tcpip.ShutdownFlags(b + 1)))
+		}
+		if b != 1 {
+			s.shutRead = true
+		}
+		if b != 0 {
+			s.shutWrite = true
+			if s.tx != nil {
+				s.tx.Close()
+			}
+		}
+		return 0
+	case 211, 212:
+		return t.socketMessage(f, b, c, num == 211)
+	case 243, 269:
+		for i := uint64(0); i < c; i++ {
+			n := t.socketMessage(f, b+64*i, d, num == 269)
+			if n < 0 || t.waiting {
+				if i == 0 {
+					return n
+				}
+				t.waiting = false
+				return int64(i)
+			}
+			if !t.Put32(b+64*i+56, uint32(n)) {
+				return -14
+			}
+		}
+		return int64(c)
+	}
+	return -38
+}
+
+func (t *task) socketIO(f *file, addr, size uint64, write bool) int64 {
+	if size == 0 {
+		return 0
+	}
+	return t.socketBuffer(f, addr, size, 0, 0, 0, write)
+}
+
+func (t *task) socketBuffer(f *file, addr, size, flags, ptr, length uint64, write bool) int64 {
+	data := make([]byte, min(size, 1<<20))
+	if write {
+		if !t.Read(addr, data) {
+			return -14
+		}
+		var dest []byte
+		if ptr != 0 {
+			var err int64
+			dest, err = t.sockAddr(f.sock.family, ptr, length)
+			if err != 0 {
+				return err
+			}
+		}
+		return t.sendSocket(f, message{data: data}, dest, flags)
+	}
+	msg, n := t.recvSocket(f, data, flags)
+	if n < 0 || t.waiting {
+		return n
+	}
+	defer releaseRights(msg.rights)
+	if !t.Write(addr, msg.data) {
+		return -14
+	}
+	if err := t.putSockAddr(ptr, length, msg.from); err != 0 {
+		return err
+	}
+	return n
+}
+
+func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64 {
+	s := f.sock
+	if s.shutWrite {
+		return -32
+	}
+	if s.family == afNetlink {
+		return t.sendNetlink(s, msg.data, dest)
+	}
+	if s.ep != nil {
+		opts := tcpip.WriteOptions{More: flags&0x8000 != 0}
+		if dest != nil {
+			if len(dest) < 4 {
+				return -22
+			}
+			a := inetAddr(dest)
+			opts.To = &a
+		}
+		n, err := s.ep.Write(bytes.NewReader(msg.data), opts)
+		if err != nil {
+			if socketError(err) == -11 {
+				return t.sockWait(f, flags, true)
+			}
+			return socketError(err)
+		}
+		t.Until = time.Time{}
+		return n
+	}
+	if s.tx != nil {
+		if _, e := s.tx.Write(msg.data); e != nil {
+			return -32
+		}
+	} else {
+		peer := s.peer
+		if len(dest) > 0 && s.family == afUnix && s.kind == sockDgram {
+			peer = t.unix[unixPath(dest)]
+		}
+		if peer == nil {
+			return -107
+		}
+		if peer.closed || peer.shutRead {
+			return -32
+		}
+		for _, r := range msg.rights {
+			r.refs++
+		}
+		msg.from = s.local
+		peer.messages = append(peer.messages, msg)
+	}
+	return int64(len(msg.data))
+}
+
+func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
+	s := f.sock
+	peek := flags&msgPeek != 0
+	var msg message
+	if s.shutRead {
+		return msg, 0
+	}
+	switch {
+	case s.ep != nil:
+		dst := tcpip.SliceWriter(b)
+		res, e := s.ep.Read(&dst, tcpip.ReadOptions{Peek: peek, NeedRemoteAddr: true})
+		if e != nil {
+			if socketError(e) == -11 {
+				return msg, t.sockWait(f, flags, false)
+			}
+			return msg, socketError(e)
+		}
+		if !peek {
+			s.ep.ModerateRecvBuf(res.Count)
+		}
+		msg.data = b[:res.Count]
+		msg.from = inetBytes(s.family, res.RemoteAddr)
+		if flags&32 != 0 && res.Total > res.Count {
+			return msg, int64(res.Total)
+		}
+	case s.rx != nil:
+		s.rx.mu.Lock()
+		n := copy(b, s.rx.buf.Bytes())
+		if !peek {
+			s.rx.buf.Next(n)
+		}
+		closed := s.rx.closed
+		s.rx.mu.Unlock()
+		if n == 0 && !closed {
+			return msg, t.sockWait(f, flags, false)
+		}
+		msg.data = b[:n]
+		msg.from = s.remote
+	case len(s.messages) > 0:
+		front := &s.messages[0]
+		msg = *front
+		n := copy(b, msg.data)
+		msg.data = b[:n]
+		if peek {
+			for _, r := range msg.rights {
+				r.refs++
+			}
+		} else if n < len(front.data) && s.kind == sockStream {
+			front.data = front.data[n:]
+			front.rights = nil
+		} else {
+			*front = message{}
+			s.messages = s.messages[1:]
+		}
+	case s.peer != nil && (s.peer.closed || s.peer.shutWrite):
+		return msg, 0
+	case s.peer == nil && s.kind != sockDgram && s.family != afNetlink:
+		return msg, -107
+	default:
+		return msg, t.sockWait(f, flags, false)
+	}
+	t.Until = time.Time{}
+	return msg, int64(len(msg.data))
+}
+
+func (t *task) socketMessage(f *file, h, flags uint64, write bool) int64 {
+	var head [56]byte
+	if !t.Read(h, head[:]) {
+		return -14
+	}
+	addr, addrlen := le.Uint64(head[:]), uint64(le.Uint32(head[8:]))
+	iov, count := le.Uint64(head[16:]), le.Uint64(head[24:])
+	control, length := le.Uint64(head[32:]), le.Uint64(head[40:])
+	if count > 1024 {
+		return -90
+	}
+	var total uint64
+	type part struct{ ptr, size uint64 }
+	parts := make([]part, count)
+	for i := range count {
+		var x [16]byte
+		if !t.Read(iov+16*i, x[:]) {
+			return -14
+		}
+		p := part{le.Uint64(x[:]), le.Uint64(x[8:])}
+		p.size = min(p.size, (1<<20)-total)
+		parts[i] = p
+		total += p.size
+	}
+	data := make([]byte, total)
+	if write {
+		var dest []byte
+		if addr != 0 {
+			var e int64
+			dest, e = t.sockAddr(f.sock.family, addr, addrlen)
+			if e != 0 {
+				return e
+			}
+		}
+		msg := message{data: data}
+		for _, p := range parts {
+			if !t.Read(p.ptr, data[:p.size]) {
+				return -14
+			}
+			data = data[p.size:]
+		}
+		for length >= 16 {
+			var ch [16]byte
+			if !t.Read(control, ch[:]) {
+				return -14
+			}
+			size := le.Uint64(ch[:])
+			if size < 16 || size > length {
+				return -22
+			}
+			if le.Uint32(ch[8:]) == 1 && le.Uint32(ch[12:]) == 1 {
+				for i := uint64(16); i+4 <= size; i += 4 {
+					var raw [4]byte
+					if !t.Read(control+i, raw[:]) {
+						return -14
+					}
+					r := t.fds[int(le.Uint32(raw[:]))]
+					if r == nil {
+						return -9
+					}
+					msg.rights = append(msg.rights, r)
+				}
+			}
+			step := (size + 7) &^ 7
+			if step >= length || step == 0 {
+				break
+			}
+			control += step
+			length -= step
+		}
+		return t.sendSocket(f, msg, dest, flags)
+	}
+	msg, n := t.recvSocket(f, data, flags)
+	if n < 0 || t.waiting {
+		return n
+	}
+	defer releaseRights(msg.rights)
+	data = msg.data
+	for _, p := range parts {
+		if len(data) == 0 {
+			break
+		}
+		num := min(len(data), int(p.size))
+		if !t.Write(p.ptr, data[:num]) {
+			return -14
+		}
+		data = data[num:]
+	}
+	if e := t.putSockAddr(addr, h+8, msg.from); e != 0 {
+		return e
+	}
+	var written uint64
+	var outFlags uint32
+	if len(msg.rights) != 0 {
+		num := 0
+		if length >= 20 && control != 0 {
+			num = min(int((length-16)/4), len(msg.rights))
+			used := uint64(16 + 4*num)
+			written = min(length, (used+7)&^7)
+			buf := make([]byte, written)
+			le.PutUint64(buf, used)
+			le.PutUint32(buf[8:], 1)
+			le.PutUint32(buf[12:], 1)
+			for j, r := range msg.rights[:num] {
+				fd := t.addfd(r, 0, flags&0x40000000 != 0)
+				le.PutUint32(buf[16+j*4:], uint32(fd))
+			}
+			if !t.Write(control, buf) {
+				for j := range num {
+					t.closefd(int(le.Uint32(buf[16+j*4:])))
+				}
+				return -14
+			}
+		}
+		if num < len(msg.rights) {
+			outFlags |= 8
+		}
+	}
+	if !t.Put64(h+40, written) || !t.Put32(h+48, outFlags) {
+		return -14
+	}
+	return n
+}
+
+func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write bool) int64 {
+	id := [2]uint64{level, key}
+	var b [16]byte
+	if write {
+		if length < 4 {
+			return -22
+		}
+		if !t.Read(ptr, b[:min(16, length)]) {
+			return -14
+		}
+		val := int(le.Uint32(b[:]))
+		if s.options == nil {
+			s.options = map[[2]uint64]int{}
+		}
+		if level == 1 && (key == 20 || key == 21) {
+			if length < 16 {
+				return -22
+			}
+			s.timeout[key-20] = time.Duration(le.Uint64(b[:]))*time.Second + time.Duration(le.Uint64(b[8:]))*time.Microsecond
+		}
+		if s.ep != nil {
+			opts := s.ep.SocketOptions()
+			switch id {
+			case [2]uint64{1, 2}:
+				opts.SetReuseAddress(val != 0)
+			case [2]uint64{1, 6}:
+				opts.SetBroadcast(val != 0)
+			case [2]uint64{1, 9}:
+				opts.SetKeepAlive(val != 0)
+			case [2]uint64{1, 15}:
+				opts.SetReusePort(val != 0)
+			case [2]uint64{6, 1}:
+				opts.SetDelayOption(val == 0)
+			case [2]uint64{41, 26}:
+				opts.SetV6Only(val != 0)
+			}
+		}
+		s.options[id] = val
+		return 0
+	}
+	val := s.options[id]
+	if level == 1 {
+		switch key {
+		case 3:
+			val = s.kind
+		case 4:
+			if s.ep != nil {
+				val = int(-socketError(s.ep.LastError()))
+			}
+		case 7, 8:
+			if val == 0 {
+				val = 212992
+			}
+		case 17:
+			if peer := s.peer; peer != nil {
+				le.PutUint32(b[:], uint32(peer.pid))
+				le.PutUint32(b[4:], peer.uid)
+				le.PutUint32(b[8:], peer.gid)
+			}
+			return t.putSockAddr(ptr, length, b[:12])
+		case 20, 21:
+			d := s.timeout[key-20]
+			le.PutUint64(b[:], uint64(d/time.Second))
+			le.PutUint64(b[8:], uint64(d%time.Second/time.Microsecond))
+			return t.putSockAddr(ptr, length, b[:])
+		case 30:
+			if s.listening {
+				val = 1
+			}
+		case 38:
+			val = s.protocol
+		case 39:
+			val = s.family
+		}
+	}
+	le.PutUint32(b[:], uint32(val))
+	return t.putSockAddr(ptr, length, b[:4])
+}
+
+type vsPort uint32
+
+func (p vsPort) Network() string { return "vsock" }
+func (p vsPort) String() string  { return strconv.FormatUint(uint64(p), 10) }
+
+type vsListener struct {
+	k       *Kernel
+	port    uint32
+	pending chan net.Conn
+	done    chan struct{}
+	once    sync.Once
+}
+
+func (l *vsListener) Addr() net.Addr { return vsPort(l.port) }
+func (l *vsListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.pending:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	case <-l.k.ctx.Done():
+		return nil, net.ErrClosed
+	}
+}
+func (l *vsListener) shutdown() {
+	l.once.Do(func() {
+		delete(l.k.hosts, l.port)
+		close(l.done)
+		for {
+			select {
+			case c := <-l.pending:
+				c.Close()
+			default:
+				return
+			}
+		}
+	})
+}
+func (l *vsListener) Close() error {
+	l.k.mu.Lock()
+	defer l.k.mu.Unlock()
+	l.shutdown()
+	return nil
+}
+
+func (s *socket) pipe() net.Conn {
+	host, local := net.Pipe()
+	s.rx, s.tx = newStream(), newStream()
+	go func() { io.Copy(s.rx, local); s.rx.Close(); s.tx.Close() }()
+	go func() { io.Copy(local, s.tx); local.Close() }()
+	return host
+}
+func (k *Kernel) ListenVsock(port uint32) (net.Listener, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.ctx.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	if k.hosts[port] != nil {
+		return nil, fmt.Errorf("vsock port %d in use", port)
+	}
+	l := &vsListener{k: k, port: port, pending: make(chan net.Conn, 128), done: make(chan struct{})}
+	k.hosts[port] = l
+	return l, nil
+}
+func (k *Kernel) DialVsock(ctx context.Context, port uint32) (net.Conn, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.ctx.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	l := k.vsock[port]
+	if l == nil || !l.listening {
+		return nil, fmt.Errorf("no guest listener at vsock port %d", port)
+	}
+	remote := make([]byte, 16)
+	le.PutUint16(remote, afVsock)
+	le.PutUint32(remote[8:], 2)
+	s := &socket{family: afVsock, kind: sockStream, local: l.local, remote: remote}
+	l.pending = append(l.pending, s)
+	return s.pipe(), nil
+}
+
+func (s *socket) available() int {
+	if s.ep != nil {
+		n, _ := s.ep.GetSockOptInt(tcpip.ReceiveQueueSizeOption)
+		return n
+	}
+	if s.rx != nil {
+		s.rx.mu.Lock()
+		defer s.rx.mu.Unlock()
+		return s.rx.buf.Len()
+	}
+	n := 0
+	for _, msg := range s.messages {
+		n += len(msg.data)
+		if s.kind != sockStream {
+			break
+		}
+	}
+	return n
+}

@@ -1,0 +1,311 @@
+package local
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/ClarkQAQ/podkit/internal/filelock"
+	"github.com/ClarkQAQ/podkit/storage"
+)
+
+// DefaultName is the built-in network shared by containers in one home.
+const DefaultName = "podkit"
+
+var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*(\.[a-zA-Z0-9][a-zA-Z0-9_-]*)*$`)
+
+func networkDir(home storage.Home, name string) (string, error) {
+	if !validName.MatchString(name) || !filepath.IsLocal(name) || name == "direct" || name == "off" {
+		return "", fmt.Errorf("invalid local network name %q", name)
+	}
+	base, err := home.Managed()
+	if err != nil {
+		return "", err
+	}
+	return base.Path(filepath.Join("networks", name)), nil
+}
+
+// Serialize subnet allocation and membership changes across CLI processes.
+// The lock is released before starting or stopping packet delivery.
+func withLock(root string, fn func() error) error {
+	f, err := os.OpenFile(filepath.Join(root, ".lock"), os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := filelock.Lock(f); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func readNetwork(dir string) (Info, error) {
+	name := filepath.Base(dir)
+	b, err := os.ReadFile(filepath.Join(dir, "subnet"))
+	if err != nil {
+		return Info{}, err
+	}
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(string(b)))
+	if err != nil || prefix.Bits() != 24 || !pool.Contains(prefix.Addr()) || prefix != prefix.Masked() {
+		return Info{}, fmt.Errorf("invalid subnet for network %q", name)
+	}
+	return Info{Name: name, Subnet: prefix, Members: []Member{}}, nil
+}
+
+func newNetwork(name string, nets []Info) (Info, error) {
+	var taken [256]bool
+	for _, n := range nets {
+		if strings.EqualFold(n.Name, name) {
+			return Info{}, fmt.Errorf("network %q already exists", name)
+		}
+		taken[n.Subnet.Addr().As4()[2]] = true
+	}
+	for i, used := range taken {
+		if !used {
+			ip := pool.Addr().As4()
+			ip[2] = byte(i)
+			return Info{Name: name, Subnet: netip.PrefixFrom(netip.AddrFrom4(ip), 24), Members: []Member{}}, nil
+		}
+	}
+	return Info{}, errors.New("no free local subnets")
+}
+
+func saveNetwork(root string, info Info) error {
+	tmp, err := os.MkdirTemp(root, ".create-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	if err := os.WriteFile(filepath.Join(tmp, "subnet"), []byte(info.Subnet.String()+"\n"), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(root, info.Name))
+}
+
+// Keep queries on an empty home read-only. The first create or default
+// join persists the reserved subnet while holding the same lock as allocation.
+func withNetworks(root string, persist bool, fn func([]Info) error) error {
+	if persist {
+		if err := os.MkdirAll(root, 0755); err != nil {
+			return err
+		}
+	} else if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		info, err := newNetwork(DefaultName, nil)
+		if err != nil {
+			return err
+		}
+		return fn([]Info{info})
+	}
+	return withLock(root, func() error {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return err
+		}
+		var nets []Info
+		hasDefault := false
+		for _, entry := range entries {
+			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			info, err := readNetwork(filepath.Join(root, entry.Name()))
+			if err != nil {
+				return err
+			}
+			nets = append(nets, info)
+			if strings.EqualFold(info.Name, DefaultName) {
+				hasDefault = true
+			}
+		}
+		// Existing homes may already use the first /24 for a custom network.
+		if !hasDefault {
+			info, err := newNetwork(DefaultName, nets)
+			if err != nil {
+				return err
+			}
+			if persist {
+				if err := saveNetwork(root, info); err != nil {
+					return err
+				}
+			}
+			nets = append(nets, info)
+			slices.SortFunc(nets, func(a, b Info) int { return strings.Compare(a.Name, b.Name) })
+		}
+		return fn(nets)
+	})
+}
+
+// Create reserves a /24 subnet in the selected home.
+func Create(home storage.Home, name string) (Info, error) {
+	dir, err := networkDir(home, name)
+	if err != nil {
+		return Info{}, err
+	}
+	if strings.EqualFold(name, DefaultName) {
+		return Info{}, fmt.Errorf("network %q already exists", name)
+	}
+	root := filepath.Dir(dir)
+	var info Info
+	err = withNetworks(root, true, func(nets []Info) error {
+		var err error
+		info, err = newNetwork(name, nets)
+		if err != nil {
+			return err
+		}
+		return saveNetwork(root, info)
+	})
+	return info, err
+}
+
+func (n *Info) loadMembers(root string) error {
+	live, err := members(filepath.Join(root, n.Name))
+	if errors.Is(err, os.ErrNotExist) && n.Name == DefaultName {
+		return nil // The built-in network has not been used yet.
+	}
+	if err == nil {
+		n.Members = live
+	}
+	return err
+}
+
+// List returns local networks and their running members.
+func List(home storage.Home) ([]Info, error) {
+	base, err := home.Managed()
+	if err != nil {
+		return nil, err
+	}
+	root := base.Path("networks")
+	var result []Info
+	err = withNetworks(root, false, func(nets []Info) error {
+		for i := range nets {
+			if err := nets[i].loadMembers(root); err != nil {
+				return err
+			}
+		}
+		result = nets
+		return nil
+	})
+	return result, err
+}
+
+func onNetwork(dir string, join bool, fn func(Info) error) error {
+	root, name := filepath.Dir(dir), filepath.Base(dir)
+	visit := func(info Info) error {
+		if err := info.loadMembers(root); err != nil {
+			return err
+		}
+		return fn(info)
+	}
+	// Only a missing built-in network needs a scan for an available subnet.
+	// Recheck under the allocation lock in case another process joined first.
+	if strings.EqualFold(name, DefaultName) {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return withNetworks(root, join, func(nets []Info) error {
+				for _, n := range nets {
+					if strings.EqualFold(n.Name, DefaultName) {
+						return visit(n)
+					}
+				}
+				return fmt.Errorf("network %q not found", name)
+			})
+		}
+	}
+	err := withLock(root, func() error {
+		info, err := readNetwork(dir)
+		if err != nil {
+			return err
+		}
+		return visit(info)
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("network %q not found", name)
+	}
+	return err
+}
+
+// Inspect returns one local network and its running members.
+func Inspect(home storage.Home, name string) (Info, error) {
+	dir, err := networkDir(home, name)
+	if err != nil {
+		return Info{}, err
+	}
+	var info Info
+	err = onNetwork(dir, false, func(n Info) error {
+		info = n
+		return nil
+	})
+	return info, err
+}
+
+// Remove deletes an unused network.
+func Remove(home storage.Home, name string) error {
+	if strings.EqualFold(name, DefaultName) {
+		return fmt.Errorf("cannot remove built-in network %q", DefaultName)
+	}
+	dir, err := networkDir(home, name)
+	if err != nil {
+		return err
+	}
+	return onNetwork(dir, false, func(info Info) error {
+		if len(info.Members) != 0 {
+			return fmt.Errorf("network %q is in use by %q", name, info.Members[0].Name)
+		}
+		return os.RemoveAll(dir)
+	})
+}
+
+type record struct {
+	Member
+	UDPPort uint16 `json:"port"`
+}
+
+// A live endpoint keeps its lease locked. Process exit releases the lock
+// even after a crash, so the next reader can reclaim its IP and names.
+func readLease(path string) (Member, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return Member{}, err
+	}
+	free, err := filelock.TryLease(f)
+	if err != nil || free {
+		f.Close()
+		if err != nil {
+			return Member{}, err
+		}
+		return Member{}, os.Remove(path)
+	}
+	defer f.Close()
+	var r record
+	if err := json.NewDecoder(f).Decode(&r); err != nil {
+		return Member{}, err
+	}
+	r.port = r.UDPPort
+	r.token = strings.TrimSuffix(filepath.Base(path), ".lease")
+	return r.Member, nil
+}
+
+func writeLease(dir string, m Member) (*os.File, error) {
+	path := filepath.Join(dir, m.token+".lease")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if ok, lockErr := filelock.TryLease(f); lockErr != nil {
+		err = lockErr
+	} else if !ok {
+		err = errors.New("new lease is already locked")
+	} else {
+		err = json.NewEncoder(f).Encode(record{Member: m, UDPPort: m.port})
+	}
+	if err != nil {
+		f.Close()
+		os.Remove(path)
+		return nil, err
+	}
+	return f, nil
+}

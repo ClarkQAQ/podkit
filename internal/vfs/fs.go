@@ -1,0 +1,664 @@
+// Package vfs implements the Linux guest's file namespace.
+package vfs
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Linux AArch64 values are independent of the host ABI.
+const (
+	Regular   = 0100000
+	Directory = 0040000
+	Symlink   = 0120000
+	TypeMask  = 0170000
+
+	oCreate    = 0x40
+	oExcl      = 0x80
+	oTrunc     = 0x200
+	oAppend    = 0x400
+	oDirectory = 0x4000
+	oNoFollow  = 0x8000
+	oPath      = 0x200000
+)
+
+// Timestamps use nanoseconds since the Unix epoch.
+type Info struct {
+	Ino                       uint64
+	Mode, UID, GID, Nlink     uint32
+	Size, Atime, Mtime, Ctime int64
+}
+
+type Entry struct {
+	Name string
+	Info
+}
+
+type inode struct {
+	Info
+	data     []byte // unmodified archive bytes or a symlink's target
+	pages    map[int64][]byte
+	original bool
+}
+
+type FS struct {
+	mu      sync.Mutex
+	files   map[string]*inode
+	mounts  map[string]*mount
+	opened  map[*Node]bool
+	orphans map[uint64]*inode
+	shared  map[*inode]map[int64][32]byte
+	next    uint64
+	dirty   bool
+	disk    store
+}
+
+type Node struct {
+	fs     *FS
+	name   string
+	inode  *inode
+	host   *mount
+	file   *os.File
+	flags  int
+	closed bool
+}
+
+func New() *FS {
+	f := &FS{files: make(map[string]*inode), mounts: make(map[string]*mount), opened: make(map[*Node]bool)}
+	f.insert("/", Directory|0755, nil)
+	return f
+}
+
+func (f *FS) insert(name string, mode uint32, b []byte) *inode {
+	now := time.Now().UnixNano()
+	f.next++
+	n := &inode{Info: Info{Ino: f.next, Mode: mode, Size: int64(len(b)), Nlink: 1, Mtime: now, Atime: now, Ctime: now}, data: b}
+	if mode&TypeMask == Directory {
+		n.Nlink = 2
+	}
+	f.files[name] = n
+	f.dirty = true
+	f.parentChanged(name, n, 1)
+	return n
+}
+
+func (f *FS) parentChanged(name string, file *inode, delta int) {
+	if name == "/" {
+		return
+	}
+	parent := f.files[path.Dir(name)]
+	if file.Mode&TypeMask == Directory {
+		parent.Nlink = uint32(int(parent.Nlink) + delta)
+	}
+	parent.Mtime = time.Now().UnixNano()
+	parent.Ctime = parent.Mtime
+}
+
+func (n *Node) Path() string {
+	n.fs.mu.Lock()
+	defer n.fs.mu.Unlock()
+	return n.name
+}
+
+func (n *Node) Stat() Info {
+	n.fs.mu.Lock()
+	defer n.fs.mu.Unlock()
+	if n.file != nil {
+		if info, err := n.file.Stat(); err == nil {
+			return hostInfo(info, n.file)
+		}
+	} else if n.host != nil {
+		if i, err := n.host.root.Lstat(n.relative()); err == nil {
+			return hostInfo(i, nil)
+		}
+	}
+	return n.inode.Info
+}
+
+func (n *Node) IsDir() bool { return n.Stat().Mode&TypeMask == Directory }
+
+func (f *FS) node(name string) (*Node, error) {
+	n := &Node{fs: f, name: name, flags: 2}
+	n.host = f.mountAt(name)
+	if n.host != nil {
+		info, err := n.host.root.Lstat(n.relative())
+		if err != nil {
+			return n, err
+		}
+		n.inode = &inode{Info: hostInfo(info, nil)}
+	} else {
+		n.inode = f.files[name]
+		if n.inode == nil {
+			return n, syscall.ENOENT
+		}
+	}
+	return n, nil
+}
+
+// A missing final component returns its resolved path for creation. Intermediate
+// symlinks must be walked before evaluating "..".
+func (f *FS) resolve(name string, follow bool) (*Node, error) {
+	if name == "" {
+		return nil, syscall.ENOENT
+	}
+	if name[0] != '/' {
+		return nil, syscall.EINVAL
+	}
+	dir := "/"
+	todo := name[1:]
+	links := 0
+	for todo != "" {
+		part, rest, more := strings.Cut(todo, "/")
+		todo = rest
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			dir = path.Dir(dir)
+			continue
+		}
+		if len(part) > 255 {
+			return nil, syscall.ENAMETOOLONG
+		}
+		next, err := f.node(path.Join(dir, part))
+		if err != nil {
+			if !more && errors.Is(err, os.ErrNotExist) {
+				return next, err
+			}
+			return nil, err
+		}
+		typ := next.inode.Mode & TypeMask
+		if typ == Symlink && (more || follow) {
+			links++
+			if links > 40 {
+				return nil, syscall.ELOOP
+			}
+			target, err := next.target()
+			if err != nil {
+				return nil, err
+			}
+			if target == "" {
+				return nil, syscall.ENOENT
+			}
+			if path.IsAbs(target) {
+				dir = "/"
+			}
+			todo = target
+			if more {
+				todo += "/" + rest
+			}
+			continue
+		}
+		if !more {
+			return next, nil
+		}
+		if typ != Directory {
+			return nil, syscall.ENOTDIR
+		}
+		dir = next.name
+	}
+	return f.node(dir)
+}
+
+func (f *FS) Lookup(name string, follow bool) (*Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, err := f.resolve(name, follow)
+	if err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+func (f *FS) Open(name string, flags int, mode uint32) (*Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.open(name, flags, mode)
+}
+
+func (f *FS) open(name string, flags int, mode uint32) (*Node, error) {
+	if flags&oPath != 0 {
+		flags &= oPath | oDirectory | oNoFollow
+	}
+	excl := flags&(oCreate|oExcl) == oCreate|oExcl
+	n, err := f.resolve(name, !excl && flags&oNoFollow == 0)
+	if err != nil {
+		if n == nil || !errors.Is(err, os.ErrNotExist) || flags&oCreate == 0 || flags&oDirectory != 0 {
+			return nil, err
+		}
+	} else {
+		if excl {
+			return nil, syscall.EEXIST
+		}
+		typ := n.inode.Mode & TypeMask
+		if typ == Symlink && flags&oPath == 0 {
+			return nil, syscall.ELOOP
+		}
+		if flags&oDirectory != 0 && typ != Directory {
+			return nil, syscall.ENOTDIR
+		}
+		if typ == Directory && flags&(3|oTrunc|oCreate) != 0 {
+			return nil, syscall.EISDIR
+		}
+	}
+	n.flags = flags
+	if n.host != nil {
+		if err = n.openHost(mode); err != nil {
+			return nil, err
+		}
+	} else if n.inode == nil {
+		n.inode = f.insert(n.name, Regular|mode&07777, nil)
+	} else if flags&oTrunc != 0 {
+		n.resize(0)
+	}
+	f.opened[n] = true
+	return n, nil
+}
+
+func (f *FS) ReadFile(name string) ([]byte, error) {
+	n, err := f.Open(name, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer n.Close()
+	if data := n.Immutable(); data != nil {
+		return bytes.Clone(data), nil
+	}
+	return n.readFile()
+}
+
+func (n *Node) readFile() ([]byte, error) {
+	info := n.Stat()
+	if info.Mode&TypeMask == Directory {
+		return nil, syscall.EISDIR
+	}
+	return io.ReadAll(io.NewSectionReader(n, 0, info.Size))
+}
+
+func (f *FS) WriteFile(name string, b []byte, mode uint32) error {
+	n, err := f.Open(name, oCreate|oTrunc|1, mode)
+	if err != nil {
+		return err
+	}
+	_, err = n.WriteAt(b, 0)
+	return errors.Join(err, n.Close())
+}
+
+func (n *Node) writable() error {
+	if n.closed {
+		return syscall.EBADF
+	}
+	if n.host != nil && n.host.readonly {
+		return syscall.EROFS
+	}
+	return nil
+}
+
+func (n *Node) target() (string, error) {
+	if n.inode.Mode&TypeMask != Symlink {
+		return "", syscall.EINVAL
+	}
+	if n.host != nil {
+		return n.host.root.Readlink(n.relative())
+	}
+	return string(n.inode.data), nil
+}
+
+func (f *FS) Readlink(name string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, err := f.resolve(name, false)
+	if err != nil {
+		return "", err
+	}
+	return n.target()
+}
+
+func (f *FS) newName(name string) (*Node, error) {
+	n, err := f.resolve(name, false)
+	if err == nil {
+		return nil, syscall.EEXIST
+	}
+	if n == nil || !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return n, n.writable()
+}
+
+func (f *FS) Symlink(target, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if target == "" {
+		return syscall.ENOENT
+	}
+	n, err := f.newName(name)
+	if err != nil {
+		return err
+	}
+	if n.host != nil {
+		return n.host.root.Symlink(target, n.relative())
+	}
+	f.insert(n.name, Symlink|0777, []byte(target))
+	return nil
+}
+
+func (f *FS) Mkdir(name string, mode uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if name != "" && strings.Trim(name, "/") == "" {
+		return syscall.EEXIST
+	}
+	n, err := f.newName(strings.TrimRight(name, "/"))
+	if err != nil {
+		return err
+	}
+	if n.host != nil {
+		return n.host.root.Mkdir(n.relative(), os.FileMode(mode&0777))
+	}
+	f.insert(n.name, Directory|mode&07777, nil)
+	return nil
+}
+
+func (f *FS) MkdirAll(name string, mode uint32) error {
+	if name == "" || name[0] != '/' {
+		return syscall.EINVAL
+	}
+	for idx := 1; idx <= len(name); idx++ {
+		if idx < len(name) && name[idx] != '/' {
+			continue
+		}
+		p := name[:idx]
+		n, err := f.Lookup(p, true)
+		if errors.Is(err, os.ErrNotExist) {
+			err = f.Mkdir(p, mode)
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, os.ErrExist) {
+				n, err = f.Lookup(p, true)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if !n.IsDir() {
+			return syscall.ENOTDIR
+		}
+	}
+	return nil
+}
+
+func (f *FS) Link(old, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a, err := f.resolve(old, false)
+	if err != nil {
+		return err
+	}
+	if a.inode.Mode&TypeMask == Directory {
+		return syscall.EPERM
+	}
+	b, err := f.newName(name)
+	if err != nil {
+		return err
+	}
+	if a.host != b.host {
+		return syscall.EXDEV
+	}
+	if a.host != nil {
+		return a.host.root.Link(a.relative(), b.relative())
+	}
+	f.files[b.name] = a.inode
+	a.inode.Nlink++
+	a.inode.Ctime = time.Now().UnixNano()
+	f.parentChanged(b.name, a.inode, 1)
+	f.dirty = true
+	return nil
+}
+
+func (f *FS) empty(name string) bool {
+	for p := range f.files {
+		if strings.HasPrefix(p, name+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *FS) unlink(n *Node) {
+	if n.inode.Mode&TypeMask == Directory {
+		n.inode.Nlink = 0
+	} else {
+		n.inode.Nlink--
+	}
+	n.inode.Ctime = time.Now().UnixNano()
+	f.parentChanged(n.name, n.inode, -1)
+	delete(f.files, n.name)
+	f.dirty = true
+}
+
+func (f *FS) busy(name string) bool {
+	if name == "/" {
+		return true
+	}
+	for p := range f.mounts {
+		if name == p || strings.HasPrefix(p, name+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *FS) mutationTarget(name string) (*Node, error) {
+	if name == "" {
+		return nil, syscall.ENOENT
+	}
+	p := strings.TrimRight(name, "/")
+	if p == "" {
+		return nil, syscall.EBUSY
+	}
+	switch path.Base(p) {
+	case ".":
+		return nil, syscall.EINVAL
+	case "..":
+		return nil, syscall.ENOTEMPTY
+	}
+	n, err := f.resolve(p, false)
+	if err == nil && p != name && n.inode.Mode&TypeMask != Directory {
+		return nil, syscall.ENOTDIR
+	}
+	return n, err
+}
+
+func (f *FS) Remove(name string, dir bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, err := f.mutationTarget(name)
+	if err != nil {
+		return err
+	}
+	if f.busy(n.name) {
+		return syscall.EBUSY
+	}
+	if err = n.writable(); err != nil {
+		return err
+	}
+	if n.inode.Mode&TypeMask == Directory {
+		if !dir {
+			return syscall.EISDIR
+		}
+		if n.host == nil && !f.empty(n.name) {
+			return syscall.ENOTEMPTY
+		}
+	} else if dir {
+		return syscall.ENOTDIR
+	}
+	if n.host != nil {
+		return n.host.root.Remove(n.relative())
+	}
+	f.unlink(n)
+	return nil
+}
+
+func (f *FS) Rename(old, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a, err := f.mutationTarget(old)
+	if err != nil {
+		return err
+	}
+	b, err := f.mutationTarget(name)
+	if err != nil && (b == nil || !errors.Is(err, os.ErrNotExist)) {
+		return err
+	}
+	if strings.HasSuffix(name, "/") && a.inode.Mode&TypeMask != Directory {
+		return syscall.ENOTDIR
+	}
+	if a.host != b.host {
+		return syscall.EXDEV
+	}
+	if f.busy(a.name) || f.busy(b.name) {
+		return syscall.EBUSY
+	}
+	if err = a.writable(); err != nil {
+		return err
+	}
+	if a.inode == b.inode {
+		return nil
+	}
+	if strings.HasPrefix(b.name, a.name+"/") {
+		return syscall.EINVAL
+	}
+	if a.host != nil {
+		if err = a.host.root.Rename(a.relative(), b.relative()); err != nil {
+			return err
+		}
+	} else {
+		if b.inode != nil {
+			if b.inode.Mode&TypeMask == Directory {
+				if a.inode.Mode&TypeMask != Directory {
+					return syscall.EISDIR
+				}
+				if !f.empty(b.name) {
+					return syscall.ENOTEMPTY
+				}
+			} else if a.inode.Mode&TypeMask == Directory {
+				return syscall.ENOTDIR
+			}
+			f.unlink(b)
+		}
+		f.parentChanged(a.name, a.inode, -1)
+		f.parentChanged(b.name, a.inode, 1)
+		for p, n := range f.files {
+			if p == a.name || strings.HasPrefix(p, a.name+"/") {
+				f.files[b.name+p[len(a.name):]] = n
+				delete(f.files, p)
+			}
+		}
+		a.inode.Ctime = time.Now().UnixNano()
+		f.dirty = true
+	}
+	for n := range f.opened {
+		if n.name == a.name || strings.HasPrefix(n.name, a.name+"/") {
+			n.name = b.name + n.name[len(a.name):]
+		}
+	}
+	return nil
+}
+
+func (n *Node) ReadDir() ([]Entry, error) {
+	f := n.fs
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n.closed || n.flags&oPath != 0 {
+		return nil, syscall.EBADF
+	}
+	if n.inode.Mode&TypeMask != Directory {
+		return nil, syscall.ENOTDIR
+	}
+	if n.host != nil {
+		return n.readHostDir()
+	}
+	if n.inode.Nlink == 0 {
+		return nil, nil
+	}
+	var out []Entry
+	for p, v := range f.files {
+		if p != "/" && path.Dir(p) == n.name {
+			i := v.Info
+			if f.mounts[p] != nil {
+				m, err := f.node(p)
+				if err != nil {
+					return nil, err
+				}
+				i = m.inode.Info
+			}
+			out = append(out, Entry{path.Base(p), i})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// Mknod registers a device node in the in-memory namespace.
+func (f *FS) Mknod(name string, mode uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, err := f.resolve(name, false)
+	if err == nil {
+		if n.inode.Mode&TypeMask == mode&TypeMask {
+			return nil
+		}
+		return syscall.EEXIST
+	}
+	if n == nil || !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if n.host != nil {
+		return syscall.EXDEV
+	}
+	f.insert(n.name, mode, nil)
+	return nil
+}
+
+// Executable returns a read-only image for the loader. A nonzero identity is
+// stable for the lifetime of this FS and the returned byte length. Host files
+// and files with writable page aliases are always read afresh.
+func (f *FS) Executable(name string) ([]byte, uint64, error) {
+	f.mu.Lock()
+	n, err := f.resolve(name, true)
+	if err != nil {
+		f.mu.Unlock()
+		return nil, 0, err
+	}
+	i := n.inode
+	if i.Mode&TypeMask != Regular || i.Mode&0111 == 0 {
+		f.mu.Unlock()
+		return nil, 0, syscall.EACCES
+	}
+	if data := i.immutable(); data != nil {
+		id := i.Ino
+		f.mu.Unlock()
+		return data, id, nil
+	}
+	n.flags = 0
+	if n.host != nil {
+		if err := n.openHost(0); err != nil {
+			f.mu.Unlock()
+			return nil, 0, err
+		}
+	}
+	f.opened[n] = true
+	f.mu.Unlock()
+	defer n.Close()
+	data, err := n.readFile()
+	return data, 0, err
+}

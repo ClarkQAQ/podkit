@@ -1,0 +1,381 @@
+package vfs
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/gob"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+type identity struct {
+	Base       [32]byte
+	ID         [16]byte
+	Generation uint64
+}
+
+type store struct {
+	identity
+	path, dir   string
+	lock        *os.File
+	parts, next map[[32]byte]bool
+}
+
+type fileRecord struct {
+	Info
+	Original bool
+	BaseSize int64
+	Data     []byte
+	Pages    map[int64][]byte
+	Extents  [][32]byte
+}
+type image struct {
+	Disk  identity
+	Next  uint64
+	Files map[string]uint64
+	Nodes map[uint64]fileRecord
+}
+
+const signature = "UGFS\x01"
+
+func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
+	i := image{disk, f.next, map[string]uint64{}, map[uint64]fileRecord{}}
+	save := func(n *inode) {
+		rec := fileRecord{Info: n.Info, Original: n.original, BaseSize: int64(len(n.data)), Data: n.data, Pages: n.pages}
+		if !snapshot {
+			if n.original {
+				rec.Data = nil
+			}
+			// A machine snapshot needs live mappings past EOF. A disk image
+			// must omit them, including unused bytes of a partial last page.
+			cloned := false
+			for off, page := range n.pages {
+				if n.Size-off >= pageSize {
+					continue
+				}
+				if !cloned {
+					rec.Pages = maps.Clone(n.pages)
+					cloned = true
+				}
+				if off >= n.Size {
+					delete(rec.Pages, off)
+				} else {
+					rec.Pages[off] = bytes.Clone(page)
+					clear(rec.Pages[off][n.Size-off:])
+				}
+			}
+		}
+		i.Nodes[n.Ino] = rec
+	}
+	for path, n := range f.files {
+		if !snapshot && (strings.HasPrefix(path, "/dev/shm/") || n.Mode&TypeMask == 0020000 && !n.original) {
+			continue
+		}
+		i.Files[path] = n.Ino
+		save(n)
+	}
+	if snapshot {
+		for n := range f.shared {
+			save(n)
+		}
+		for n := range f.opened {
+			if n.host == nil {
+				save(n.inode)
+			}
+		}
+	}
+	if !snapshot && f.disk.dir != "" {
+		if err := f.disk.saveExtents(&i); err != nil {
+			return err
+		}
+	}
+	if _, err := io.WriteString(w, signature); err != nil {
+		return err
+	}
+	return gob.NewEncoder(w).Encode(i)
+}
+
+func decode(r io.Reader) (*image, error) {
+	header := make([]byte, len(signature))
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, err
+	}
+	if string(header) != signature {
+		return nil, errors.New("invalid guest filesystem")
+	}
+	var img image
+	if err := gob.NewDecoder(r).Decode(&img); err != nil {
+		return nil, err
+	}
+	return &img, nil
+}
+
+func (f *FS) apply(img *image, snapshot bool) error {
+	base := map[uint64]*inode{}
+	if !snapshot {
+		for _, n := range f.files {
+			base[n.Ino] = n
+		}
+	}
+	files := make(map[string]*inode, len(img.Files))
+	nodes := make(map[uint64]*inode, len(img.Nodes))
+	for id, r := range img.Nodes {
+		if !snapshot && r.Original {
+			if base[id] == nil || r.BaseSize < 0 || r.BaseSize > int64(len(base[id].data)) {
+				return errors.New("missing base inode")
+			}
+			r.Data = base[id].data[:r.BaseSize]
+		}
+		if id != r.Ino || r.Ino > img.Next || int64(len(r.Data)) != r.BaseSize || r.BaseSize > r.Size {
+			return errors.New("invalid guest inode")
+		}
+		for off, p := range r.Pages {
+			if off < 0 || !snapshot && off >= r.Size || off%pageSize != 0 || len(p) != pageSize {
+				return errors.New("invalid guest page")
+			}
+		}
+		nodes[id] = &inode{r.Info, r.Data, r.Pages, r.Original}
+	}
+	for name, id := range img.Files {
+		if nodes[id] == nil || !path.IsAbs(name) || path.Clean(name) != name {
+			return errors.New("dangling guest inode")
+		}
+		files[name] = nodes[id]
+	}
+	if files["/"] == nil || files["/"].Mode&TypeMask != Directory {
+		return errors.New("missing guest root")
+	}
+	for name := range files {
+		parent := files[path.Dir(name)]
+		if parent == nil || parent.Mode&TypeMask != Directory {
+			return errors.New("invalid guest parent directory")
+		}
+	}
+	f.files, f.next = files, img.Next
+	if snapshot {
+		for _, n := range files {
+			delete(nodes, n.Ino)
+		}
+		f.orphans = nodes
+	}
+	f.disk.identity = img.Disk
+	f.dirty = false
+	return nil
+}
+
+// DiskInUse probes the writer lock without creating a lock file.
+func DiskInUse(file string) (bool, error) {
+	if resolved, err := filepath.EvalSymlinks(file); err == nil {
+		file = resolved
+	}
+	busy, err := diskInUse(file + ".uglock")
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return busy, err
+}
+
+func (f *FS) Persist(file, dir string) (err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if file != "" && dir != "" {
+		return syscall.EINVAL
+	}
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+		file = filepath.Join(dir, "root.ugfs")
+	}
+	if file == "" {
+		return nil
+	}
+	if f.disk.lock != nil {
+		return syscall.EBUSY
+	}
+	file, err = filepath.Abs(file)
+	if err != nil {
+		return err
+	}
+	if resolved, e := filepath.EvalSymlinks(file); e == nil {
+		file = resolved
+	}
+	lock, err := lockDisk(file + ".uglock")
+	if err != nil {
+		return fmt.Errorf("cannot lock guest disk %s: %w", file, err)
+	}
+	old := f.disk
+	defer func() {
+		if err != nil {
+			lock.Close()
+			f.disk = old
+		}
+	}()
+	f.disk.lock = lock
+	if dir != "" {
+		f.disk.dir = filepath.Dir(file)
+	}
+	r, err := os.Open(file)
+	if errors.Is(err, os.ErrNotExist) && f.disk.ID == [16]byte{} {
+		rand.Read(f.disk.ID[:])
+		f.disk.path = file
+		f.dirty = true
+		return f.sync()
+	}
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	img, err := decode(r)
+	if err != nil {
+		return err
+	}
+	if err = f.disk.loadExtents(img); err != nil {
+		return err
+	}
+	if f.disk.ID != [16]byte{} {
+		if img.Disk != f.disk.identity {
+			return errors.New("guest disk generation mismatch")
+		}
+	} else {
+		if img.Disk.Base != f.disk.Base {
+			return errors.New("root filesystem mismatch: use the original image or a new guest disk")
+		}
+		if err = f.apply(img, false); err != nil {
+			return err
+		}
+	}
+	f.disk.path = file
+	return nil
+}
+
+func (f *FS) sync() error {
+	f.checkShared()
+	if f.disk.path == "" || !f.dirty {
+		return nil
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(f.disk.path), ".ugfs-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	disk := f.disk.identity
+	disk.Generation++
+	err = f.encode(tmp, disk, false)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp.Name(), f.disk.path); err != nil {
+		return err
+	}
+	for sum := range f.disk.parts {
+		if !f.disk.next[sum] {
+			os.Remove(f.disk.extent(sum))
+		}
+	}
+	f.disk.parts, f.disk.next = f.disk.next, nil
+	f.disk.identity = disk
+	f.dirty = false
+	return nil
+}
+
+func (f *FS) Sync() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sync()
+}
+func (f *FS) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	err := f.sync()
+	for n := range f.opened {
+		if n.file != nil {
+			err = errors.Join(err, n.file.Close())
+		}
+		n.closed = true
+	}
+	clear(f.opened)
+	for _, m := range f.mounts {
+		err = errors.Join(err, m.root.Close())
+	}
+	clear(f.mounts)
+	if f.disk.lock != nil {
+		err = errors.Join(err, f.disk.lock.Close())
+		f.disk.lock = nil
+		f.disk.path = ""
+	}
+	return err
+}
+
+func (f *FS) Snapshot() ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.sync(); err != nil {
+		return nil, err
+	}
+	var b bytes.Buffer
+	if err := f.encode(&b, f.disk.identity, true); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}
+
+func Restore(data []byte) (*FS, error) {
+	img, err := decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	f := New()
+	if err = f.apply(img, true); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func (f *FS) Reopen(name string, ino uint64, flags int) (*Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	flags &^= oCreate | oExcl | oTrunc
+	if ino>>63 == 0 {
+		i := f.files[name]
+		if i == nil || i.Ino != ino {
+			i = f.orphans[ino]
+			if i == nil {
+				for _, v := range f.files {
+					if v.Ino == ino {
+						i = v
+						break
+					}
+				}
+			}
+		}
+		if i == nil {
+			return nil, syscall.ESTALE
+		}
+		n := &Node{fs: f, name: name, inode: i, flags: flags}
+		f.opened[n] = true
+		return n, nil
+	}
+	n, err := f.open(name, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	if n.inode.Ino != ino {
+		delete(f.opened, n)
+		if n.file != nil {
+			n.file.Close()
+		}
+		return nil, syscall.ESTALE
+	}
+	return n, nil
+}
