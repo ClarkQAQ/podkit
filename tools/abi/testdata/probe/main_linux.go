@@ -24,6 +24,9 @@ type checks map[string]report.Result
 // Preserve the numeric errno, including unexpected success. Never compare
 // file descriptor numbers, pointer values or PID allocations across machines.
 func (c checks) record(name string, value any, err error) bool {
+	if _, ok := c[name]; ok && strings.HasPrefix(name, "sys.") {
+		panic("duplicate syscall observation " + name)
+	}
 	var r report.Result
 	if err != nil {
 		var errno syscall.Errno
@@ -280,6 +283,8 @@ func run(source string) error {
 	defer os.RemoveAll(dir)
 	c := make(checks)
 	c.identity()
+	c.auxiliaryVector()
+	c.restartableSequences()
 	c.files(dir)
 	c.threads()
 	c.modern(dir)
@@ -304,6 +309,9 @@ func run(source string) error {
 	c["errno.uname_null"] = report.Result{Errno: int(errno)}
 	_, _, errno = unix.Syscall(^uintptr(0), 0, 0, 0)
 	c["errno.unknown_syscall"] = report.Result{Errno: int(errno)}
+	for _, suite := range suites {
+		suite(c, dir)
+	}
 	out := report.Report{Schema: report.Schema, Source: source, Platform: "linux/" + runtime.GOARCH, ProbeSHA256: fmt.Sprintf("%x", h.Sum(nil)), Checks: c}
 	return json.NewEncoder(os.Stdout).Encode(out)
 }

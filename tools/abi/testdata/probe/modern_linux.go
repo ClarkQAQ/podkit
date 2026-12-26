@@ -128,6 +128,11 @@ func (c checks) xattrsAt(fd uintptr) {
 func (c checks) fileAttrs(fd uintptr) {
 	var empty byte
 	var attrs [24]byte
+	_, _, errno := unix.Syscall6(unix.SYS_FILE_GETATTR, fd, uintptr(unsafe.Pointer(&empty)), uintptr(unsafe.Pointer(&attrs)), unsafe.Sizeof(attrs), unix.AT_EMPTY_PATH, 0)
+	if c.record("file.getattr", nil, syscallError(errno)) {
+		_, _, errno = unix.Syscall6(unix.SYS_FILE_SETATTR, fd, uintptr(unsafe.Pointer(&empty)), uintptr(unsafe.Pointer(&attrs)), unsafe.Sizeof(attrs), unix.AT_EMPTY_PATH, 0)
+		c.record("file.setattr_unchanged", nil, syscallError(errno))
+	}
 	for _, call := range []struct {
 		name string
 		num  uintptr

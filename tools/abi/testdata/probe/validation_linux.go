@@ -11,8 +11,8 @@ import (
 func (c checks) validation() {
 	const badFD = ^uintptr(0)
 	for _, tc := range []struct {
-		key               string
-		nr, a, b, d, e, f uintptr
+		key                    string
+		nr, a1, a2, a3, a4, a5 uintptr
 	}{
 		{"clone.short", unix.SYS_CLONE3, 0, 63, 0, 0, 0},
 		{"clone.null", unix.SYS_CLONE3, 0, 88, 0, 0, 0},
@@ -32,7 +32,7 @@ func (c checks) validation() {
 		{"process.mrelease_bad_fd", unix.SYS_PROCESS_MRELEASE, badFD, 0, 0, 0, 0},
 		{"process.mrelease_bad_flags", unix.SYS_PROCESS_MRELEASE, badFD, 1, 0, 0, 0},
 	} {
-		n, _, errno := unix.Syscall6(tc.nr, tc.a, tc.b, tc.d, tc.e, tc.f, 0)
+		n, _, errno := unix.Syscall6(tc.nr, tc.a1, tc.a2, tc.a3, tc.a4, tc.a5, 0)
 		c.record(tc.key, n, syscallError(errno))
 	}
 
@@ -45,6 +45,13 @@ func (c checks) validation() {
 		c.record("process.mrelease_self", n, syscallError(errno))
 	}
 
+	root, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if c.record("file.open_root", nil, err) {
+		defer unix.Close(root)
+		_, _, errno := unix.Syscall(472, uintptr(root), 0, 0)
+		c.record("file.fchroot_root", nil, syscallError(errno))
+	}
+	c.ringQuery()
 	var params [30]uint32
 	fd, _, errno := unix.Syscall(unix.SYS_IO_URING_SETUP, 3, uintptr(unsafe.Pointer(&params)), 0)
 	if c.record("io_uring.setup", nil, syscallError(errno)) {
@@ -54,7 +61,7 @@ func (c checks) validation() {
 		c.record("io_uring.enter_empty", n, syscallError(errno))
 		n, _, errno = unix.Syscall6(unix.SYS_IO_URING_ENTER, fd, 0, 0, 1<<31, 0, 0)
 		c.record("io_uring.enter_flags", n, syscallError(errno))
-		var table = [2]int32{-1, -1}
+		table := [2]int32{-1, -1}
 		n, _, errno = unix.Syscall6(unix.SYS_IO_URING_REGISTER, fd, 2, uintptr(unsafe.Pointer(&table)), 2, 0, 0)
 		c.record("io_uring.register_sparse", n, syscallError(errno))
 		for _, name := range []string{"unregister", "unregister_again"} {
@@ -62,4 +69,38 @@ func (c checks) validation() {
 			c.record("io_uring."+name, n, syscallError(errno))
 		}
 	}
+}
+
+func (c checks) ringQuery() {
+	const query = 35
+	type header struct {
+		next     *header
+		data     unsafe.Pointer
+		op, size uint32
+		result   int32
+		reserved [3]uint32
+	}
+	var ops [8]uint64
+	var layout [3]uint64
+	var invalid uint64 = 1
+	bad := header{data: unsafe.Pointer(&invalid), op: ^uint32(0), size: 8}
+	scq := header{next: &bad, data: unsafe.Pointer(&layout), op: 2, size: 24}
+	head := header{next: &scq, data: unsafe.Pointer(&ops), size: 64}
+	_, _, errno := unix.Syscall6(unix.SYS_IO_URING_REGISTER, ^uintptr(0), query, uintptr(unsafe.Pointer(&head)), 0, 0, 0)
+	if c.record("io_uring.query", nil, syscallError(errno)) {
+		c.record("io_uring.query_result", head.result, nil)
+		c.record("io_uring.query_size", head.size, nil)
+		c.record("io_uring.query_requests", uint32(ops[0]), nil)
+		c.record("io_uring.query_registers", ops[0]>>32, nil)
+		c.record("io_uring.query_single_mmap", ops[1]&1 != 0, nil)
+		c.record("io_uring.query_scq", scq.result, nil)
+		c.record("io_uring.query_scq_size", scq.size, nil)
+		c.record("io_uring.query_scq_aligned", layout[1] != 0 && layout[0]%layout[1] == 0, nil)
+		c.record("io_uring.query_bad_op", bad.result, nil)
+		c.record("io_uring.query_bad_size", bad.size, nil)
+		c.record("io_uring.query_bad_data", invalid, nil)
+	}
+	head.size = 4097
+	_, _, errno = unix.Syscall6(unix.SYS_IO_URING_REGISTER, ^uintptr(0), query, uintptr(unsafe.Pointer(&head)), 0, 0, 0)
+	c.record("io_uring.query_oversize", nil, syscallError(errno))
 }

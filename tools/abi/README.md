@@ -69,11 +69,15 @@ The following checks also run in the same ELF on the guest and the native refere
 
 | Group | Observations |
 | --- | --- |
+| `elf.*`, `rseq.*`, `thread.*` | Compare ELF auxiliary vectors, legacy and extended rseq registration, futex timeouts, NUMA words, vector validation and robust unlocks. |
+| `rename.*`, `mount.*`, `namespace.*`, `xattr.*` | Check file exchanges, whiteouts, mount and namespace enumeration, and descriptor-relative attribute operations. |
+| `eventfd.*`, `timerfd.*`, `signalfd.*`, `pidfd.*`, `pipe.*`, `fcntl.*` | Verify descriptor flags, readiness, boundary values, sharing and errors. |
+| `socket.*`, `socketpair.*` | Check local address binding, socket options, Unix socket data, credentials and close behavior. |
 | `splice.*` | Transfer a five-byte payload through two nonblocking pipes with `vmsplice`, `tee` and `splice`. Verify both copies and the drained input. |
 | `bpf.*` | Create private HASH and ARRAY maps, inspect metadata and initial state, update and enumerate a key, test deletion, freeze and attempt another update. No program is loaded or attached. |
 | `uffd.*` | Negotiate user-mode-only `userfaultfd`, register anonymous pages, copy and zero pages, wake and unregister. The probe populates pages before reading them, so it needs no blocking fault handler. |
-| `secret.*` | Check `memfd_secret` size, descriptor access, mapping modes and kernel copy behavior. The probe avoids directly touching pages that could fault under a low memory-lock limit. |
-| `seccomp.*`, `landlock.*`, `lsm.*`, `fanotify.*` | Query actions, notification sizes and security modules. Add a rule to a temporary, unapplied ruleset and check rejected arguments. The probe installs no filters or restrictions and attaches no fanotify marks. |
+| `secret.*` | Check `memfd_secret` mapping modes, partial user copies, local and remote transfer semantics, and page pinning. |
+| `seccomp.*`, `landlock.*`, `lsm.*`, `fanotify.*` | Query actions, notification sizes and active security modules. Apply Landlock whiteout rules to a disposable probe thread and mark only probe-owned files and directories for fanotify events. |
 | `x86.*` | Read the default LDT on amd64. |
 
 Use the same ordinary user and security profile for repeated reference runs. BPF policy, seccomp, enabled LSMs, filesystem support and kernel build options can change individual results. The `context.*` rows include Landlock ABI and errata, LSM module IDs, fanotify FID group availability and the response to invalid shadow-stack flags. Unsupported hardware can reject that call before checking flags. A denied creation remains in the output with its errno. Dependent observations may then be absent.
