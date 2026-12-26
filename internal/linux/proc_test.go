@@ -1,12 +1,69 @@
 package linux
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
 	"github.com/ClarkQAQ/podkit/internal/memory"
 	"github.com/ClarkQAQ/podkit/internal/vfs"
 )
+
+func TestProcMountsSymlink(t *testing.T) {
+	p := notificationTask(t)
+	const link = "../proc/self/mounts"
+	if err := p.FS.Symlink(link, "/etc/mtab"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.FS.Symlink("/etc/mtab", "/tmp/mounts"); err != nil {
+		t.Fatal(err)
+	}
+	const name, buf = 0x1000, 0x2000
+	p.Write(name, []byte("/etc/mtab\x00"))
+	checkCall(t, p, int64(len(link)), 78, atCWD, name, buf, 64)
+	p.words(buf, 0, 0, vfs.NoSymlinks)
+	checkCall(t, p, -40, 437, atCWD, name, buf, 24)
+	p.words(buf, 0, 0, vfs.NoXDev)
+	checkCall(t, p, -18, 437, atCWD, name, buf, 24)
+	checkCall(t, p, -40, 56, atCWD, name, 0x8000)
+	checkCall(t, p, 0, 79, atCWD, name, buf, atNoFollow)
+	if uint32(p.Uint64(buf+16))&vfs.TypeMask != vfs.Symlink {
+		t.Fatal("lstat followed mtab")
+	}
+	checkCall(t, p, 0, 79, atCWD, name, buf, 0)
+	if uint32(p.Uint64(buf+16))&vfs.TypeMask != vfs.Regular {
+		t.Fatal("stat did not follow mtab")
+	}
+	for _, target := range []string{"/etc/mtab", "/tmp/mounts"} {
+		p.Write(name, []byte(target+"\x00"))
+		checkCall(t, p, 0, 48, atCWD, name, 4)
+		checkCall(t, p, 0, 56, atCWD, name, 0)
+		if !bytes.Equal(p.fds[0].data, p.virtual("/proc/self/mounts")) {
+			t.Fatalf("mount table through %s = %q", target, p.fds[0].data)
+		}
+		checkCall(t, p, 0, 57, 0)
+	}
+}
+
+func TestDevFDProcessSubstitution(t *testing.T) {
+	p := notificationTask(t)
+	const name, buf = 0x1000, 0x2000
+	p.Write(name, []byte("/dev/fd/63\x00"))
+	checkCall(t, p, -2, 56, atCWD, name, 0)
+	checkCall(t, p, 0, 59, buf, 0)
+	checkCall(t, p, 63, 24, 0, 63, 0)
+	p.words(buf, 0, 0, 2) // RESOLVE_NO_MAGICLINKS
+	checkCall(t, p, -40, 437, atCWD, name, buf, 24)
+	checkCall(t, p, 2, 56, atCWD, name, 0)
+	checkCall(t, p, 0, 57, 63)
+	checkCall(t, p, -2, 56, atCWD, name, 0)
+	p.Write(buf, []byte("pipe"))
+	checkCall(t, p, 4, 64, 1, buf, 4)
+	checkCall(t, p, 4, 63, 2, buf+16, 4)
+	if got, _ := p.String(buf + 16); got != "pipe" {
+		t.Fatalf("read = %q", got)
+	}
+}
 
 func TestProcTaskFiles(t *testing.T) {
 	p := notificationTask(t)

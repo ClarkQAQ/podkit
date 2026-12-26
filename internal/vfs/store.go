@@ -34,6 +34,7 @@ type fileRecord struct {
 	Info
 	Xattrs   map[string][]byte
 	Original bool
+	Linkable bool
 	BaseSize int64
 	Data     []byte
 	Pages    map[int64][]byte
@@ -65,6 +66,7 @@ func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
 	save := func(n *inode) {
 		rec := fileRecord{Info: n.Info, Original: n.original, BaseSize: int64(len(n.data)), Data: n.data, Pages: n.pages}
 		rec.Xattrs, rec.Attrs = n.xattrs, n.attrs
+		rec.Linkable = n.linkable
 		if !snapshot {
 			if n.original {
 				rec.Data = nil
@@ -160,7 +162,7 @@ func (f *FS) apply(img *image, snapshot bool) error {
 				return errors.New("invalid guest page")
 			}
 		}
-		nodes[id] = &inode{Info: r.Info, xattrs: r.Xattrs, attrs: r.Attrs, data: r.Data, pages: r.Pages, original: r.Original}
+		nodes[id] = &inode{Info: r.Info, xattrs: r.Xattrs, attrs: r.Attrs, data: r.Data, pages: r.Pages, original: r.Original, linkable: r.Linkable}
 	}
 	for name, id := range img.Files {
 		if nodes[id] == nil || !path.IsAbs(name) || path.Clean(name) != name {
@@ -409,7 +411,7 @@ func (f *FS) Reopen(name string, ino uint64, flags int) (*Node, error) {
 		f.opened[n] = true
 		return n, nil
 	}
-	n, err := f.open(name, flags, 0)
+	n, err := f.open(name, flags, 0, 0, 0)
 	if err != nil {
 		return nil, err
 	}

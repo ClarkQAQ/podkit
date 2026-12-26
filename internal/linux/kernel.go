@@ -319,6 +319,10 @@ func New(ctx context.Context, fs *vfs.FS, cfg Options) (*Kernel, error) {
 			return nil, err
 		}
 	}
+	if err := fs.Symlink("/proc/self/fd", "/dev/fd"); err != nil && !errors.Is(err, os.ErrExist) {
+		cancel()
+		return nil, err
+	}
 	for _, name := range []string{"ptmx", "null", "zero", "random", "urandom", "tty", "console", "stdin", "stdout", "stderr"} {
 		p := "/dev/" + name
 		if _, err := fs.Lookup(p, true); err != nil {
@@ -624,11 +628,7 @@ func (t *task) exec(name string, args, env []string) error {
 	} else if t.engine != nil {
 		t.engine.Invalidate()
 	}
-	for i, a := range t.Actions {
-		if a[0] != 1 {
-			t.Actions[i] = [4]uint64{}
-		}
-	}
+	t.resetSignalHandlers()
 	t.AltStack = [3]uint64{0, 2, 0}
 	t.Rseq = rseqRegistration{}
 	t.ThreadKeyring, t.ProcessKeyring = 0, 0
@@ -663,6 +663,14 @@ func (t *task) exec(name string, args, env []string) error {
 	}
 	return nil
 }
+func (t *task) resetSignalHandlers() {
+	for i, action := range t.Actions {
+		if action[0] != 1 { // SIG_IGN
+			t.Actions[i] = [4]uint64{}
+		}
+	}
+}
+
 func (k *Kernel) start(t *task) {
 	t.wake = make(chan struct{}, 1)
 	t.computing = false
@@ -1059,6 +1067,9 @@ func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
 	c := *t
 	c.SeccompWait = nil
 	c.Ptrace = nil
+	if flags&cloneClearSighand != 0 {
+		c.resetSignalHandlers()
+	}
 	if flags&cloneMount != 0 {
 		c.newMountNS()
 	}

@@ -13,6 +13,7 @@ type terminal struct {
 	Line       []byte
 	Cols, Rows uint16
 	Foreground int
+	slaves     int
 }
 
 func (t *task) signalForeground(term *terminal, sig int) {
@@ -223,5 +224,23 @@ func (t *task) openPTY(name string, flags int) int64 {
 			f.pt.Foreground = t.pgid()
 		}
 	}
-	return t.addfd(f, 0, flags&0x80000 != 0)
+	fd := t.addfd(f, 0, flags&cloexec != 0)
+	if fd >= 0 && !f.master {
+		f.pt.slaves++
+		// A PTY master can outlive the last slave and be used again.
+		f.output.mu.Lock()
+		f.output.closed = false
+		f.output.mu.Unlock()
+	}
+	return fd
+}
+
+func (f *file) closeOutput() {
+	if f.pt != nil && !f.master {
+		f.pt.slaves--
+		if f.pt.slaves > 0 {
+			return
+		}
+	}
+	f.output.Close()
 }

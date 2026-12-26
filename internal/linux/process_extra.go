@@ -244,6 +244,8 @@ func (t *task) readStruct(ptr, size, minimum uint64, dst []byte) int64 {
 	return 0
 }
 
+const cloneClearSighand = 1 << 32
+
 func (t *task) clone3(ptr, size uint64) int64 {
 	var b [88]byte
 	if err := t.readStruct(ptr, size, 64, b[:]); err != 0 {
@@ -253,7 +255,10 @@ func (t *task) clone3(ptr, size uint64) int64 {
 	if flags&0x4000ff != 0 || exitSignal > 64 || exitSignal != 0 && flags&0x18000 != 0 {
 		return -22
 	}
-	if flags>>32 != 0 || le.Uint64(b[72:]) != 0 {
+	if flags&cloneClearSighand != 0 && flags&0x800 != 0 {
+		return -22
+	}
+	if flags&^(cloneClearSighand|0xffffffff) != 0 || le.Uint64(b[72:]) != 0 {
 		return -95
 	}
 	stack, n := le.Uint64(b[40:]), le.Uint64(b[48:])

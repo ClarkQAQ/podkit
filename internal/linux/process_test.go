@@ -2,6 +2,25 @@ package linux
 
 import "testing"
 
+func TestClone3ClearSighand(t *testing.T) {
+	p := notificationTask(t)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.Interpret, p.Stopped, p.next = true, true, p.ID
+	p.Actions[2] = [4]uint64{0x1200, 4, 0, 1}
+	p.Actions[3][0] = 1
+	parent := p.Actions
+	const flags = 1<<32 | 0x4100 // CLONE_CLEAR_SIGHAND | CLONE_VM | CLONE_VFORK
+	p.words(0x1000, flags|0x800, 0, 0, 0, 17, 0x2000, 4096)
+	checkCall(t, p, -22, 435, 0x1000, 88)
+	p.Put64(0x1000, flags)
+	checkCall(t, p, 2, 435, 0x1000, 88)
+	child := p.tasks[2]
+	if child.Actions[2] != [4]uint64{} || child.Actions[3] != parent[3] || p.Actions != parent {
+		t.Fatal("clone3 must reset only caught signals in the child")
+	}
+}
+
 func TestScheduler(t *testing.T) {
 	p := notificationTask(t)
 	p.CPUs = 3

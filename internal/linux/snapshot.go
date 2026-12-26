@@ -442,6 +442,8 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 			}
 			if f.master {
 				k.ptys[-f.pt.ID-1] = f
+			} else {
+				f.pt.slaves++
 			}
 		}
 		files[i+1] = f

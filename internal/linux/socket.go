@@ -370,7 +370,7 @@ func releaseRights(rights []*file) {
 				f.input.Close()
 			}
 			if !named && f.output != nil {
-				f.output.Close()
+				f.closeOutput()
 			}
 		}
 	}

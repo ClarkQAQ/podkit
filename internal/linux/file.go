@@ -172,7 +172,7 @@ func (t *task) closefd(fd int) int64 {
 			f.dev.Close()
 		}
 		if !named && f.output != nil && f.name != "/dev/tty" && f.name != "/dev/console" {
-			f.output.Close()
+			f.closeOutput()
 		}
 		if f.node != nil {
 			if id := f.node.MountNamespace(); id > 8 && id != t.MntNS {
@@ -470,7 +470,7 @@ func (t *task) openFile(name string, flags int, mode uint32, anonymous bool) int
 			_, err := t.fs().Lookup(name, false)
 			creating = errors.Is(err, fs.ErrNotExist)
 		}
-		n, err := t.fs().Open(name, flags, mode&^t.Umask)
+		n, err := t.fs().OpenAs(name, flags, mode&^t.Umask, t.ids(false).FS, t.ids(true).FS)
 		if err != nil {
 			return errno(err)
 		}

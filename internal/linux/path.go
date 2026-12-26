@@ -1,7 +1,6 @@
 package linux
 
 import (
-	"crypto/rand"
 	"errors"
 	"io/fs"
 	"path"
@@ -101,6 +100,9 @@ func (t *task) resolveName(fd uint64, s string, follow bool, flags uint64) (stri
 		return "", -95
 	}
 	name := strings.TrimSuffix(dir, "/") + "/" + strings.TrimLeft(s, "/")
+	if t.Root == "" && flags&(vfs.NoSymlinks|vfs.InRoot|vfs.Beneath) == 0 {
+		name = t.fs().ProcLink(name, follow)
+	}
 	if follow && (strings.HasSuffix(name, "/root") || strings.HasSuffix(name, "/cwd")) {
 		if e, ok := t.lookupProc(name); ok && e.link == failFSRoot {
 			return "", -95
@@ -111,7 +113,7 @@ func (t *task) resolveName(fd uint64, s string, follow bool, flags uint64) (stri
 	}
 	if t.Root == "" && strings.HasPrefix(name, "/proc/") {
 		if e, ok := t.lookupProc(name); ok {
-			if follow && e.link != "" && flags&14 != 0 {
+			if follow && (e.link != "" || e.fd != nil) && flags&14 != 0 {
 				return "", -40
 			}
 			if flags&vfs.NoXDev != 0 && !strings.HasPrefix(dir+"/", "/proc/") {
@@ -204,26 +206,63 @@ func (t *task) openAt(fd, ptr, flags, mode, resolve uint64) int64 {
 	if err != 0 {
 		return err
 	}
-	if flags&0x400000 != 0 {
-		if flags&0x4000 == 0 || flags&3 == 0 || flags&64 != 0 {
-			return -22
-		}
-		n, e := t.fs().Lookup(name, true)
-		if e != nil {
-			return errno(e)
-		}
-		if !n.IsDir() {
-			return -20
-		}
-		name = path.Join(n.Path(), ".tmp-"+rand.Text())
-		id := t.open(name, int(flags&^0x404000|0xc0), uint32(mode))
-		if id >= 0 {
-			t.fs().Remove(name, false)
-			t.fds[int(id)].flags = int(flags)
-		}
-		return id
+	if flags&0x400000 != 0 && (flags&0x4000 == 0 || flags&3 == 0 || flags&64 != 0) {
+		return -22
 	}
 	return t.open(name, int(flags), uint32(mode))
+}
+
+func (t *task) linkAt(args [6]uint64) int64 {
+	fd, ptr, flags := args[0], args[1], args[4]
+	const atSymlinkFollow = 0x400
+	if flags&^(atEmptyPath|atSymlinkFollow) != 0 {
+		return -22
+	}
+	if ptr == 0 {
+		return -14
+	}
+	follow := flags&atSymlinkFollow != 0
+	if !follow {
+		flags |= atNoFollow
+	}
+	old, f, code := t.atTarget(fd, ptr, flags)
+	if code != 0 {
+		return code
+	}
+	name, code := t.resolvePath(args[2], args[3], false)
+	if code != 0 {
+		return code
+	}
+	if f == nil && !follow && len(t.Landlock) == 0 {
+		return t.pathResult(name, inCreate, t.fs().Link(old, name))
+	}
+	if follow && f == nil {
+		if entry, ok := t.lookupProc(old); ok && entry.fd != nil {
+			if !t.landlockTrace(entry.task) {
+				return -13
+			}
+			f = entry.fd
+		}
+	}
+	var src *vfs.Node
+	if f != nil {
+		src = f.node
+		if src == nil {
+			return -18
+		}
+	} else {
+		var err error
+		src, err = t.fs().Lookup(old, follow)
+		if err != nil {
+			return errno(err)
+		}
+	}
+	if len(t.Landlock) != 0 {
+		if err := t.landlockRefer(src, name, 37, args); err != 0 {
+			return err
+		}
+	}
+	return t.pathResult(name, inCreate, t.fs().LinkNode(src, name))
 }
 
 func (t *task) openat2(fd, ptr, how, size uint64) int64 {

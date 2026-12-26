@@ -15,6 +15,24 @@ The tool sets `CGO_ENABLED=0` and `GOWORK=off` for each Go subprocess. The first
 
 The tool removes its temporary modules and build outputs on exit and returns a nonzero status if any check fails.
 
+## Optional package manager integration
+
+This test runs each image in a fresh, unnamed container. It uses the image's
+configured mirrors to refresh indexes, install `tree`, query its package and
+run the binary. The Arch Linux ARM case initializes the rootfs keyring first.
+
+```sh
+export PODKIT_TEST_PACKAGES_HOME="$(mktemp -d)"
+for arch in arm64 amd64; do
+  for image in alpine:3.24.4 debian:13 ubuntu:24.04; do
+    go run ./cmd/podkit --home "$PODKIT_TEST_PACKAGES_HOME" pull --platform "$arch" "$image"
+  done
+done
+go run ./cmd/podkit --home "$PODKIT_TEST_PACKAGES_HOME" pull --platform amd64 archlinux:base
+go run ./cmd/podkit --home "$PODKIT_TEST_PACKAGES_HOME" import --platform arm64 ArchLinuxARM-aarch64-latest.tar.gz local/archlinuxarm:latest
+CGO_ENABLED=0 go test -count=1 -timeout=20m ./cmd/podkit -run '^TestPackageManagers$'
+```
+
 ## Optional Redis integration
 
 Populate a test store with both variants of the official Redis image. The test starts the two servers, sends `PING`, `SET` and `GET` through independent guest loopback connections, then checks that `SHUTDOWN NOSAVE` exits cleanly. The test uses only cached images and publishes no host ports.

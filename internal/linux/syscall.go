@@ -803,8 +803,10 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return err
 		}
 		return t.pathResult(name, inCreate, t.fs().Symlink(s, name))
-	case 37, 38, 276:
-		old, code := t.resolvePath(a, b, num == 37 && e&0x400 != 0)
+	case 37:
+		return t.linkAt(args)
+	case 38, 276:
+		old, code := t.resolvePath(a, b, false)
 		if code != 0 {
 			return code
 		}
@@ -813,7 +815,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return code
 		}
 		if len(t.Landlock) != 0 {
-			src, err := t.fs().Lookup(old, num == 37 && e&0x400 != 0)
+			src, err := t.fs().Lookup(old, false)
 			if err != nil {
 				return errno(err)
 			}
@@ -821,9 +823,6 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			if err := t.landlockRefer(src, name, num, args); err != 0 {
 				return err
 			}
-		}
-		if num == 37 {
-			return t.pathResult(name, inCreate, t.fs().Link(old, name))
 		}
 		if num == 38 {
 			e = 0

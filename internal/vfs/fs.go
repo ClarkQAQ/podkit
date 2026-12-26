@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,6 +30,7 @@ const (
 	oDirectory = 0x4000
 	oNoFollow  = 0x8000
 	oPath      = 0x200000
+	oTmpfile   = 0x400000
 )
 
 // Timestamps use nanoseconds since the Unix epoch.
@@ -51,6 +53,7 @@ type inode struct {
 	data     []byte // unmodified archive bytes or a symlink's target
 	pages    map[int64][]byte
 	original bool
+	linkable bool // O_TMPFILE without O_EXCL, until the first successful link
 }
 
 type FS struct {
@@ -92,10 +95,15 @@ func New() *FS {
 	return f
 }
 
-func (f *FS) insert(name string, mode uint32, b []byte) *inode {
+func (f *FS) newInode(mode uint32, b []byte) *inode {
 	now := time.Now().UnixNano()
 	f.next++
-	n := &inode{Info: Info{Ino: f.next, Mode: mode, Size: int64(len(b)), Nlink: 1, Mtime: now, Atime: now, Ctime: now}, data: b}
+	return &inode{Info: Info{Ino: f.next, Mode: mode, Size: int64(len(b)), Mtime: now, Atime: now, Ctime: now}, data: b}
+}
+
+func (f *FS) insert(name string, mode uint32, b []byte) *inode {
+	n := f.newInode(mode, b)
+	n.Nlink = 1
 	if mode&TypeMask == Directory {
 		n.Nlink = 2
 	}
@@ -172,7 +180,21 @@ func (f *FS) resolve(name string, follow bool) (*Node, error) {
 	if name[0] != '/' {
 		return nil, syscall.EINVAL
 	}
-	return f.walk("/", "/", name[1:], follow, 0)
+	return f.walk("/", "/", name[1:], follow, 0, nil)
+}
+
+// ProcLink follows symlinks into procfs, whose task entries are supplied
+// by the caller. Leave ordinary paths to the filesystem operation itself.
+func (f *FS) ProcLink(name string, follow bool) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.guests) == 0 && len(f.mounts) == 0 {
+		if n := f.files[name]; n != nil && (!follow || n.Mode&TypeMask != Symlink) {
+			return name
+		}
+	}
+	f.walk("/", "/", name, follow, 0, &name)
+	return name
 }
 
 const (
@@ -200,14 +222,14 @@ func (f *FS) ResolveAt(root, dir, name string, follow bool, flags uint64) (strin
 		}
 		dir = root
 	}
-	n, err := f.walk(root, dir, name, follow, flags)
+	n, err := f.walk(root, dir, name, follow, flags, nil)
 	if n == nil {
 		return "", err
 	}
 	return n.guestPath(), err
 }
 
-func (f *FS) walk(root, dir, todo string, follow bool, flags uint64) (*Node, error) {
+func (f *FS) walk(root, dir, todo string, follow bool, flags uint64, proc *string) (*Node, error) {
 	var start *mount
 	var guest *GuestMount
 	if flags&NoXDev != 0 {
@@ -246,6 +268,13 @@ func (f *FS) walk(root, dir, todo string, follow bool, flags uint64) (*Node, err
 			return nil, syscall.EXDEV
 		}
 		if err != nil {
+			if proc != nil && links > 0 && strings.HasPrefix(next.name, "/proc/") && errors.Is(err, os.ErrNotExist) {
+				*proc = name
+				if more {
+					*proc += "/" + rest
+				}
+				return nil, err
+			}
 			if !more && errors.Is(err, os.ErrNotExist) {
 				return next, err
 			}
@@ -301,12 +330,17 @@ func (f *FS) Lookup(name string, follow bool) (*Node, error) {
 }
 
 func (f *FS) Open(name string, flags int, mode uint32) (*Node, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.open(name, flags, mode)
+	return f.OpenAs(name, flags, mode, 0, 0)
 }
 
-func (f *FS) open(name string, flags int, mode uint32) (*Node, error) {
+// OpenAs applies the caller's filesystem IDs only to newly created files.
+func (f *FS) OpenAs(name string, flags int, mode, uid, gid uint32) (*Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.open(name, flags, mode, uid, gid)
+}
+
+func (f *FS) open(name string, flags int, mode, uid, gid uint32) (*Node, error) {
 	if flags&oPath != 0 {
 		flags &= oPath | oDirectory | oNoFollow
 	}
@@ -330,22 +364,36 @@ func (f *FS) open(name string, flags int, mode uint32) (*Node, error) {
 		if flags&oDirectory != 0 && typ != Directory {
 			return nil, syscall.ENOTDIR
 		}
-		if typ == Directory && flags&(3|oTrunc|oCreate) != 0 {
+		if typ == Directory && flags&oTmpfile == 0 && flags&(3|oTrunc|oCreate) != 0 {
 			return nil, syscall.EISDIR
 		}
 	}
 	n.flags = flags
-	if n.guest != nil && (n.inode == nil || flags&(3|oTrunc) != 0) {
+	if n.inode == nil || flags&(3|oTrunc) != 0 {
 		if err = n.writable(); err != nil {
 			return nil, err
 		}
 	}
-	if n.host != nil {
+	if flags&oTmpfile != 0 {
+		if n.host != nil {
+			return nil, syscall.ENOTSUP
+		}
+		n.inode = f.newInode(Regular|mode&07777, nil)
+		n.inode.UID, n.inode.GID = uid, gid
+		n.inode.linkable = flags&oExcl == 0
+		// The descriptor has a display path but no directory entry.
+		base := "#" + strconv.FormatUint(n.inode.Ino, 10)
+		n.name = path.Join(n.name, base)
+		if n.guest != nil {
+			n.alias = path.Join(n.alias, base)
+		}
+	} else if n.host != nil {
 		if err = n.openHost(mode); err != nil {
 			return nil, err
 		}
 	} else if n.inode == nil {
 		n.inode = f.insert(n.name, Regular|mode&07777, nil)
+		n.inode.UID, n.inode.GID = uid, gid
 	} else if flags&oTrunc != 0 {
 		n.resize(0)
 	}
@@ -493,6 +541,31 @@ func (f *FS) Link(old, name string) error {
 	if err != nil {
 		return err
 	}
+	return f.link(a, name)
+}
+
+func (f *FS) LinkNode(a *Node, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if a.fs.volume != f.volume {
+		return syscall.EXDEV
+	}
+	if a.closed {
+		return syscall.EBADF
+	}
+	if a.inode.Nlink == 0 && !a.inode.linkable {
+		return syscall.ENOENT
+	}
+	if a.host != nil {
+		old, err := f.node(a.guestPath())
+		if err != nil || old.inode.Ino != a.inode.Ino {
+			return syscall.ENOENT
+		}
+	}
+	return f.link(a, name)
+}
+
+func (f *FS) link(a *Node, name string) error {
 	if a.inode.Mode&TypeMask == Directory {
 		return syscall.EPERM
 	}
@@ -507,6 +580,7 @@ func (f *FS) Link(old, name string) error {
 		return a.host.root.Link(a.relative(), b.relative())
 	}
 	f.files[b.name] = a.inode
+	a.inode.linkable = false
 	a.inode.Nlink++
 	a.inode.Ctime = time.Now().UnixNano()
 	f.parentChanged(b.name, a.inode, 1)

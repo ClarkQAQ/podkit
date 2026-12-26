@@ -113,6 +113,9 @@ func (t *task) landlockOpen(name string, flags int) (uint64, int64) {
 			return 0, errno(err)
 		}
 	}
+	if directory && flags&0x400000 != 0 {
+		directory, created = false, true
+	}
 	deny := t.landlockPath(name).mask()
 	var need uint64
 	if directory {
