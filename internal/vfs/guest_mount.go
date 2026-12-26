@@ -20,6 +20,8 @@ type GuestMount struct {
 	Mode, UID, GID                uint32
 	Size                          int64
 	Recursive                     bool
+	QuotaTypes                    uint8
+	QuotaBytes, QuotaInodes       [2]uint64
 }
 
 func below(name, root string) bool {
@@ -108,7 +110,8 @@ func (f *FS) MountGuest(m GuestMount) error {
 		}
 		m.Source, m.Backing = src.guestPath(), src.name
 		if src.guest != nil {
-			m.Type, m.Size = src.guest.Type, src.guest.Size
+			m.Type, m.Size, m.QuotaTypes = src.guest.Type, src.guest.Size, src.guest.QuotaTypes
+			m.QuotaBytes, m.QuotaInodes = src.guest.QuotaBytes, src.guest.QuotaInodes
 		}
 		if m.Recursive {
 			for _, child := range f.guests {
@@ -129,7 +132,7 @@ func (f *FS) MountGuest(m GuestMount) error {
 		f.next++
 		m.Backing = tempRoot + strconv.FormatUint(f.next, 10)
 		now := time.Now().UnixNano()
-		f.files[m.Backing] = &inode{Info: Info{Ino: f.next, Mode: Directory | m.Mode, UID: m.UID, GID: m.GID, Nlink: 2, Atime: now, Mtime: now, Ctime: now}}
+		f.files[m.Backing] = &inode{quota: m.newQuota(), Info: Info{Ino: f.next, Mode: Directory | m.Mode, UID: m.UID, GID: m.GID, Nlink: 2, Atime: now, Mtime: now, Ctime: now}}
 	default:
 		return syscall.ENODEV
 	}
@@ -164,6 +167,15 @@ func (f *FS) tempUsage(base string) int64 {
 		}
 	}
 	return used
+}
+
+func (n *Node) QuotaTypes() uint8 {
+	n.fs.mu.Lock()
+	defer n.fs.mu.Unlock()
+	if n.quotas() == nil {
+		return 0
+	}
+	return n.guest.QuotaTypes
 }
 
 // RootBlocks counts each regular file once, excluding separate tmpfs volumes.
@@ -300,6 +312,11 @@ func (f *FS) UnmountGuest(name string, detach bool) error {
 
 func (f *FS) discardTempRoots() {
 	retained := map[string]bool{}
+	for n := range f.opened {
+		if n.guest != nil && n.guest.QuotaTypes != 0 {
+			retained[n.guest.tempBase()] = true
+		}
+	}
 	for _, v := range f.views {
 		for _, m := range v.guests {
 			if root := m.tempBase(); root != "" {

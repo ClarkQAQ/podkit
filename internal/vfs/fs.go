@@ -49,6 +49,7 @@ type Entry struct {
 type inode struct {
 	attrs FileAttrs
 	Info
+	quota    *quotaState
 	xattrs   map[string][]byte
 	data     []byte // unmodified archive bytes or a symlink's target
 	pages    map[int64][]byte
@@ -63,17 +64,18 @@ type FS struct {
 }
 
 type volume struct {
-	views   map[uint64]*FS
-	mountID uint64
-	mu      sync.Mutex
-	files   map[string]*inode
-	mounts  map[string]*mount
-	opened  map[*Node]bool
-	orphans map[uint64]*inode
-	shared  map[*inode]map[int64][32]byte
-	next    uint64
-	dirty   bool
-	disk    store
+	quotaClock func() int64
+	views      map[uint64]*FS
+	mountID    uint64
+	mu         sync.Mutex
+	files      map[string]*inode
+	mounts     map[string]*mount
+	opened     map[*Node]bool
+	orphans    map[uint64]*inode
+	shared     map[*inode]map[int64][32]byte
+	next       uint64
+	dirty      bool
+	disk       store
 }
 
 type Node struct {
@@ -335,12 +337,28 @@ func (f *FS) Open(name string, flags int, mode uint32) (*Node, error) {
 
 // OpenAs applies the caller's filesystem IDs only to newly created files.
 func (f *FS) OpenAs(name string, flags int, mode, uid, gid uint32) (*Node, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.open(name, flags, mode, uid, gid)
+	return f.As(uid, gid, false).Open(name, flags, mode)
 }
 
-func (f *FS) open(name string, flags int, mode, uid, gid uint32) (*Node, error) {
+// Creator applies the calling task's filesystem credentials at creation time.
+type Creator struct {
+	fs       *FS
+	uid, gid uint32
+	exempt   bool
+}
+
+func (f *FS) As(uid, gid uint32, quotaExempt bool) Creator {
+	return Creator{f, uid, gid, quotaExempt}
+}
+
+func (c Creator) Open(name string, flags int, mode uint32) (*Node, error) {
+	c.fs.mu.Lock()
+	defer c.fs.mu.Unlock()
+	return c.open(name, flags, mode)
+}
+
+func (c Creator) open(name string, flags int, mode uint32) (*Node, error) {
+	f, uid, gid := c.fs, c.uid, c.gid
 	if flags&oPath != 0 {
 		flags &= oPath | oDirectory | oNoFollow
 	}
@@ -374,6 +392,11 @@ func (f *FS) open(name string, flags int, mode, uid, gid uint32) (*Node, error) 
 			return nil, err
 		}
 	}
+	if n.inode == nil || flags&oTmpfile != 0 {
+		if err := n.chargeInode(uid, gid, false, c.exempt); err != nil {
+			return nil, err
+		}
+	}
 	if flags&oTmpfile != 0 {
 		if n.host != nil {
 			return nil, syscall.ENOTSUP
@@ -395,7 +418,7 @@ func (f *FS) open(name string, flags int, mode, uid, gid uint32) (*Node, error) 
 		n.inode = f.insert(n.name, Regular|mode&07777, nil)
 		n.inode.UID, n.inode.GID = uid, gid
 	} else if flags&oTrunc != 0 {
-		n.resize(0)
+		n.truncate(0)
 	}
 	f.opened[n] = true
 	return n, nil
@@ -472,6 +495,11 @@ func (f *FS) newName(name string) (*Node, error) {
 }
 
 func (f *FS) Symlink(target, name string) error {
+	return f.As(0, 0, false).Symlink(target, name)
+}
+
+func (c Creator) Symlink(target, name string) error {
+	f := c.fs
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if target == "" {
@@ -484,11 +512,24 @@ func (f *FS) Symlink(target, name string) error {
 	if n.host != nil {
 		return n.host.root.Symlink(target, n.relative())
 	}
-	f.insert(n.name, Symlink|0777, []byte(target))
+	if err := n.chargeInode(c.uid, c.gid, false, c.exempt); err != nil {
+		return err
+	}
+	i := f.insert(n.name, Symlink|0777, []byte(target))
+	i.UID, i.GID = c.uid, c.gid
 	return nil
 }
 
 func (f *FS) Mkdir(name string, mode uint32) error {
+	return f.MkdirAs(name, mode, 0, 0)
+}
+
+func (f *FS) MkdirAs(name string, mode, uid, gid uint32) error {
+	return f.As(uid, gid, false).Mkdir(name, mode)
+}
+
+func (c Creator) Mkdir(name string, mode uint32) error {
+	f, uid, gid := c.fs, c.uid, c.gid
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if name != "" && strings.Trim(name, "/") == "" {
@@ -501,7 +542,11 @@ func (f *FS) Mkdir(name string, mode uint32) error {
 	if n.host != nil {
 		return n.host.root.Mkdir(n.relative(), os.FileMode(mode&0777))
 	}
-	f.insert(n.name, Directory|mode&07777, nil)
+	if err := n.chargeInode(uid, gid, false, c.exempt); err != nil {
+		return err
+	}
+	i := f.insert(n.name, Directory|mode&07777, nil)
+	i.UID, i.GID = uid, gid
 	return nil
 }
 
@@ -606,6 +651,7 @@ func (f *FS) unlink(n *Node) {
 	n.inode.Ctime = time.Now().UnixNano()
 	f.parentChanged(n.name, n.inode, -1)
 	delete(f.files, n.name)
+	n.releaseInode()
 	f.dirty = true
 }
 
@@ -688,6 +734,11 @@ func (f *FS) Rename(old, name string) error {
 }
 
 func (f *FS) RenameAt2(old, name string, flags uint32) error {
+	return f.As(0, 0, false).RenameAt2(old, name, flags)
+}
+
+func (c Creator) RenameAt2(old, name string, flags uint32) error {
+	f := c.fs
 	exchange := flags&RenameExchange != 0
 	whiteout := flags&RenameWhiteout != 0
 	if flags&^(RenameNoReplace|RenameExchange|RenameWhiteout) != 0 || exchange && flags != RenameExchange {
@@ -747,6 +798,13 @@ func (f *FS) RenameAt2(old, name string, flags uint32) error {
 			} else if a.inode.Mode&TypeMask == Directory {
 				return syscall.ENOTDIR
 			}
+		}
+		if whiteout {
+			if err := a.chargeInode(c.uid, c.gid, false, c.exempt); err != nil {
+				return err
+			}
+		}
+		if !exchange && b.inode != nil {
 			f.unlink(b)
 		}
 		f.parentChanged(a.name, a.inode, -1)
@@ -772,7 +830,8 @@ func (f *FS) RenameAt2(old, name string, flags uint32) error {
 			f.files[p] = n
 		}
 		if whiteout {
-			f.insert(a.name, 0020000, nil).Whiteout = true
+			i := f.insert(a.name, 0020000, nil)
+			i.UID, i.GID, i.Whiteout = c.uid, c.gid, true
 		}
 		a.inode.Ctime = time.Now().UnixNano()
 		f.dirty = true
@@ -833,14 +892,19 @@ func (n *Node) ReadDir() ([]Entry, error) {
 
 // Mknod registers a device node in the in-memory namespace.
 func (f *FS) Mknod(name string, mode uint32) error {
-	return f.mknod(name, mode, false)
+	return f.As(0, 0, false).mknod(name, mode, false)
 }
 
 func (f *FS) CreateNode(name string, mode uint32) error {
-	return f.mknod(name, mode, true)
+	return f.As(0, 0, false).CreateNode(name, mode)
 }
 
-func (f *FS) mknod(name string, mode uint32, exclusive bool) error {
+func (c Creator) CreateNode(name string, mode uint32) error {
+	return c.mknod(name, mode, true)
+}
+
+func (c Creator) mknod(name string, mode uint32, exclusive bool) error {
+	f := c.fs
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n, err := f.resolve(name, false)
@@ -859,7 +923,11 @@ func (f *FS) mknod(name string, mode uint32, exclusive bool) error {
 	if err := n.writable(); err != nil {
 		return err
 	}
+	if err := n.chargeInode(c.uid, c.gid, false, c.exempt); err != nil {
+		return err
+	}
 	inode := f.insert(n.name, mode, nil)
+	inode.UID, inode.GID = c.uid, c.gid
 	inode.Whiteout = exclusive && mode&TypeMask == 0020000
 	return nil
 }

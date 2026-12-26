@@ -3,7 +3,9 @@ package vfs
 import (
 	"crypto/sha256"
 	"io"
+	"math"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -17,7 +19,14 @@ func (n *Node) Close() error {
 		return nil
 	}
 	n.closed = true
+	tracked := n.fs.opened[n]
 	delete(n.fs.opened, n)
+	if tracked && n.guest != nil && n.guest.QuotaTypes != 0 {
+		n.releaseInode()
+		if n.fs.views[n.fs.namespace] == nil || !slices.Contains(n.fs.guests, n.guest) {
+			n.fs.discardTempRoots()
+		}
+	}
 	if n.file != nil {
 		return n.file.Close()
 	}
@@ -167,6 +176,10 @@ func (i *inode) page(base int64) []byte {
 // SharedPage exposes an aligned file page to the guest address space. The
 // scheduler must synchronize CPU access with concurrent host file operations.
 func (n *Node) SharedPage(off int64) (*[pageSize]byte, error) {
+	return n.SharedPageAs(off, false)
+}
+
+func (n *Node) SharedPageAs(off int64, exempt bool) (*[pageSize]byte, error) {
 	n.fs.mu.Lock()
 	defer n.fs.mu.Unlock()
 	if n.closed || n.flags&oPath != 0 || n.flags&3 == 1 {
@@ -177,6 +190,9 @@ func (n *Node) SharedPage(off int64) (*[pageSize]byte, error) {
 	}
 	if off < 0 || off%pageSize != 0 || off >= n.inode.Size {
 		return nil, syscall.EINVAL
+	}
+	if _, err := n.reserve(off, off+1, false, exempt); err != nil {
+		return nil, err
 	}
 	return n.fs.share(n.inode, off), nil
 }
@@ -192,6 +208,10 @@ func (n *Node) writableFile() error {
 }
 
 func (n *Node) WriteAt(b []byte, off int64) (int, error) {
+	return n.WriteAtAs(b, off, false)
+}
+
+func (n *Node) WriteAtAs(b []byte, off int64, exempt bool) (int, error) {
 	n.fs.mu.Lock()
 	defer n.fs.mu.Unlock()
 	if err := n.writableFile(); err != nil {
@@ -228,6 +248,11 @@ func (n *Node) WriteAt(b []byte, off int64) (int, error) {
 	if !n.available(end) {
 		return 0, syscall.ENOSPC
 	}
+	end, err := n.reserve(off, end, true, exempt)
+	if end == off {
+		return 0, err
+	}
+	b = b[:end-off]
 	n.resize(max(n.inode.Size, end))
 	count := len(b)
 	for len(b) > 0 {
@@ -235,7 +260,7 @@ func (n *Node) WriteAt(b []byte, off int64) (int, error) {
 		written := copy(n.inode.page(base)[off-base:], b)
 		b, off = b[written:], off+int64(written)
 	}
-	return count, nil
+	return count, err
 }
 
 func (n *Node) Truncate(size int64) error {
@@ -261,8 +286,17 @@ func (n *Node) Truncate(size int64) error {
 	if !n.available(size) {
 		return syscall.ENOSPC
 	}
-	n.resize(size)
+	n.truncate(size)
 	return nil
+}
+
+func (n *Node) truncate(size int64) {
+	// ftruncate and O_TRUNC release KEEP_SIZE reservations past the
+	// requested EOF even when the visible length was already identical.
+	if size <= n.inode.Size {
+		n.freePages(int64((uint64(size)+pageSize-1)/pageSize), math.MaxInt64)
+	}
+	n.resize(size)
 }
 
 func (n *Node) Chmod(mode uint32) error {
@@ -283,6 +317,10 @@ func (n *Node) Chmod(mode uint32) error {
 }
 
 func (n *Node) Chown(uid, gid int) error {
+	return n.ChownAs(uid, gid, false)
+}
+
+func (n *Node) ChownAs(uid, gid int, exempt bool) error {
 	n.fs.mu.Lock()
 	defer n.fs.mu.Unlock()
 	if err := n.writable(); err != nil {
@@ -294,12 +332,17 @@ func (n *Node) Chown(uid, gid int) error {
 		}
 		return n.host.root.Lchown(n.relative(), uid, gid)
 	}
+	user, group := n.inode.UID, n.inode.GID
 	if uid >= 0 {
-		n.inode.UID = uint32(uid)
+		user = uint32(uid)
 	}
 	if gid >= 0 {
-		n.inode.GID = uint32(gid)
+		group = uint32(gid)
 	}
+	if err := n.chargeInode(user, group, true, exempt); err != nil {
+		return err
+	}
+	n.inode.UID, n.inode.GID = user, group
 	n.change()
 	return nil
 }
@@ -429,6 +472,7 @@ func (n *Node) PunchHole(start, length int64) error {
 	if n.host != nil {
 		return syscall.ENOTSUP
 	}
+	n.freePages(int64((uint64(start)+pageSize-1)/pageSize), (start+length)/pageSize)
 	end := min(n.inode.Size, start+length)
 	if end <= start {
 		return nil
@@ -440,6 +484,10 @@ func (n *Node) PunchHole(start, length int64) error {
 	}
 	for base, p := range i.pages {
 		if base < end && base+pageSize > start {
+			if _, shared := n.fs.shared[i][base]; !shared && n.guest != nil && n.guest.QuotaTypes != 0 && base >= start && base+pageSize <= start+length {
+				delete(i.pages, base)
+				continue
+			}
 			clear(p[max(0, start-base):min(pageSize, end-base)])
 		}
 	}

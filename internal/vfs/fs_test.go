@@ -498,3 +498,47 @@ func TestTruncateMappedPages(t *testing.T) {
 		})
 	}
 }
+
+func TestRenameAt2(t *testing.T) {
+	f := New()
+	defer f.Close()
+	check(t, f.MkdirAll("/a/sub", 0755))
+	check(t, f.WriteFile("/a/sub/file", []byte("a"), 0600))
+	check(t, f.WriteFile("/b", []byte("b"), 0600))
+	a, err := f.Open("/a/sub/file", 0, 0)
+	check(t, err)
+	defer a.Close()
+	b, err := f.Open("/b", 0, 0)
+	check(t, err)
+	defer b.Close()
+	for _, tc := range []struct {
+		dst   string
+		flags uint32
+		want  error
+	}{
+		{"/b", RenameExchange | RenameWhiteout, syscall.EINVAL},
+		{"/b", RenameNoReplace, syscall.EEXIST},
+		{"/missing", RenameExchange, syscall.ENOENT},
+		{"/a/sub", RenameExchange, syscall.EINVAL},
+	} {
+		if err := f.RenameAt2("/a", tc.dst, tc.flags); !errors.Is(err, tc.want) {
+			t.Fatalf("rename to %s with %d: %v", tc.dst, tc.flags, err)
+		}
+	}
+	check(t, f.RenameAt2("/a", "/b", RenameExchange))
+	checkFile(t, f, "/a", "b")
+	checkFile(t, f, "/b/sub/file", "a")
+	if a.Path() != "/b/sub/file" || b.Path() != "/a" {
+		t.Fatal(a.Path(), b.Path())
+	}
+	check(t, f.RenameAt2("/a", "/moved", RenameWhiteout|RenameNoReplace))
+	checkFile(t, f, "/moved", "b")
+	n, err := f.Lookup("/a", false)
+	check(t, err)
+	if !n.Stat().Whiteout || n.Stat().Mode != 0020000 || b.Path() != "/moved" {
+		t.Fatal(n.Stat(), b.Path())
+	}
+	if _, err := f.Open("/a", 0, 0); !errors.Is(err, syscall.ENXIO) {
+		t.Fatal("open whiteout", err)
+	}
+}
