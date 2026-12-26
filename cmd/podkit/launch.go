@@ -22,6 +22,7 @@ type launchConfig struct {
 	Mounts         mounts            `json:"mounts,omitempty"`
 	Hostname       string            `json:"hostname,omitempty"`
 	User           string            `json:"user,omitempty"`
+	Capabilities   uint64            `json:"capabilities,omitempty"`
 	Dir            string            `json:"dir,omitempty"`
 	Network        string            `json:"network,omitempty"`
 	IPAddress      netip.Addr        `json:"ip_address,omitzero"`
@@ -30,6 +31,18 @@ type launchConfig struct {
 	CPUs           int               `json:"cpus,omitempty"`
 	Interpret      bool              `json:"interpreter,omitempty"`
 	TTY            *bool             `json:"tty,omitempty"`
+}
+
+func (cfg *launchConfig) addCapability(name string) error {
+	switch strings.TrimPrefix(strings.ToUpper(name), "CAP_") {
+	case "SYS_ADMIN":
+		cfg.Capabilities |= 1 << 21
+	case "SYS_CHROOT":
+		cfg.Capabilities |= 1 << 18
+	default:
+		return errors.New("expected SYS_ADMIN or SYS_CHROOT")
+	}
+	return nil
 }
 
 // Register the hostname for this lease without saving it as a user-supplied alias.

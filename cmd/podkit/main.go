@@ -89,6 +89,7 @@ func execute(action string, args []string) (int, error) {
 		fs.StringVar(&cfg.DataDir, "data-dir", "", "persistent filesystem directory")
 		fs.StringVar(&launch.Hostname, "hostname", "", "set the guest hostname and register it on the local network")
 		fs.StringVar(&launch.User, "user", "", "guest user or UID, optionally followed by :GROUP")
+		fs.Func("cap-add", "add guest SYS_ADMIN or SYS_CHROOT (repeatable)", launch.addCapability)
 		fs.StringVar(&launch.Dir, "dir", "", "guest working directory")
 		defaultNetwork := "direct"
 		if imageMode {
@@ -355,6 +356,7 @@ func execute(action string, args []string) (int, error) {
 	if launch.User != "" {
 		cmd.User = launch.User
 	}
+	cmd.Capabilities |= launch.Capabilities
 	if launch.Dir != "" {
 		cmd.Dir = launch.Dir
 	}

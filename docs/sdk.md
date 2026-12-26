@@ -57,6 +57,8 @@ func Echo(ctx context.Context, message string) ([]byte, error) {
 
 `Args` replaces the image's `Cmd` and preserves its `Entrypoint`. Omit `Args` to run the image's default command. The returned `podkit.Command` also carries the image's environment, user and working directory.
 
+`Command.Capabilities` is a Linux guest capability bitmask. A command that mounts a guest filesystem needs `1 << 21` (`CAP_SYS_ADMIN`). A command that switches its root directory needs `1 << 18` (`CAP_SYS_CHROOT`). Combine bits with `|` when both operations are required.
+
 For package managers, call `cmd.EnableUserSwitch()` after choosing the guest user and before `vm.Spawn`. For root commands this sets `Command.NoNewPrivs` and adds `CAP_SETUID` and `CAP_SETGID`, matching the CLI's image defaults.
 
 ## Choose an image source

@@ -37,6 +37,7 @@ Place PodKit flags before the image. Arguments after the image replace its `Cmd`
 | `--ip ADDRESS` | Choose an [IPv4 address](#assign-an-ip-address) on the built-in or a custom local network. |
 | `--user USER[:GROUP]` | Override the image user and optional group by name or numeric ID. |
 | `--dir PATH` | Choose a working directory inside the guest. |
+| `--cap-add NAME` | Grant a guest capability. Use `SYS_ADMIN` for guest mount operations or `SYS_CHROOT` for changing the root directory. Repeat to grant both. |
 | `--mount HOST:/GUEST[:ro]` | Mount a host directory. Append `:ro` for read-only access. Repeat for multiple mounts. |
 | `--platform PLATFORM` | Select `linux/arm64` or `linux/amd64`. The short forms `arm64` and `amd64` also work. |
 | `--memory MIB` | Set the guest address-space budget in MiB. The default is 256. |

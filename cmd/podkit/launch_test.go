@@ -11,9 +11,38 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClarkQAQ/podkit/internal/testguest"
 	"github.com/ClarkQAQ/podkit/oci"
 	"github.com/ClarkQAQ/podkit/storage"
 )
+
+func TestCapabilityFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"run", "--cap-add", "CAP_UNKNOWN", "app"},
+		{"--cap-add=ALL", "--rootfs", "root.tar"},
+	} {
+		if code, err := run(args); code != 2 || err == nil || !strings.Contains(err.Error(), "cap-add") {
+			t.Fatalf("podkit %q: exit %d, %v", args, code, err)
+		}
+	}
+	home := t.TempDir()
+	ref := cacheAlpine(t, home, `{"os":"linux","architecture":"arm64"}`)
+	const both = "CapEff:\t00000000002400c0\n"
+	checkCLI(t, home, 0, both, "run", "--home", ".", "--pull", "never", "--name", "captest", "--network", "off",
+		"--platform", "arm64", "--cap-add", "SYS_ADMIN", "--cap-add=CAP_SYS_CHROOT", "--cap-add", "SYS_ADMIN",
+		ref, "grep", "^CapEff:", "/proc/self/status")
+	for _, action := range []string{"start", "restart"} {
+		checkCLI(t, home, 0, both, action, "--home", ".", "--pull", "never", "captest")
+	}
+	root, err := testguest.PathFor("amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCLI(t, home, 0, "CapEff:\t0000000000040000\n", "--rootfs", root, "--platform", "amd64", "--network", "off",
+		"--cap-add", "sys_chroot", "--", "grep", "^CapEff:", "/proc/self/status")
+	checkCLI(t, home, 0, "CapEff:\t0000000000000000\n", "--rootfs", root, "--platform", "amd64", "--network", "off",
+		"--", "grep", "^CapEff:", "/proc/self/status")
+}
 
 func TestImageUserSwitch(t *testing.T) {
 	home := t.TempDir()
