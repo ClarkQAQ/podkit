@@ -80,7 +80,11 @@ func (n *Node) ReadAt(b []byte, off int64) (int, error) {
 		defer file.Close()
 		return file.ReadAt(b, off)
 	}
-	i := n.inode
+	return n.inode.ReadAt(b, off)
+}
+
+// Caller holds the volume lock.
+func (i *inode) ReadAt(b []byte, off int64) (int, error) {
 	if off >= i.Size {
 		return 0, io.EOF
 	}
