@@ -13,6 +13,7 @@ import (
 )
 
 type Image struct {
+	Auxv   []byte
 	Space  *memory.Space
 	PC, SP uint64
 	Path   string
@@ -260,7 +261,7 @@ func (l *Loader) Load(cfg Config) (Image, error) {
 	name, platform := str(cfg.Path), str(arch)
 	uid, gid := uint64(cfg.UID), uint64(cfg.GID)
 	aux := [...]uint64{3, main.phdr, 4, main.phent, 5, main.phnum, 6, memory.PageSize, 7, base, 8, 0, 9, main.entry, 11, uid, 12, uid, 13, gid, 14, gid, 15, platform, 16, hwcap, 17, 100, 23, 0, 25, rnd, 26, 0,
-		27, 28, 28, 32, // AT_RSEQ_FEATURE_SIZE through mm_cid, AT_RSEQ_ALIGN
+		27, 33, 28, 64, // Linux 7.3 AT_RSEQ_FEATURE_SIZE and AT_RSEQ_ALIGN
 		31, name, 0, 0}
 	n := 8 * (3 + len(args) + len(cfg.Env) + len(aux))
 	if uint64(n) > sp-bottom {
@@ -281,6 +282,7 @@ func (l *Loader) Load(cfg Config) (Image, error) {
 		}
 		add(0)
 	}
+	auxStart := len(words)
 	for _, w := range aux {
 		add(w)
 	}
@@ -290,5 +292,5 @@ func (l *Loader) Load(cfg Config) (Image, error) {
 		return img, syscall.E2BIG
 	}
 	m.Write(sp, words)
-	return Image{Space: m, PC: pc, SP: sp, Path: exe}, nil
+	return Image{Space: m, PC: pc, SP: sp, Path: exe, Auxv: bytes.Clone(words[auxStart:])}, nil
 }

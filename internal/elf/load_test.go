@@ -92,7 +92,7 @@ func TestDynamicImage(t *testing.T) {
 	}
 	base := aux[9] - f.Entry
 	if aux[3] != base+binary.LittleEndian.Uint64(data[32:]) || aux[4] != 56 || aux[5] != uint64(len(f.Progs)) || aux[6] != memory.PageSize ||
-		aux[11] != 1000 || aux[12] != 1000 || aux[13] != 1001 || aux[14] != 1001 || str(aux[15]) != "aarch64" || aux[27] != 28 || aux[28] != 32 || str(aux[31]) != cfg.Path {
+		aux[11] != 1000 || aux[12] != 1000 || aux[13] != 1001 || aux[14] != 1001 || str(aux[15]) != "aarch64" || aux[27] != 33 || aux[28] != 64 || str(aux[31]) != cfg.Path {
 		t.Fatalf("auxiliary vector: %v", aux)
 	}
 	var random [16]byte

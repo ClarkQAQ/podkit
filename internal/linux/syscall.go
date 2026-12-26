@@ -1454,6 +1454,20 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 				return -22
 			}
 			return 0
+		case 0x41555856: // PR_GET_AUXV returns the entire saved capacity, even on short copies.
+			if d|e != 0 {
+				return -22
+			}
+			var saved [28 * 16]byte
+			size := uint64(27 * 16) // AT_VECTOR_SIZE_BASE + architecture entries + AT_NULL
+			if t.isX86() {
+				size = uint64(len(saved))
+			}
+			copy(saved[:], t.Auxv)
+			if c != 0 && !t.Write(b, saved[:min(c, size)]) {
+				return -14
+			}
+			return int64(size)
 		case 38, 39: // PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS
 			if c|d|e != 0 || a == 38 && b != 1 || a == 39 && b != 0 {
 				return -22

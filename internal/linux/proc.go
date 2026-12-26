@@ -12,7 +12,7 @@ import (
 	"github.com/ClarkQAQ/podkit/internal/vfs"
 )
 
-var procFiles = []string{"cmdline", "comm", "environ", "limits", "maps", "mountinfo", "mounts", "smaps", "stat", "statm", "status"}
+var procFiles = []string{"auxv", "cmdline", "comm", "environ", "limits", "maps", "mountinfo", "mounts", "smaps", "stat", "statm", "status"}
 
 type procEntry struct {
 	ns namespace
@@ -122,6 +122,8 @@ func (t *task) procEntry(name string) (procEntry, bool) {
 				e.link = p.Root
 			}
 		}
+	case leaf == "auxv":
+		e.mode = vfs.Regular | 0400
 	case slices.Contains(procFiles, leaf):
 		e.mode = vfs.Regular | 0444
 	default:
@@ -213,6 +215,11 @@ func (e procEntry) data() []byte {
 		return e.procLimits()
 	case "comm":
 		return []byte(comm + "\n")
+	case "auxv":
+		if e.Exited {
+			return []byte{}
+		}
+		return e.Auxv
 	case "cmdline", "environ":
 		items := e.Args
 		if e.leaf == "environ" {

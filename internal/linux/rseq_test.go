@@ -5,6 +5,13 @@ import "testing"
 func TestRseq(t *testing.T) {
 	p := notificationTask(t)
 	const addr, cs, start, abort, sig = 0x1000, 0x1040, 0x2000, 0x3000, 0xd428bc00
+	checkCall(t, p, -22, 293, addr+32, 33, 0, sig)
+	p.Put32(addr+28, 0x12345678)
+	checkCall(t, p, 0, 293, addr, 33, 0, sig)
+	checkCall(t, p, 0, 293, addr, 33, 1, sig)
+	if p.Uint64(addr+24)>>32 != 0x12345678 {
+		t.Fatal("slice extension disabled but slice_ctrl modified")
+	}
 	checkCall(t, p, -22, 293, addr+1, 32, 0, sig)
 	checkCall(t, p, -22, 293, addr, 20, 0, sig)
 	checkCall(t, p, -14, 293, 0x6000, 32, 0, sig)

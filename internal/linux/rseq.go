@@ -8,7 +8,7 @@ type rseqRegistration struct {
 }
 
 func (t *task) rseq(addr uint64, size, flags, signature uint32) int64 {
-	if flags > 2 || addr&31 != 0 || size < 32 {
+	if flags > 2 || addr&31 != 0 || size < 32 || size > 32 && addr&63 != 0 {
 		return -22
 	}
 	if t.Rseq.Addr != 0 || flags == 1 {
@@ -27,13 +27,13 @@ func (t *task) rseq(addr uint64, size, flags, signature uint32) int64 {
 		t.Rseq = rseqRegistration{}
 		return 0
 	}
-	if !memory.Valid(addr, uint64(size)) || !t.writable(addr, 32) {
+	if !memory.Valid(addr, uint64(size)) || !t.writable(addr, 28) {
 		return -14
 	}
 	t.Rseq = rseqRegistration{addr, size, signature}
 	cpu := uint64(t.processor())
 	// No slice extensions are granted.
-	if t.words(addr, cpu|cpu<<32, 0, 0, cpu) != 0 {
+	if t.words(addr, cpu|cpu<<32, 0, 0) != 0 || !t.Put32(addr+24, uint32(cpu)) {
 		t.Rseq = rseqRegistration{}
 		return -14
 	}
@@ -45,7 +45,7 @@ func (t *task) rseq(addr uint64, size, flags, signature uint32) int64 {
 func (t *task) resumeRseq() bool {
 	r := t.Rseq
 	var data [32]byte
-	if !t.Read(r.Addr, data[:]) {
+	if !t.Read(r.Addr, data[:28]) {
 		return false
 	}
 	cpu := uint64(t.processor())

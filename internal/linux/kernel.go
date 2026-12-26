@@ -147,6 +147,7 @@ func (p *Process) Signal(name string) error {
 }
 
 type taskState struct {
+	Auxv                                          []byte
 	Landlock                                      landlockDomain
 	Processor                                     int // last vCPU plus one
 	Ptrace                                        *traceState
@@ -637,6 +638,7 @@ func (t *task) exec(name string, args, env []string) error {
 	}
 	t.releaseSpace()
 	t.Space = img.Space
+	t.Auxv = img.Auxv
 	t.compiled, t.mapped = img.Space.CodeVersion, img.Space.Version
 	t.CPU = arm64.CPU{PC: img.PC}
 	t.X[31] = img.SP
