@@ -18,7 +18,7 @@ func sortedPages(s *memory.Space) []uint64 {
 		pages = append(pages, a)
 	}
 	for _, r := range s.Reserved {
-		if r.Prot != 0 {
+		if r.Committed() {
 			for a := r.Start; a < r.End; a += memory.PageSize {
 				pages = append(pages, a)
 			}
@@ -509,10 +509,16 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 	// Shared anonymous mappings need a common backing object across fork,
 	// even if neither process can access the pages before mprotect.
 	if flags&(32|1) == 32 {
-		if prot == 0 && t.Reserve(addr, n) {
-			return int64(addr)
+		var mapped bool
+		switch {
+		case flags&0x4000 != 0: // MAP_NORESERVE
+			mapped = t.MapNoReserve(addr, n, uint8(prot))
+		case prot == 0:
+			mapped = t.Reserve(addr, n)
+		default:
+			mapped = t.MapAnonymous(addr, n, uint8(prot))
 		}
-		if !t.MapAnonymous(addr, n, uint8(prot)) {
+		if !mapped {
 			return -12
 		}
 		return int64(addr)
@@ -560,16 +566,27 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 	if !ok {
 		return -14
 	}
+	mapAnonymous := t.MapAnonymous
+	unreserved := t.NoReserve(a)
+	if unreserved {
+		mapAnonymous = t.MapNoReserve
+	}
 	mapRange := func(addr, n, offset uint64) bool {
 		if f, off := t.SecretAt(a); f != nil {
 			return t.MapSecret(f, addr, n, off+offset, prot)
 		}
 		if p := t.PageAt(a); p == nil || p.Anonymous() {
-			return t.MapAnonymous(addr, n, prot)
+			return mapAnonymous(addr, n, prot)
 		}
 		return t.Map(addr, n, prot, shared)
 	}
-	if d&2 == 0 {
+	keep := unreserved && d&4 != 0
+	if keep && (d&1 == 0 || b != c) {
+		return -22
+	}
+	if keep && d&2 == 0 {
+		e = t.Alloc(c)
+	} else if d&2 == 0 {
 		if c <= b {
 			t.Unmap(a+c, b-c)
 			return int64(a)
@@ -589,7 +606,11 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 		return -12
 	}
 	t.Move(a, min(b, c), e)
-	t.Unmap(a, b)
+	if keep {
+		t.MapNoReserve(a, b, prot)
+	} else {
+		t.Unmap(a, b)
+	}
 	return int64(e)
 }
 func (t *task) syscall(num uint64, args [6]uint64) int64 {

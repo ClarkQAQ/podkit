@@ -365,10 +365,10 @@ func (t *task) procMaps(details bool) []byte {
 			m.account(u)
 		}
 	}
-	// PROT_NONE reservations are not committed and may span many GiB.
+	// Uncommitted reservations consume no resident pages and may span many GiB.
 	for _, r := range t.Reserved {
-		if r.Prot == 0 {
-			ranges = append(ranges, procMapping{start: r.Start, end: r.End})
+		if !r.Committed() {
+			ranges = append(ranges, procMapping{start: r.Start, end: r.End, prot: r.Prot})
 		}
 	}
 	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start < ranges[j].start })

@@ -68,6 +68,7 @@ type mapping struct {
 	Prot      uint8
 	Shared    bool
 	Anonymous bool
+	NoReserve bool
 	Dirty     bool
 }
 type spaceImage struct {
@@ -277,6 +278,7 @@ func (k *Kernel) Snapshot(ctx context.Context, shared *shm.Device, keys func() (
 			s.Segments = k.ipc.attached[t.Space]
 			for addr, p := range t.AllPages {
 				m := mapping{Prot: p.Prot, Shared: p.Shared, Anonymous: p.Anonymous(), Dirty: p.Dirty}
+				m.NoReserve = m.Anonymous && t.NoReserve(addr)
 				if p.Data != nil {
 					if pages[p.Data] == 0 {
 						item := pageImage{Ref: refs[p.Data]}
@@ -529,7 +531,7 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 				return bad
 			}
 			if r.Anonymous {
-				if r.Shared || !m.MapAnonymous(addr, memory.PageSize, r.Prot) {
+				if r.Shared || !m.MapAnonymousPage(addr, r.Prot, r.NoReserve) {
 					return bad
 				}
 			} else if !m.Map(addr, memory.PageSize, r.Prot, r.Shared) {

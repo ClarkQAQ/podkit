@@ -25,7 +25,8 @@ type backing uint8
 const (
 	owned backing = iota
 	anonymous
-	borrowed // immutable file or executable image
+	noReserve // anonymous page charged on fault, released on discard
+	borrowed  // immutable file or executable image
 )
 
 type Page struct {
@@ -39,7 +40,7 @@ type Page struct {
 
 func (p *Page) copyOnWrite() bool { return p.backing == borrowed || p.forkRefs != 0 }
 
-func (p *Page) Anonymous() bool { return p.backing == anonymous }
+func (p *Page) Anonymous() bool { return p.backing == anonymous || p.backing == noReserve }
 
 // PrivateOwners counts processes sharing private page data via fork.
 // Shared and borrowed mappings need to be counted by backing address.
@@ -53,7 +54,11 @@ func (p *Page) PrivateOwners() int {
 type Reservation struct {
 	Start, End uint64
 	Prot       uint8 // zero for PROT_NONE, otherwise fault in private pages on access
+	NoReserve  bool  // MAP_NORESERVE charges pages on access, even after mprotect
 }
+
+func (r Reservation) Committed() bool { return r.Prot != 0 && !r.NoReserve }
+
 type segment struct {
 	start, end uint64
 	pages      []*Page
@@ -216,19 +221,39 @@ func (s *Space) release(start, end uint64) {
 		}
 		s.Reserved = slices.Delete(s.Reserved, i, i+1)
 		if r.Start < start {
-			s.Reserved = append(s.Reserved, Reservation{r.Start, start, r.Prot})
+			left := r
+			left.End = start
+			s.Reserved = append(s.Reserved, left)
 		}
 		if r.End > end {
-			s.Reserved = append(s.Reserved, Reservation{end, r.End, r.Prot})
+			r.Start = end
+			s.Reserved = append(s.Reserved, r)
 		}
 	}
 }
 func (s *Space) Reserve(addr, n uint64) bool {
+	return s.reserve(addr, n, Reservation{})
+}
+
+func (s *Space) MapNoReserve(addr, n uint64, prot uint8) bool {
+	return s.reserve(addr, n, Reservation{Prot: prot, NoReserve: true})
+}
+
+func (s *Space) NoReserve(a uint64) bool {
+	if p := s.PageAt(a); p != nil {
+		return p.backing == noReserve
+	}
+	r, _ := s.reservation(a)
+	return r.NoReserve
+}
+
+func (s *Space) reserve(addr, n uint64, r Reservation) bool {
 	if n == 0 || addr&Mask != 0 || !Valid(addr, n) {
 		return false
 	}
 	s.Unmap(addr, n)
-	s.Reserved = append(s.Reserved, Reservation{addr, Up(addr + n), 0})
+	r.Start, r.End = addr, Up(addr+n)
+	s.Reserved = append(s.Reserved, r)
 	return true
 }
 
@@ -238,29 +263,29 @@ func (s *Space) Stack(addr, n uint64) bool {
 	if n == 0 || addr&Mask != 0 || !s.Free(addr, n) || s.CommittedPages()+Up(n)/PageSize > s.MaxPages {
 		return false
 	}
-	s.Reserved = append(s.Reserved, Reservation{addr, Up(addr + n), Read | Write})
+	s.Reserved = append(s.Reserved, Reservation{Start: addr, End: Up(addr + n), Prot: Read | Write})
 	return true
 }
 
 // CommittedPages includes private stack pages that have not yet faulted in.
-// PROT_NONE reservations consume address space only.
+// PROT_NONE and MAP_NORESERVE reservations consume address space only.
 func (s *Space) CommittedPages() uint64 {
 	count := uint64(len(s.Pages)) + s.staticPages
 	for _, r := range s.Reserved {
-		if r.Prot != 0 {
+		if r.Committed() {
 			count += (r.End - r.Start) / PageSize
 		}
 	}
 	return count
 }
 
-func (s *Space) reservation(a uint64) (uint8, bool) {
+func (s *Space) reservation(a uint64) (Reservation, bool) {
 	for _, r := range s.Reserved {
 		if r.Start <= a && a < r.End {
-			return r.Prot, true
+			return r, true
 		}
 	}
-	return 0, false
+	return Reservation{}, false
 }
 
 // Mapping returns permissions and sharing without faulting a page in.
@@ -268,12 +293,21 @@ func (s *Space) Mapping(a uint64) (prot uint8, shared, ok bool) {
 	if p := s.PageAt(a); p != nil {
 		return p.Prot, p.Shared, true
 	}
-	prot, _ = s.reservation(a)
-	return prot, false, prot != 0
+	r, _ := s.reservation(a)
+	return r.Prot, false, r.Prot != 0 || r.NoReserve
+}
+
+// MapAnonymousPage preserves the original charging policy on fault and restore.
+func (s *Space) MapAnonymousPage(a uint64, prot uint8, unreserved bool) bool {
+	kind := anonymous
+	if unreserved {
+		kind = noReserve
+	}
+	return s.mapPages(a, PageSize, prot, false, kind, nil)
 }
 
 func (s *Space) faultPage(a uint64) *Page {
-	if prot, _ := s.reservation(a); prot != 0 && s.MapAnonymous(a, PageSize, prot) {
+	if r, _ := s.reservation(a); r.Prot != 0 && s.MapAnonymousPage(a, r.Prot, r.NoReserve) {
 		return s.Pages[a]
 	}
 	return nil
@@ -320,7 +354,9 @@ func (s *Space) mapPages(addr, n uint64, prot uint8, shared bool, kind backing, 
 	}
 	if used := s.CommittedPages(); used+count > s.MaxPages {
 		for a := addr; a < addr+n; a += PageSize {
-			if _, _, ok := s.Mapping(a); ok {
+			if s.Pages[a] != nil {
+				count--
+			} else if r, _ := s.reservation(a); r.Committed() {
 				count--
 			}
 		}
@@ -377,6 +413,20 @@ func (s *Space) Discard(addr, n uint64) bool {
 	}
 	drop := func(a uint64, p *Page) {
 		remaining -= PageSize
+		if p.backing == noReserve {
+			s.changed(p.Prot)
+			delete(s.Pages, a)
+			p.recycle()
+			if n := len(s.Reserved); n > 0 {
+				last := &s.Reserved[n-1]
+				if last.NoReserve && last.End == a && last.Prot == p.Prot {
+					last.End += PageSize
+					return
+				}
+			}
+			s.Reserved = append(s.Reserved, Reservation{Start: a, End: a + PageSize, Prot: p.Prot, NoReserve: true})
+			return
+		}
 		if !p.Anonymous() || p.Data == nil {
 			return
 		}
@@ -450,7 +500,19 @@ func (s *Space) ClearPolicy(addr, n uint64) {
 func (s *Space) Move(src, n, dst uint64) {
 	s.splitImage(src, n)
 	s.ClearPolicy(dst, n)
-	for off := uint64(0); off < n; off += PageSize {
+	target, _ := s.reservation(dst)
+	if target.NoReserve {
+		// Replace the destination reservation with only the untouched source
+		// fragments. Resident pages move separately and must not overlap them.
+		s.release(dst, dst+n)
+		for _, r := range s.Reserved {
+			if lo, hi := max(src, r.Start), min(src+n, r.End); lo < hi {
+				r.Start, r.End = dst+(lo-src), dst+(hi-src)
+				s.Reserved = append(s.Reserved, r)
+			}
+		}
+	}
+	move := func(off uint64) {
 		s.removeSpecial(dst + off)
 		if m, ok := s.secrets[src+off]; ok {
 			s.secrets[dst+off] = m
@@ -473,6 +535,19 @@ func (s *Space) Move(src, n, dst uint64) {
 			delete(s.Pages, src+off)
 		}
 	}
+	// Without per-address policies, only resident pages need attention.
+	if target.NoReserve && n/PageSize > uint64(len(s.Pages)) &&
+		len(s.Locked) == 0 && len(s.NUMA) == 0 {
+		for a := range s.Pages {
+			if a >= src && a < src+n {
+				move(a - src)
+			}
+		}
+		return
+	}
+	for off := uint64(0); off < n; off += PageSize {
+		move(off)
+	}
 }
 
 func (s *Space) Protect(addr, n uint64, prot uint8) bool {
@@ -489,16 +564,26 @@ func (s *Space) Protect(addr, n uint64, prot uint8) bool {
 		if !ok {
 			return false
 		}
-		if old == 0 {
-			pages++
+		end := min(old.End, Up(addr+n))
+		if !old.NoReserve && old.Prot == 0 {
+			pages += (end - a) / PageSize
 			if pages > s.MaxPages {
 				return false
 			}
 		}
+		a = end - PageSize
 	}
 	for a := addr; a < addr+n; a += PageSize {
 		p := s.Pages[a]
 		if p == nil {
+			if r, _ := s.reservation(a); r.NoReserve {
+				end := min(r.End, Up(addr+n))
+				s.release(a, end)
+				r.Start, r.End, r.Prot = a, end, prot
+				s.Reserved = append(s.Reserved, r)
+				a = end - PageSize
+				continue
+			}
 			if !s.MapAnonymous(a, PageSize, prot) {
 				return false
 			}
@@ -606,7 +691,7 @@ func (s *Space) detach(addr uint64, p *Page) *Page {
 	}
 	q := &Page{Data: data, Prot: p.Prot, Dirty: p.Dirty}
 	if p.Anonymous() {
-		q.backing = anonymous
+		q.backing = p.backing
 	}
 	s.Pages[Down(addr)] = q
 	return q
