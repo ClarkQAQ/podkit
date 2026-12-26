@@ -24,11 +24,18 @@ type ioRing struct {
 }
 
 const (
-	ringNoArray      = 1 << 16
-	ringDisabled     = 1 << 6
-	ringSingleIssuer = 1 << 12
-	ringDeferTaskRun = 1 << 13
-	ringArrayOffset  = 64
+	ringNoArray       = 1 << 16
+	ringDisabled      = 1 << 6
+	ringSingleIssuer  = 1 << 12
+	ringDeferTaskRun  = 1 << 13
+	ringArrayOffset   = 64
+	ringOpcodes       = 65
+	ringRegisterLast  = 38
+	ringRegisterQuery = 35
+	ringFeatures      = 1 | 8 | 64 | 256
+	ringSetupFlags    = 8 | 16 | ringDisabled | 128 | 256 | ringSingleIssuer | ringDeferTaskRun | ringNoArray
+	ringEnterFlags    = 1 | 2 | 4 | 8 | 32
+	ringSQEFlags      = 1 | 16
 )
 
 func (t *task) setupRing(entries, ptr uint64) int64 {
@@ -37,7 +44,7 @@ func (t *task) setupRing(entries, ptr uint64) int64 {
 		return -14
 	}
 	flags := le.Uint32(p[8:])
-	if entries == 0 || flags & ^uint32(8|16|ringDisabled|128|256|4096|8192|ringNoArray) != 0 || le.Uint64(p[28:]) != 0 || le.Uint32(p[36:]) != 0 {
+	if entries == 0 || flags & ^uint32(ringSetupFlags) != 0 || le.Uint64(p[28:]) != 0 || le.Uint32(p[36:]) != 0 {
 		return -22
 	}
 	if entries > 32768 && flags&16 == 0 {
@@ -89,7 +96,7 @@ func (t *task) setupRing(entries, ptr uint64) int64 {
 	le.PutUint32(p[:], sq)
 	le.PutUint32(p[4:], cq)
 	le.PutUint32(p[8:], flags)
-	le.PutUint32(p[20:], 1|8|64|256) // SINGLE_MMAP, RW_CUR_POS, POLL_32BITS, EXT_ARG
+	le.PutUint32(p[20:], ringFeatures) // SINGLE_MMAP, RW_CUR_POS, POLL_32BITS, EXT_ARG
 	for i, v := range []uint32{0, 4, 8, 12, 16, 20, ringArrayOffset} {
 		le.PutUint32(p[40+4*i:], v)
 	}
@@ -245,7 +252,7 @@ func (t *task) submitRing(f *file, b []byte) (int64, bool) {
 	op, flags := b[0], b[1]
 	fd := int(int32(le.Uint32(b[4:])))
 	req := asyncRequest{Op: op, Owner: t.ID, Offset: le.Uint64(b[8:]), Addr: le.Uint64(b[16:]), Size: uint64(le.Uint32(b[24:])), Flags: le.Uint32(b[28:]), Data: le.Uint64(b[32:])}
-	if !ringOpSupported(op) || flags & ^byte(1|16) != 0 {
+	if !ringOpSupported(op) || flags & ^byte(ringSQEFlags) != 0 {
 		return -95, true
 	}
 	switch op {
@@ -332,7 +339,7 @@ func (t *task) enterRing(f *file, submit, minComplete, flags, arg, size uint64) 
 	if r.Issuer != 0 && r.Issuer != t.ID {
 		return -17
 	}
-	if flags & ^uint64(1|2|4|8|32) != 0 {
+	if flags & ^uint64(ringEnterFlags) != 0 {
 		return -22
 	}
 	var timespec uint64
@@ -518,9 +525,9 @@ func (t *task) registerRing(f *file, op, arg, count uint64) int64 {
 		}
 		r.Event.drop()
 	case 8: // REGISTER_PROBE
-		n := min(count, 58)
+		n := min(count, ringOpcodes)
 		data := make([]byte, 16+n*8)
-		data[0], data[1] = 57, byte(n)
+		data[0], data[1] = ringOpcodes-1, byte(n)
 		for i := range n {
 			data[16+8*i] = byte(i)
 			if ringOpSupported(byte(i)) {
@@ -528,6 +535,8 @@ func (t *task) registerRing(f *file, op, arg, count uint64) int64 {
 			}
 		}
 		return t.copyout(arg, data)
+	case ringRegisterQuery:
+		return t.queryRing(arg, uint32(count))
 	case 12: // ENABLE_RINGS
 		if r.Flags&ringDisabled == 0 {
 			return -77
@@ -538,6 +547,78 @@ func (t *task) registerRing(f *file, op, arg, count uint64) int64 {
 		}
 	default:
 		return -95
+	}
+	return 0
+}
+
+func (t *task) registerWithoutRing(op uint32, ptr uint64, count uint32) int64 {
+	switch op {
+	case ringRegisterQuery:
+		return t.queryRing(ptr, count)
+	case 11, 31, 37: // Task restrictions, MSG_RING and BPF registration.
+		return -95
+	default:
+		return -22
+	}
+}
+
+// Query entries form a user-provided linked list. Structural faults stop
+// the syscall, whereas an unsupported query only fails its own entry.
+func (t *task) queryRing(ptr uint64, count uint32) int64 {
+	if count != 0 {
+		return -22
+	}
+	for i := 0; ptr != 0; i++ {
+		var hdr [40]byte
+		if !t.Read(ptr, hdr[:]) {
+			return -14
+		}
+		addr, op, size := le.Uint64(hdr[8:]), le.Uint32(hdr[16:]), le.Uint32(hdr[20:])
+		if size > memory.PageSize {
+			return -7
+		}
+		buf := make([]byte, size)
+		var result int32
+		var written uint32
+		switch {
+		case op >= 4:
+			result = -95
+		case size == 0 || le.Uint64(hdr[24:])|le.Uint64(hdr[32:]) != 0:
+			result = -22
+		default:
+			var data [48]byte
+			if !t.Read(addr, data[:min(size, 48)]) {
+				return -14
+			}
+			clear(data[:])
+			switch op {
+			case 0: // The ABI opcode range includes holes. REGISTER_PROBE reports supported requests.
+				le.PutUint32(data[:], ringOpcodes)
+				le.PutUint32(data[4:], ringRegisterLast)
+				le.PutUint64(data[8:], ringFeatures)
+				le.PutUint64(data[16:], ringSetupFlags)
+				le.PutUint64(data[24:], ringEnterFlags)
+				le.PutUint64(data[32:], ringSQEFlags)
+				le.PutUint32(data[40:], 4)
+				written = 48
+			case 2:
+				le.PutUint64(data[:], ringArrayOffset)
+				le.PutUint64(data[8:], 64)
+				written = 16
+			default: // No zero-copy receive queues.
+				result = -95
+			}
+			copy(buf, data[:written])
+		}
+		le.PutUint32(hdr[20:], min(size, written))
+		le.PutUint32(hdr[24:], uint32(result))
+		if size > 0 && !t.Write(addr, buf) || !t.Write(ptr, hdr[:]) {
+			return -14
+		}
+		ptr = le.Uint64(hdr[:])
+		if i == 999 {
+			return -34
+		}
 	}
 	return 0
 }

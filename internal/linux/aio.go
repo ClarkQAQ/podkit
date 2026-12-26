@@ -115,21 +115,34 @@ func (t *task) runAsync(r *asyncRequest) (int64, bool) {
 }
 
 type aioContext struct {
-	Entries uint32
-	Pending []asyncRequest
+	Entries, Requested uint32
+	Pending            []asyncRequest
 }
 
 func (t *task) setupAIO(count, ptr uint64) int64 {
-	if count == 0 || count > 65536 {
+	var value [8]byte
+	if !t.Read(ptr, value[:]) {
+		return -14
+	}
+	requested := uint32(count)
+	// ioctx_alloc doubles capacity for per-CPU credits before checking the limit.
+	entries := 2 * max(requested, uint32(t.CPUs)*4)
+	if requested == 0 || le.Uint64(value[:]) != 0 || entries > 0x10000000/32 {
 		return -22
+	}
+	total := uint64(requested)
+	for _, contexts := range t.aio {
+		for _, ctx := range contexts {
+			total += uint64(ctx.Requested)
+		}
+	}
+	if total > 65536 {
+		return -11
 	}
 	if !t.writable(ptr, 8) {
 		return -14
 	}
-	if t.Uint64(ptr) != 0 {
-		return -22
-	}
-	size := memory.Up(32 + (count+1)*32)
+	size := memory.Up(32 + uint64(entries+2)*32)
 	base := t.Alloc(size)
 	if base == 0 || !t.Map(base, size, 3, true) {
 		return -12
@@ -141,7 +154,7 @@ func (t *task) setupAIO(count, ptr uint64) int64 {
 		t.aio[t.Space] = make(map[uint64]*aioContext)
 	}
 	nr := uint32((size - 32) / 32)
-	t.aio[t.Space][base] = &aioContext{Entries: nr}
+	t.aio[t.Space][base] = &aioContext{Entries: nr, Requested: requested}
 	// libaio also reads the completion ring directly from this mapping.
 	t.words(base, uint64(nr)<<32|uint64(uint32(base>>12)), 0, 1<<32|0xa10a10a1, 32<<32)
 	return t.words(ptr, base)
@@ -248,6 +261,15 @@ func (t *task) aioCall(num, base, b, c, d, e, g uint64) int64 {
 	if num == 0 {
 		return t.setupAIO(base, b)
 	}
+	if num == 3 {
+		var key [4]byte
+		if b+8 < b || !t.Read(b+8, key[:]) {
+			return -14
+		}
+		if le.Uint32(key[:]) != 0 {
+			return -22
+		}
+	}
 	ctx := t.aio[t.Space][base]
 	if ctx == nil {
 		return -22
@@ -287,7 +309,11 @@ func (t *task) aioCall(num, base, b, c, d, e, g uint64) int64 {
 	case 3: // io_cancel reports completion through the normal event queue.
 		for i, r := range ctx.Pending {
 			if r.Object == b {
-				ctx.complete(t, base, &r, -125)
+				result := int64(-125)
+				if r.Op == opPoll {
+					result = 0 // A cancelled IOCB_CMD_POLL completes with an empty readiness mask.
+				}
+				ctx.complete(t, base, &r, result)
 				ctx.Pending = slices.Delete(ctx.Pending, i, i+1)
 				return -115
 			}

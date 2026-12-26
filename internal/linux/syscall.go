@@ -626,6 +626,15 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 425:
 		return t.setupRing(a, b)
 	case 426, 427:
+		if num == 427 {
+			op := uint32(b) &^ (1 << 31)
+			if op >= ringRegisterLast {
+				return -22
+			}
+			if int32(a) == -1 {
+				return t.registerWithoutRing(op, c, uint32(d))
+			}
+		}
 		if f == nil {
 			return -9
 		}

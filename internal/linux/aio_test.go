@@ -7,10 +7,15 @@ import (
 
 func TestLinuxAIO(t *testing.T) {
 	p := notificationTask(t)
+	p.CPUs = 1
+	checkCall(t, p, -14, 0, 0, 0)
+	checkCall(t, p, -11, 0, 65537, 0x1000)
+	checkCall(t, p, -22, 0, 1<<23, 0x1000)
 	checkCall(t, p, -22, 0, 0, 0x1000)
-	checkCall(t, p, 0, 0, 8, 0x1000)
+	checkCall(t, p, 0, 0, 64, 0x1000)
+	checkCall(t, p, -11, 0, 65536, 0x1008)
 	base := p.Uint64(0x1000)
-	if uint32(p.Uint64(base+16)) != 0xa10a10a1 {
+	if p.Uint64(base)>>32 != 255 || uint32(p.Uint64(base+16)) != 0xa10a10a1 {
 		t.Fatal("missing AIO ring header")
 	}
 	if p.open("/tmp/aio", 0x42, 0600) != 0 {
@@ -38,9 +43,13 @@ func TestLinuxAIO(t *testing.T) {
 	p.words(0x1200, 14, 0, 1<<32|5, 1, 0, 0, 0, 0)
 	checkCall(t, p, 1, 2, base, 1, 0x1100)
 	checkBlocked(t, p, 4, base, 1, 1, 0x1400)
+	checkCall(t, p, -14, 3, base, 0, 0)
+	p.Put32(0x1208, 1)
+	checkCall(t, p, -22, 3, base, 0x1200, 0)
+	p.Put32(0x1208, 0)
 	checkCall(t, p, -115, 3, base, 0x1200, 0x1400)
 	checkCall(t, p, 1, 4, base, 1, 1, 0x1400)
-	if int64(p.Uint64(0x1410)) != -125 {
+	if p.Uint64(0x1400) != 14 || p.Uint64(0x1410) != 0 {
 		t.Fatal("lost cancellation")
 	}
 	checkCall(t, p, 0, 1, base)
@@ -105,6 +114,7 @@ func TestUringIO(t *testing.T) {
 
 func TestAsyncSnapshot(t *testing.T) {
 	p := notificationTask(t)
+	p.CPUs = 1
 	cq := testRing(t, p)
 	checkCall(t, p, 1, 19, 0, nonblock)
 	checkCall(t, p, 0, 0, 2, 0x1200)
@@ -134,5 +144,29 @@ func TestAsyncSnapshot(t *testing.T) {
 	q.advanceIO()
 	if q.Uint64(cq+16) != 124 || int32(q.Uint64(cq+24)) != -62 {
 		t.Fatal("timer did not fire after restore")
+	}
+}
+
+func TestRingQuery(t *testing.T) {
+	p := notificationTask(t)
+	const fd = ^uint64(0)
+	checkCall(t, p, -22, 427, fd, ringRegisterQuery, 0, 1)
+	checkCall(t, p, 0, 427, fd, ringRegisterQuery, 0, 0)
+	checkCall(t, p, -14, 427, fd, ringRegisterQuery, 0x8000, 0)
+	p.words(0x1000, 0x1100, 0x1200, 64<<32, 0, 0)
+	p.words(0x1100, 0, 0x1300, 8<<32|99, 0, 0)
+	p.Put64(0x1230, 1)
+	p.Put64(0x1300, 1)
+	checkCall(t, p, 0, 427, fd, ringRegisterQuery, 0x1000, 0)
+	if p.Uint64(0x1010)>>32 != 48 || p.Uint64(0x1200) != 38<<32|65 || p.Uint64(0x1230) != 0 {
+		t.Fatal("query did not truncate and zero-extend opcode information")
+	}
+	if int32(p.Uint64(0x1118)) != -95 || p.Uint64(0x1110)>>32 != 0 || p.Uint64(0x1300) != 0 {
+		t.Fatal("invalid query result was not reported in the second header")
+	}
+	p.words(0x1000, 0, 0x1200, 8<<32, 0, 0)
+	checkCall(t, p, 0, 427, fd, ringRegisterQuery, 0x1000, 0)
+	if p.Uint64(0x1010)>>32 != 8 {
+		t.Fatal("small query buffer returned a full size")
 	}
 }
