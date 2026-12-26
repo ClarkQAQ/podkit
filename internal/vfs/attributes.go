@@ -35,13 +35,17 @@ func (n *Node) CachePages(off, length uint64) (uint64, uint64, error) {
 	if n.host != nil {
 		return 0, 0, syscall.ENOTSUP
 	}
-	i := n.inode
+	cached, dirty := n.inode.cachePages(off, length, n.fs.dirty && n.fs.disk.path != "")
+	return cached, dirty, nil
+}
+
+func (i *inode) cachePages(off, length uint64, trackDirty bool) (uint64, uint64) {
 	end := uint64(i.Size)
 	if length != 0 && off+length >= off {
 		end = min(end, off+length)
 	}
 	if off >= end {
-		return 0, 0, nil
+		return 0, 0
 	}
 	first, last := off/pageSize, (end-1)/pageSize
 	archive := (uint64(len(i.data)) + pageSize - 1) / pageSize
@@ -57,11 +61,11 @@ func (n *Node) CachePages(off, length uint64) (uint64, uint64, error) {
 		if page >= archive {
 			cached++
 		}
-		if n.fs.dirty && n.fs.disk.path != "" {
+		if trackDirty {
 			dirty++
 		}
 	}
-	return cached, dirty, nil
+	return cached, dirty
 }
 
 func (f *FS) PathByInode(ino uint64, m GuestMount, root string) string {

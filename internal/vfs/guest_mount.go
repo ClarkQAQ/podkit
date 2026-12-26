@@ -166,6 +166,28 @@ func (f *FS) tempUsage(base string) int64 {
 	return used
 }
 
+// RootBlocks counts each regular file once, excluding separate tmpfs volumes.
+func (f *FS) RootBlocks() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var blocks uint64
+	seen := make(map[*inode]bool)
+	for name, n := range f.files {
+		if n.Mode&TypeMask != Regular || strings.HasPrefix(name, tempRoot) || strings.HasPrefix(name, "/dev/shm/") {
+			continue
+		}
+		if n.Nlink > 1 {
+			if seen[n] {
+				continue
+			}
+			seen[n] = true
+		}
+		allocated, _ := n.cachePages(0, 0, false)
+		blocks += allocated
+	}
+	return blocks
+}
+
 func (f *FS) GuestUsage(m GuestMount) int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -42,7 +42,8 @@ CPU affinity restricts which slots can run a task.
 `--memory` sets a page budget for each guest address space. Private anonymous
 `MAP_NORESERVE` mappings count against the budget as pages are accessed.
 The host process also uses memory for the filesystem, generated code and Go
-runtime.
+runtime. For disk space checks, `statfs` reports a virtual 64 GiB root volume
+and deducts allocated file blocks. This value reserves no host storage.
 
 Processes reuse translations by guest page address, contents and entry
 point. Each execution slot keeps its own memory translations. For amd64

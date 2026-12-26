@@ -103,6 +103,40 @@ func TestPivotGuest(t *testing.T) {
 	}
 }
 
+func TestRootfsFreeSpace(t *testing.T) {
+	p := notificationTask(t)
+	p.Write(0x1000, []byte("/\x00"))
+	checkCall(t, p, 0, 43, 0x1000, 0x1100)
+	free := p.Uint64(0x1118)
+	if free <= p.MaxPages {
+		t.Fatalf("rootfs free space limited by process memory: %d blocks", free)
+	}
+	if !p.Map(0x6000, 4096, 3, false) {
+		t.Fatal("map")
+	}
+	if err := p.fs().WriteFile("/tmp/data", make([]byte, 4097), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.fs().Link("/tmp/data", "/tmp/alias"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := p.fs().Open("/tmp/data", 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if err := n.Truncate(64 << 30); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.fs().WriteFile("/dev/shm/data", []byte("shared"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkCall(t, p, 0, 43, 0x1000, 0x1100)
+	if got := p.Uint64(0x1120); got != free-2 {
+		t.Fatalf("available blocks = %d, want %d", got, free-2)
+	}
+}
+
 func TestRecursiveBindAndRemount(t *testing.T) {
 	p := notificationTask(t)
 	for i, s := range []string{"tmpfs", "/tmp/src", "/tmp/dst", "/tmp/src/nested", "size=8k", "/tmp/dst/nested", "size=4k", "/tmp/moved"} {
