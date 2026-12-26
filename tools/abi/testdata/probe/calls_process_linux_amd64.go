@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -12,7 +13,44 @@ import (
 
 func vforkExit() int64
 
+//go:nosplit
+func limitedFork(vfork bool, limit uint64) (uintptr, syscall.Errno) {
+	pid, _, err := syscall.RawSyscall(unix.SYS_FORK, 0, 0, 0)
+	if pid != 0 || err != 0 {
+		return pid, err
+	}
+	rlim := [2]uint64{limit, limit}
+	_, _, err = syscall.RawSyscall6(unix.SYS_PRLIMIT64, 0, unix.RLIMIT_NPROC, uintptr(unsafe.Pointer(&rlim)), 0, 0, 0)
+	if err == 0 {
+		_, _, err = syscall.RawSyscall(unix.SYS_SETUID, 65534, 0, 0)
+	}
+	if err != 0 {
+		syscall.RawSyscall(unix.SYS_EXIT, 250, 0, 0)
+	}
+	if vfork {
+		if ret := vforkExit(); ret < 0 {
+			err = syscall.Errno(-ret)
+		}
+	} else {
+		pid, _, err = syscall.RawSyscall(unix.SYS_FORK, 0, 0, 0)
+		if pid == 0 {
+			syscall.RawSyscall(unix.SYS_EXIT, 0, 0, 0)
+		}
+	}
+	syscall.RawSyscall(unix.SYS_EXIT, uintptr(err), 0, 0)
+	for {
+	}
+}
+
 func init() {
+	registerMountSuite(func(c checks, _ string) {
+		for _, name := range []string{"fork", "vfork"} {
+			for i, label := range []string{"error.zero_limit", "edge.one_limit"} {
+				pid, e := limitedFork(name == "vfork", uint64(i))
+				c.childResult(name+"."+label, pid, e, false)
+			}
+		}
+	})
 	registerSuite(func(c checks, _ string) {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()

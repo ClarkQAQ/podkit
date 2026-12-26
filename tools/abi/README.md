@@ -28,6 +28,21 @@ The runner boots each kernel with two CPUs and no network devices. A temporary i
 
 Match the BPF policy on both sides. A reference with `kernel.unprivileged_bpf_disabled=2` pairs with `-unprivileged-bpf-disabled 2` during guest collection. To exercise map operations with the guest's usual policy, use a fresh reference directory and pass `-append 'sysctl.kernel.unprivileged_bpf_disabled=0'` when booting the disposable reference kernels. Inspect `context.unprivileged_bpf_disabled` in both reports.
 
+### Include privileged paths
+
+Pass `-mount-profile` during guest collection and during the reference boot. The same probe also runs in a fresh PodKit guest and in a separate session and mount namespace under the reference kernel. Both runners verify the effective capabilities and merge the additional observations into the ordinary report.
+
+```sh
+d=/tmp/podkit-abi/privileged
+go run ./tools/abi -mount-profile -out "$d/jit" -timeout 2m
+go run ./tools/abi -mount-profile -interpreter -out "$d/interpreter" -timeout 3m
+go run ./tools/abi -mount-profile -out "$d/jit" -compare "$d/linux" \
+  -kernel-dir "$KERNELS" -append 'sysctl.kernel.unprivileged_bpf_disabled=0' -timeout 2m
+go run ./tools/abi -out "$d/interpreter" -compare "$d/linux"
+```
+
+This profile exercises tmpfs mounts, quotas, `pivot_root`, credentials, accounting, clock changes, Ctrl-Alt-Delete settings and unloading empty kexec slots. Changes apply only inside the disposable kernels. The profile checks invalid module and swap requests. It never installs a module, loads a kernel image or activates swap. Running the ELF directly uses the ordinary profile.
+
 ### Run directly on Linux
 
 Copy each probe unchanged to a native Linux 7.3.0 machine with the matching CPU architecture. Run it by path with no arguments. It needs a readable copy of its executable and a writable temporary directory. Use a normal procfs mount and record the reference machine's kernel, identity, CPU affinity and filesystem configuration with the results.
@@ -70,6 +85,7 @@ The following checks also run in the same ELF on the guest and the native refere
 | Group | Observations |
 | --- | --- |
 | `release.*`, `restart.*`, `signal.*` | Observe a ptrace exit stop before and after `process_mrelease`, restart an interrupted sleep and check signal delivery and mask restoration. |
+| `mounts.*`, `credential.*` | Check mount contexts and namespace transitions, filesystem identity changes and restoration. |
 | `elf.*`, `rseq.*`, `thread.*` | Compare ELF auxiliary vectors, legacy and extended rseq registration, futex timeouts, NUMA words, vector validation and robust unlocks. |
 | `rename.*`, `mount.*`, `namespace.*`, `xattr.*` | Check file exchanges, whiteouts, mount and namespace enumeration, and descriptor-relative attribute operations. |
 | `advice.*`, `mapping.*`, `io_uring.*` | Compare fork inheritance, guard pages, mapping moves, seals and protections, NUMA policy, ring creation, registration and chained queries. |

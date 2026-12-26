@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -17,19 +19,29 @@ func must(err error) {
 }
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "run" {
-		// Match PodKit's root identity without effective capabilities.
-		// Keep PID 1 privileged so it can power down after the probe.
+	if len(os.Args) == 2 && (os.Args[1] == "run" || os.Args[1] == "mount-profile") {
+		// Keep PID 1 privileged so it can power down after the probes.
+		args := []string{"/probe"}
+		var keep uint64
+		if os.Args[1] == "mount-profile" {
+			mask, err := strconv.ParseUint(os.Getenv("PODKIT_ABI_MOUNT_CAPS"), 10, 64)
+			must(err)
+			keep = mask
+			args = append(args, "mount-profile")
+		}
 		runtime.LockOSThread()
 		must(unix.Setgroups([]int{0}))
 		for cap := uintptr(0); ; cap++ {
+			if keep&(uint64(1)<<cap) != 0 {
+				continue
+			}
 			err := unix.Prctl(unix.PR_CAPBSET_DROP, cap, 0, 0, 0)
 			if err == unix.EINVAL {
 				break
 			}
 			must(err)
 		}
-		must(unix.Exec("/probe", []string{"/probe"}, []string{"HOME=/", "TMPDIR=/tmp"}))
+		must(unix.Exec("/probe", args, []string{"HOME=/", "TMPDIR=/tmp"}))
 		return
 	}
 	defer unix.Reboot(unix.LINUX_REBOOT_CMD_POWER_OFF)
@@ -41,9 +53,18 @@ func main() {
 			fmt.Printf("%s %s", path, data)
 		}
 	}
-	cmd := exec.Command("/init", "run")
-	cmd.Stderr = os.Stderr
-	out, err := cmd.Output()
-	must(err)
-	fmt.Printf("\nPODKIT-START\n%s\nPODKIT-END\n", out)
+	probe := func(mode, marker string) {
+		cmd := exec.Command("/init", mode)
+		if mode == "mount-profile" {
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Cloneflags: unix.CLONE_NEWNS}
+		}
+		cmd.Stderr = os.Stderr
+		out, err := cmd.Output()
+		must(err)
+		fmt.Printf("\n%s-START\n%s\n%s-END\n", marker, out, marker)
+	}
+	probe("run", "PODKIT")
+	if os.Getenv("PODKIT_ABI_MOUNT_CAPS") != "" {
+		probe("mount-profile", "PODKIT-MOUNTS")
+	}
 }

@@ -54,6 +54,9 @@ func (o options) qemu(ctx context.Context, arch, image string) *exec.Cmd {
 		}
 	}
 	args := "console=" + console + " rdinit=/init panic=-1 random.trust_cpu=on loglevel=4"
+	if o.mountProfile {
+		args += fmt.Sprintf(" PODKIT_ABI_MOUNT_CAPS=%d", mountCaps)
+	}
 	if o.appendArgs != "" {
 		args += " " + o.appendArgs
 	}
@@ -64,13 +67,21 @@ func (o options) qemu(ctx context.Context, arch, image string) *exec.Cmd {
 }
 
 func linuxReport(log, probe []byte, arch string) (report.Report, error) {
-	log = bytes.ReplaceAll(log, []byte("\r\n"), []byte("\n"))
-	_, data, start := bytes.Cut(log, []byte("\nPODKIT-START\n"))
-	data, _, end := bytes.Cut(data, []byte("\nPODKIT-END\n"))
-	if !start || !end {
-		return report.Report{}, errors.New("incomplete Linux probe output")
+	data, err := probeOutput(log, "PODKIT")
+	if err != nil {
+		return report.Report{}, err
 	}
 	return decodeProbe(data, probe, "linux", "linux/"+arch)
+}
+
+func probeOutput(log []byte, marker string) ([]byte, error) {
+	log = bytes.ReplaceAll(log, []byte("\r\n"), []byte("\n"))
+	_, data, start := bytes.Cut(log, []byte("\n"+marker+"-START\n"))
+	data, _, end := bytes.Cut(data, []byte("\n"+marker+"-END\n"))
+	if !start || !end {
+		return nil, fmt.Errorf("incomplete Linux probe output for %s", marker)
+	}
+	return data, nil
 }
 
 func (o options) bootLinux(ctx context.Context, arch string) error {
@@ -110,6 +121,15 @@ func (o options) bootLinux(ctx context.Context, arch string) error {
 	r, err := linuxReport(data, probe, arch)
 	if err != nil {
 		return fmt.Errorf("%s: %w", logPath, err)
+	}
+	if o.mountProfile {
+		extra, err := probeOutput(data, "PODKIT-MOUNTS")
+		if err != nil {
+			return fmt.Errorf("%s: %w", logPath, err)
+		}
+		if err := mergeMountChecks(r, extra); err != nil {
+			return fmt.Errorf("%s: %w", logPath, err)
+		}
 	}
 	return writeJSON(filepath.Join(o.reference, arch+".json"), r)
 }

@@ -19,12 +19,16 @@ import (
 	"github.com/ClarkQAQ/podkit/tools/abi/internal/report"
 )
 
+// CAP_DAC_READ_SEARCH, CAP_SETGID, CAP_SETUID, CAP_SYS_MODULE, CAP_SYS_CHROOT, CAP_SYS_PACCT,
+// CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_NICE, CAP_SYS_TIME, CAP_SYS_TTY_CONFIG and CAP_SYSLOG.
+const mountCaps uint64 = 1<<2 | 1<<6 | 1<<7 | 1<<16 | 1<<18 | 1<<20 | 1<<21 | 1<<22 | 1<<23 | 1<<25 | 1<<26 | 1<<34
+
 type options struct {
-	out, reference, arch  string
-	kernelDir, appendArgs string
-	interpret             bool
-	bpfDisabled           uint
-	timeout               time.Duration
+	out, reference, arch    string
+	kernelDir, appendArgs   string
+	interpret, mountProfile bool
+	bpfDisabled             uint
+	timeout                 time.Duration
 }
 
 func main() {
@@ -34,6 +38,7 @@ func main() {
 	flag.StringVar(&opts.kernelDir, "kernel-dir", "", "boot arm64/Image or amd64/vmlinuz with QEMU to populate -compare before comparing")
 	flag.StringVar(&opts.appendArgs, "append", "", "additional Linux kernel parameters for -kernel-dir")
 	flag.StringVar(&opts.arch, "arch", "both", "guest architecture (arm64, amd64 or both)")
+	flag.BoolVar(&opts.mountProfile, "mount-profile", false, "run additional privileged checks in a separate disposable guest")
 	flag.BoolVar(&opts.interpret, "interpreter", false, "collect guest observations without JIT")
 	flag.UintVar(&opts.bpfDisabled, "unprivileged-bpf-disabled", 0, "guest collection only: kernel.unprivileged_bpf_disabled (0, 1 or 2)")
 	flag.DurationVar(&opts.timeout, "timeout", time.Minute, "build and execution timeout per architecture")
@@ -133,35 +138,71 @@ func (o options) collect(ctx context.Context, arch string) error {
 }
 
 func (o options) guest(ctx context.Context, arch string, code []byte) (report.Report, error) {
-	var r report.Report
-	fs := vfs.New()
-	if err := fs.WriteFile("/probe", code, 0755); err != nil {
-		return r, err
-	}
-	platform := "linux/" + arch
-	k, err := linux.New(ctx, fs, linux.Options{
-		Platform: platform, CPUs: 2, Interpret: o.interpret, UnprivilegedBPFDisabled: uint8(o.bpfDisabled),
-	})
-	if err != nil {
-		return r, err
-	}
-	defer k.Close()
 	source := "podkit-jit"
 	if o.interpret {
 		source = "podkit-interpreter"
 	}
-	p, err := k.Spawn(ctx, linux.Command{Path: "/probe", Args: []string{source}})
+	stdout, err := o.runGuest(ctx, arch, code, source, 0)
+	if err != nil {
+		return report.Report{}, err
+	}
+	r, err := decodeProbe(stdout, code, source, "linux/"+arch)
+	if err != nil || !o.mountProfile {
+		return r, err
+	}
+	data, err := o.runGuest(ctx, arch, code, "mount-profile", mountCaps)
 	if err != nil {
 		return r, err
+	}
+	return r, mergeMountChecks(r, data)
+}
+
+func mergeMountChecks(r report.Report, data []byte) error {
+	var extra map[string]report.Result
+	if err := json.Unmarshal(data, &extra); err != nil {
+		return err
+	}
+	if extra["context.mounts.effective"].Value != fmt.Sprint(mountCaps) {
+		return errors.New("mount profile did not run with the expected capabilities")
+	}
+	for key, result := range extra {
+		if _, exists := r.Checks[key]; exists {
+			return fmt.Errorf("duplicate mount observation %q", key)
+		}
+		r.Checks[key] = result
+	}
+	return diff.Validate(r)
+}
+
+func (o options) runGuest(ctx context.Context, arch string, code []byte, mode string, caps uint64) ([]byte, error) {
+	fs := vfs.New()
+	if err := fs.WriteFile("/probe", code, 0755); err != nil {
+		return nil, err
+	}
+	if o.mountProfile && mode == "mount-profile" {
+		if err := fs.WriteFile("/.podkit-abi-mounts", []byte(fmt.Sprint(caps)), 0600); err != nil {
+			return nil, err
+		}
+	}
+	k, err := linux.New(ctx, fs, linux.Options{
+		Platform: "linux/" + arch, CPUs: 2, Interpret: o.interpret, UnprivilegedBPFDisabled: uint8(o.bpfDisabled),
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer k.Close()
+	p, err := k.Spawn(ctx, linux.Command{Path: "/probe", Args: []string{mode}, Capabilities: caps})
+	if err != nil {
+		return nil, err
 	}
 	defer p.Close()
 	p.Stdin.Close()
 	status, err := p.Wait()
 	stdout, stderr := p.Output()
 	if err != nil || status != (linux.Exit{}) || len(stderr) != 0 {
-		return r, fmt.Errorf("guest probe exit %+v: %v stderr=%q", status, err, stderr)
+		return nil, fmt.Errorf("guest probe %s exit %+v: %v stderr=%q", mode, status, err, stderr)
 	}
-	return decodeProbe(stdout, code, source, platform)
+	return stdout, nil
 }
 
 func decodeProbe(data, code []byte, source, platform string) (report.Report, error) {

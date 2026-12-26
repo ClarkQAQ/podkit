@@ -253,6 +253,15 @@ func (c checks) epoll() {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "mount-profile" {
+		runtime.LockOSThread()
+		c := make(checks)
+		c.mountProfile()
+		if err := json.NewEncoder(os.Stdout).Encode(c); err != nil {
+			panic(err)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--abi-child" {
 		return
 	}

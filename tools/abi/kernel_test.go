@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLinuxOptions(t *testing.T) {
@@ -101,5 +103,54 @@ func TestLinuxReport(t *testing.T) {
 		if _, err := linuxReport([]byte(invalid), probe, "amd64"); err == nil {
 			t.Fatal("invalid console output accepted")
 		}
+	}
+}
+
+func TestMountProfileCollection(t *testing.T) {
+	opts := options{}
+	for _, enabled := range []bool{false, true} {
+		opts.mountProfile = enabled
+		args := opts.qemu(t.Context(), "amd64", "initrd").Args
+		arg := "PODKIT_ABI_MOUNT_CAPS=" + strconv.FormatUint(mountCaps, 10)
+		if slices.Contains(strings.Fields(args[slices.Index(args, "-append")+1]), arg) != enabled {
+			t.Fatalf("mount profile enabled=%t: %v", enabled, args)
+		}
+	}
+	extra := fmt.Sprintf(`{"context.mounts.effective":{"value":"%d"},"sys.mount.ok.tmpfs":{"errno":0}}`, mountCaps)
+	log := []byte("boot\r\nPODKIT-START\r\n{}\r\nPODKIT-END\r\nPODKIT-MOUNTS-START\r\n" + extra + "\r\nPODKIT-MOUNTS-END\r\n")
+	data, err := probeOutput(log, "PODKIT-MOUNTS")
+	if err != nil || string(data) != extra {
+		t.Fatal(string(data), err)
+	}
+	r := sample("linux")
+	if err := mergeMountChecks(r, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.Checks["sys.mount.ok.tmpfs"]; !ok {
+		t.Fatal("missing privileged mount result")
+	}
+	if err := mergeMountChecks(r, data); err == nil {
+		t.Fatal("duplicate observation accepted")
+	}
+	if err := mergeMountChecks(sample("linux"), []byte(`{"context.mounts.effective":{"value":"0"}}`)); err == nil {
+		t.Fatal("capability mismatch accepted")
+	}
+	if _, err := probeOutput(log[:len(log)-4], "PODKIT-MOUNTS"); err == nil {
+		t.Fatal("truncated mount output accepted")
+	}
+}
+
+func TestStandaloneMountProfileRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	code, err := buildLinux(ctx, "arm64", "probe", filepath.Join(t.TempDir(), "probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise even a fully capable process. A direct invocation lacks the
+	// launcher's private root marker and must stop before any test suite.
+	_, err = (options{}).runGuest(ctx, "arm64", code, "mount-profile", mountCaps)
+	if err == nil || !strings.Contains(err.Error(), "requires an isolated ABI runner") {
+		t.Fatalf("standalone mount profile result: %v", err)
 	}
 }
