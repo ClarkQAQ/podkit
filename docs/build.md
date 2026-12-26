@@ -1,5 +1,7 @@
 # Building and testing PodKit
 
+To build a container image with PodKit, see [Build and Compose](build-compose.md).
+
 Use Go 1.27.3 or later. Run the following commands from the repository root in a POSIX shell.
 
 ```sh

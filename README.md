@@ -36,6 +36,19 @@ The first run pulls Alpine and prints `meow`. Run it again with `--pull never` t
 
 PodKit stores images, containers and networks in `~/.podkit`. To keep them in a project directory, pass [`--home ./state`](docs/cli.md#choose-where-data-lives) before the command.
 
+## Build and run a Compose project
+
+Build a Go API in a Linux container, then run it behind Nginx with Redis on a separate network. The [counter example](examples/compose/README.md) stores visits in a named volume.
+
+```sh
+./podkit build -t counter:dev examples/compose/api
+./podkit compose -p counter -f examples/compose/compose.yaml up -d
+curl --retry 5 --retry-all-errors -fsS http://127.0.0.1:8080/
+./podkit compose -p counter -f examples/compose/compose.yaml down
+```
+
+You can skip the first command. Compose builds a missing local image from its source directory. After editing the source, use [`up -d --build`](docs/build-compose.md) to rebuild and apply the change.
+
 ## Connect two containers
 
 Start Redis in the background and wait for `PONG`. Set a key with `exec`, then read it from a second container. The built-in `podkit` network resolves `db` by name, so the client can reach Redis without a published port.
@@ -130,6 +143,7 @@ PodKit builds for macOS, Linux and Windows on arm64 and amd64. Multi-platform im
 ## Documentation
 
 - [CLI guide](docs/cli.md) — manage containers, publish TCP and UDP ports, and move images between machines.
+- [Build and Compose](docs/build-compose.md) — build images, update services and manage project volumes.
 - [Go SDK](docs/sdk.md) — run processes, connect services, mount files and take snapshots.
 - [Runnable examples](examples/README.md) — explore persistence, networking and offline images.
 - [Build and test](docs/build.md) · [Benchmarks](tools/perf/README.md) · [Third-party notices](docs/third-party.md)

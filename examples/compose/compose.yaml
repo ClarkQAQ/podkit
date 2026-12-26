@@ -1,0 +1,37 @@
+services:
+  web:
+    image: nginx:alpine
+    command: ["nginx", "-g", "daemon off; master_process off;"]
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
+    volumes:
+      - ./web:/etc/nginx/conf.d:ro
+    networks: [frontend]
+    depends_on: [api]
+
+  api:
+    build: ./api
+    image: counter:dev
+    networks: [frontend, backend]
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - counters:/data
+    networks: [backend]
+
+networks:
+  frontend: {}
+  backend: {}
+
+volumes:
+  counters: {}

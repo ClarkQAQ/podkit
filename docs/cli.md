@@ -13,6 +13,7 @@ The examples below use `podkit` on your `PATH`. To install from this checkout, r
 - [Manage containers](#manage-containers)
 - [Connect services](#connect-services)
 - [Manage images](#manage-images)
+- [Build images and run Compose projects](#build-images-and-run-compose-projects)
 - [Choose where data lives](#choose-where-data-lives)
 - [Run from a file](#run-from-a-file)
 - [Use an existing store](#use-an-existing-store)
@@ -191,6 +192,17 @@ podkit --home ./offline import alpine.tar local/alpine:dev
 - `load` keeps the archived tags. Use standard streams to transfer an image directly with `podkit save alpine:3.22 | podkit --home ./offline load`.
 - `import FILE|- [REPOSITORY[:TAG]]` accepts PodKit, Docker save, OCI layout and plain root filesystem tars, including gzip-compressed input. Supply a tag to replace the archived names. For an untagged archive, PodKit uses `local/import` with the first 12 hex digits of the digest as its tag. A plain root filesystem starts with `/bin/sh`. For `load` and `import`, a single-platform archive keeps its architecture. A multi-platform archive or plain filesystem defaults to the host architecture. Use `--platform` to select another architecture.
 
+## Build images and run Compose projects
+
+```sh
+podkit build -t counter:dev examples/compose/api
+podkit compose -p counter -f examples/compose/compose.yaml up -d
+podkit compose -p counter -f examples/compose/compose.yaml ps
+podkit compose -p counter -f examples/compose/compose.yaml down
+```
+
+Use `podkit compose` in the project directory to discover the Compose file automatically. In `ps`, each network matches the IP in the same position. Use `podkit inspect NAME` for a structured list of attachments. See [Build and Compose](build-compose.md) for supported instructions, cache controls, service updates and storage.
+
 ## Choose where data lives
 
 Use `--home DIR` before or after the subcommand, before positional arguments. Use the same home for subsequent commands. The [Go SDK](sdk.md) uses the same layout through `oci.Options.Home`.
@@ -198,6 +210,9 @@ Use `--home DIR` before or after the subcommand, before positional arguments. Us
 | Path under the home directory | Contents |
 | --- | --- |
 | `oci/` | Image archives, configuration, tags and download staging files. |
+| `build/steps/`, `build/mounts/` | Build checkpoints and writable cache mounts. |
+| `compose/<project>/` | Service names, project resources and lifecycle lock. |
+| `volumes/<name>/` | Named volume data, guest ownership and project metadata. |
 | `containers/<name>/` | Image binding, launch settings including the reserved IP, writable disk, lock, extents and background log. |
 | `networks/` | Network subnets and live address leases. |
 

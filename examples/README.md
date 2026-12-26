@@ -1,6 +1,10 @@
-# PodKit SDK examples
+# PodKit examples
 
-Each directory contains a standalone Go program. Run these commands from the repository root with Go 1.27.3 or later.
+The [Compose counter](compose/README.md) builds a Go API from a Dockerfile and connects it to Nginx and Redis with the PodKit CLI.
+
+## SDK examples
+
+Each SDK example is a standalone Go program. Run these commands from the repository root with Go 1.27.3 or later.
 
 ```sh
 export CGO_ENABLED=0

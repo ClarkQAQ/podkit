@@ -36,6 +36,19 @@ CGO_ENABLED=0 go build -o podkit ./cmd/podkit
 
 镜像、容器和网络默认保存在 `~/.podkit`。在子命令前加上 [`--home ./state`](docs/cli.md#choose-where-data-lives)，就能把它们统一放在项目目录下。
 
+## 构建镜像并运行 Compose 项目
+
+在 Linux 容器里编译 Go API，用 Nginx 转发请求，让 Redis 在独立的后端网络里保存访问次数。[计数器示例](examples/compose/README.md)使用命名卷持久化数据。
+
+```sh
+./podkit build -t counter:dev examples/compose/api
+./podkit compose -p counter -f examples/compose/compose.yaml up -d
+curl --retry 5 --retry-all-errors -fsS http://127.0.0.1:8080/
+./podkit compose -p counter -f examples/compose/compose.yaml down
+```
+
+可以跳过第一步。缺少本地镜像时，Compose 会从源码目录构建。修改源码后，用 [`up -d --build`](docs/build-compose.md) 重新构建并应用变更。
+
 ## 让两个容器互通
 
 在后台启动 Redis，等它返回 `PONG` 后，用 `exec` 写入一个键，再从另一个容器读取。内置的 `podkit` 网络可以直接解析容器名 `db`，无需向宿主机发布端口。
@@ -130,6 +143,7 @@ PodKit 可为 macOS、Linux 和 Windows 的 arm64 与 amd64 架构构建。多�
 ## 文档
 
 - [命令行指南](docs/cli.md) — 管理容器、发布 TCP 和 UDP 端口、跨主机迁移镜像。
+- [镜像构建与 Compose](docs/build-compose.md) — 构建镜像、更新服务和管理项目卷。
 - [Go SDK](docs/sdk.md) — 运行进程、连接服务、挂载文件和保存快照。
 - [可运行示例](examples/README.md) — 体验持久化、本地组网和离线镜像。
 - [构建与测试](docs/build.md) · [性能测试](tools/perf/README.md) · [第三方声明](docs/third-party.md)
