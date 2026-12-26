@@ -24,6 +24,13 @@ type Mount struct {
 	HostPath, GuestPath string
 	ReadOnly            bool
 }
+
+// Volume stores named guest data separately from a container's writable layer.
+type Volume struct {
+	Dir, GuestPath   string
+	ReadOnly, NoCopy bool
+}
+
 type Device interface {
 	Register(*device.Bus) error
 	Close() error
@@ -55,6 +62,7 @@ type Config struct {
 	Trace             io.Writer
 	DataFile, DataDir string
 	Mounts            []Mount
+	Volumes           []Volume
 	Network           *network.Config
 	Commands          map[string]hostcmd.Handler
 	// Open takes ownership of Devices on success. Disks remain caller-owned.
@@ -176,6 +184,11 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 	}()
 	if err = fs.PersistPlatform(c.DataFile, c.DataDir, c.Platform); err != nil {
 		return nil, err
+	}
+	for _, vol := range c.Volumes {
+		if err = fs.MountVolume(vol.Dir, vol.GuestPath, vol.ReadOnly, vol.NoCopy); err != nil {
+			return nil, err
+		}
 	}
 	for _, m := range c.Mounts {
 		if err = fs.Mount(m.HostPath, m.GuestPath, m.ReadOnly); err != nil {

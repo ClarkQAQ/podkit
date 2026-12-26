@@ -138,11 +138,11 @@ func (n *Node) Stat() Info {
 	defer n.fs.mu.Unlock()
 	if n.file != nil {
 		if info, err := n.file.Stat(); err == nil {
-			return hostInfo(info, n.file)
+			return n.host.info(info, n.file)
 		}
 	} else if n.host != nil {
 		if i, err := n.host.root.Lstat(n.relative()); err == nil {
-			return hostInfo(i, nil)
+			return n.host.infoAt(n.relative(), i)
 		}
 	}
 	return n.inode.Info
@@ -163,7 +163,7 @@ func (f *FS) node(name string) (*Node, error) {
 		if err != nil {
 			return n, err
 		}
-		n.inode = &inode{Info: hostInfo(info, nil)}
+		n.inode = &inode{Info: n.host.infoAt(n.relative(), info)}
 	} else {
 		n.inode = f.files[name]
 		if n.inode == nil {
@@ -411,8 +411,16 @@ func (c Creator) open(name string, flags int, mode uint32) (*Node, error) {
 			n.alias = path.Join(n.alias, base)
 		}
 	} else if n.host != nil {
+		created := n.inode == nil
 		if err = n.openHost(mode); err != nil {
 			return nil, err
+		}
+		if created && n.host.owners != "" && (uid != 0 || gid != 0) {
+			if err := n.host.setOwner(n.inode.Ino, uid, gid); err != nil {
+				n.file.Close()
+				return nil, err
+			}
+			n.inode.UID, n.inode.GID = uid, gid
 		}
 	} else if n.inode == nil {
 		n.inode = f.insert(n.name, Regular|mode&07777, nil)
@@ -540,7 +548,10 @@ func (c Creator) Mkdir(name string, mode uint32) error {
 		return err
 	}
 	if n.host != nil {
-		return n.host.root.Mkdir(n.relative(), os.FileMode(mode&0777))
+		if err := n.host.root.Mkdir(n.relative(), os.FileMode(mode&0777)); err != nil {
+			return err
+		}
+		return n.host.setOwnerAt(n.relative(), uid, gid)
 	}
 	if err := n.chargeInode(uid, gid, false, c.exempt); err != nil {
 		return err
@@ -717,7 +728,11 @@ func (f *FS) Remove(name string, dir bool) error {
 		return syscall.ENOTDIR
 	}
 	if n.host != nil {
-		return n.host.root.Remove(n.relative())
+		if err := n.host.root.Remove(n.relative()); err != nil {
+			return err
+		}
+		n.host.forget(n.inode)
+		return nil
 	}
 	f.unlink(n)
 	return nil
@@ -781,6 +796,9 @@ func (c Creator) RenameAt2(old, name string, flags uint32) error {
 		}
 		if err = a.host.root.Rename(a.relative(), b.relative()); err != nil {
 			return err
+		}
+		if b.inode != nil && b.inode.Ino != a.inode.Ino {
+			a.host.forget(b.inode)
 		}
 	} else {
 		if exchange {

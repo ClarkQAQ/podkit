@@ -12,9 +12,14 @@ type mount struct {
 	root     *os.Root
 	at       string
 	readonly bool
+	owners   string
 }
 
 func (f *FS) Mount(host, guest string, readonly bool) error {
+	return f.mount(host, guest, readonly, "")
+}
+
+func (f *FS) mount(host, guest string, readonly bool, owners string) error {
 	root, err := os.OpenRoot(host)
 	if err != nil {
 		return err
@@ -34,7 +39,7 @@ func (f *FS) Mount(host, guest string, readonly bool) error {
 		root.Close()
 		return syscall.EBUSY
 	}
-	f.mounts[n.name] = &mount{root, n.name, readonly}
+	f.mounts[n.name] = &mount{root: root, at: n.name, readonly: readonly, owners: owners}
 	return nil
 }
 
@@ -106,7 +111,7 @@ func (n *Node) openHost(mode uint32) error {
 		file.Close()
 		return err
 	}
-	n.inode = &inode{Info: hostInfo(info, file)}
+	n.inode = &inode{Info: n.host.info(info, file)}
 	n.file = file
 	return nil
 }
@@ -123,7 +128,7 @@ func (n *Node) readHostDir() ([]Entry, error) {
 	}
 	out := make([]Entry, 0, len(files))
 	for _, item := range files {
-		out = append(out, Entry{item.Name(), hostInfo(item, nil)})
+		out = append(out, Entry{item.Name(), n.host.infoAt(filepath.Join(n.relative(), item.Name()), item)})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil

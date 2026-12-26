@@ -327,6 +327,20 @@ func (n *Node) ChownAs(uid, gid int, exempt bool) error {
 		return err
 	}
 	if n.host != nil {
+		if n.host.owners != "" {
+			current := n.inode.Info
+			if uid >= 0 {
+				current.UID = uint32(uid)
+			}
+			if gid >= 0 {
+				current.GID = uint32(gid)
+			}
+			if err := n.host.setOwner(current.Ino, current.UID, current.GID); err != nil {
+				return err
+			}
+			n.inode.Info = current
+			return nil
+		}
 		if n.file != nil {
 			return n.file.Chown(uid, gid)
 		}
