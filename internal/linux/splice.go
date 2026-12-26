@@ -8,18 +8,18 @@ import (
 )
 
 func (t *task) vmsplice(f *file, ptr, count, flags uint64) int64 {
-	if f == nil {
-		return -9
-	}
-	if flags&^15 != 0 {
+	if uint32(flags)&^15 != 0 {
 		return -22
 	}
-	if f.input == nil && f.output == nil || f.input != nil && !f.input.pipe || f.output != nil && !f.output.pipe {
+	if f == nil || f.flags&0x200000 != 0 {
 		return -9
 	}
 	vec, err := t.vectors(ptr, count)
-	if err != 0 {
+	if err != 0 || len(vec) == 0 {
 		return err
+	}
+	if f.input == nil && f.output == nil || f.input != nil && !f.input.pipe || f.output != nil && !f.output.pipe {
+		return -9
 	}
 	var total int64
 	saved := f.flags
@@ -57,10 +57,23 @@ func (t *task) vmsplice(f *file, ptr, count, flags uint64) int64 {
 }
 
 func (t *task) splice(num uint64, in, out *file, src, dst, size, flags uint64) int64 {
+	if num == 76 || num == 77 {
+		// splice checks length before flags, tee checks flags first.
+		if num == 76 && size == 0 {
+			return 0
+		}
+		flags = uint64(uint32(flags))
+		if flags&^15 != 0 {
+			return -22
+		}
+		if size == 0 {
+			return 0
+		}
+	}
 	if in == nil || out == nil || in.flags&3 == 1 || out.flags&3 == 0 {
 		return -9
 	}
-	if flags&^15 != 0 || num == 285 && flags != 0 || out.flags&1024 != 0 {
+	if num == 285 && flags != 0 || out.flags&1024 != 0 {
 		return -22
 	}
 	fromPipe := in.input != nil && in.input.pipe

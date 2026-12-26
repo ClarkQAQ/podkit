@@ -342,20 +342,51 @@ func (t *task) readyFile(f *file, events uint16) uint16 {
 	f.input.mu.Unlock()
 	return r
 }
-func (t *task) poll(num, a, b, c, d, e uint64) int64 {
-	timeout := e
+func (t *task) checkWaitMask(ptr, size uint64) int64 {
+	if ptr == 0 {
+		return 0
+	}
+	if size != 8 {
+		return -22
+	}
+	var mask [8]byte
+	if !t.Read(ptr, mask[:]) {
+		return -14
+	}
+	return 0
+}
+
+func (t *task) poll(num, a, b, c, d, e, sig uint64) int64 {
+	timeout, mask, size := e, uint64(0), uint64(0)
 	if num == 73 {
-		timeout = c
+		timeout, mask, size = c, d, e
+	} else if sig != 0 {
+		var pack [16]byte
+		if !t.Read(sig, pack[:]) {
+			return -14
+		}
+		mask, size = le.Uint64(pack[:]), le.Uint64(pack[8:])
 	}
 	var delay time.Duration
 	if timeout != 0 {
-		delay = t.duration(timeout)
+		var err int64
+		if delay, err = t.readTimespec(timeout); err != 0 {
+			return err
+		}
+	}
+	if err := t.checkWaitMask(mask, size); err != 0 {
+		return err
 	}
 	return t.pollReady(num == 73, a, b, c, d, timeout != 0, delay)
 }
+
 func (t *task) pollReady(poll bool, a, b, c, d uint64, timed bool, delay time.Duration) int64 {
 	var count int64
 	if poll {
+		b = uint64(uint32(b))
+		if b > t.limit(7)[0] {
+			return -22
+		}
 		for i := range b {
 			p := a + i*8
 			var x [8]byte
@@ -373,6 +404,10 @@ func (t *task) pollReady(poll bool, a, b, c, d uint64, timed bool, delay time.Du
 			t.Write(p, x[:])
 		}
 	} else {
+		if int32(a) < 0 {
+			return -22
+		}
+		a = uint64(uint32(a))
 		var sets [3][]byte
 		for i, ptr := range []uint64{b, c, d} {
 			if ptr == 0 {
@@ -670,17 +705,16 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		return t.addfd(&file{watches: map[watchKey]*watch{}, name: "anon_inode:[eventpoll]", flags: 2}, 0, a&cloexec != 0)
 	case 21, 22, 441:
-		if num != 21 && e != 0 {
-			if g != 8 {
-				return -22
-			}
-			var mask [8]byte
-			if !t.Read(e, mask[:]) {
-				return -14
+		if num != 21 {
+			if err := t.checkWaitMask(e, g); err != 0 {
+				return err
 			}
 		}
 		return t.epoll(num, f, b, c, d, e)
 	case 23, 24, 25:
+		if num == 24 && (uint32(c)&^cloexec != 0 || uint32(a) == uint32(b)) {
+			return -22
+		}
 		if f == nil {
 			return -9
 		}
@@ -688,14 +722,12 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return t.addfd(f, 0, false)
 		}
 		if num == 24 {
+			b = uint64(uint32(b))
 			if b >= t.limit(7)[0] {
 				return -9
 			}
-			if a == b || int32(b) < 0 {
-				return -22
-			}
 			t.closefd(int(b))
-			return t.addfd(f, int(b), c&0x80000 != 0)
+			return t.addfd(f, int(b), c&cloexec != 0)
 		}
 		switch b {
 		case 1031, 1032:
@@ -1063,6 +1095,12 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		return t.transfer(num, f, b, c, d)
 	case 286, 287: // preadv2, pwritev2
 		if g&^uint64(0x20) != 0 {
+			if f == nil {
+				return -9
+			}
+			if _, err := t.vectors(b, c); err != 0 {
+				return err
+			}
 			return -95
 		}
 		op := 69 + num - 286
@@ -1090,10 +1128,13 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		return errno(f.node.Sync())
 	case 72, 73:
-		return t.poll(num, a, b, c, d, e)
+		return t.poll(num, a, b, c, d, e, g)
 	case 74:
 		return t.signalfd(a, b, c, d)
 	case 78:
+		if int32(d) <= 0 {
+			return -22
+		}
 		name, code := t.resolvePath(a, b, false)
 		if code != 0 {
 			return code
@@ -1111,7 +1152,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		if err != nil {
 			return errno(err)
 		}
-		n := min(uint64(len(target)), d)
+		n := min(uint64(len(target)), uint64(uint32(d)))
 		if !t.Write(c, []byte(target[:n])) {
 			return -14
 		}
@@ -1122,6 +1163,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			ptr = b
 		}
 		if num == 291 {
+			if d&0x80000000 != 0 || c&0x6000 == 0x6000 || uint32(c)&^uint32(0x7900) != 0 {
+				return -22
+			}
 			ptr = e
 			flags = c
 		}
@@ -1175,7 +1219,14 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return errno(err)
 		}
 		return writeStat(name, n, n.Stat())
-	case 81, 267:
+	case 81:
+		// Linux sync(2) waits for writeback and has no error return.
+		_ = t.fs().Sync()
+		return 0
+	case 267:
+		if f == nil || f.flags&0x200000 != 0 {
+			return -9
+		}
 		return errno(t.fs().Sync())
 	case 82, 83:
 		if f != nil && f.disk != nil {
@@ -1507,9 +1558,18 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		return t.mqueue(num, args)
 	case 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197:
 		return t.sysvIPC(num, args)
-	case 213:
-		if f == nil {
+	case 213, 223:
+		if f == nil || f.flags&0x200000 != 0 || num == 213 && f.flags&3 == 1 {
 			return -9
+		}
+		if f.input != nil || f.output != nil || f.sock != nil {
+			if num == 213 {
+				return -22
+			}
+			return -29
+		}
+		if num == 223 && (int64(c) < 0 || uint32(d) > 5) {
+			return -22
 		}
 		return 0
 	case 214:
@@ -1559,6 +1619,10 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 274, 275:
 		return t.schedAttr(num == 274, a, b, c, d)
 	case 127:
+		a = uint64(uint32(a))
+		if int32(a) < 0 {
+			return -22
+		}
 		if a != 0 && t.tasks[int(a)] == nil {
 			return -3
 		}
@@ -1566,6 +1630,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 221, 281:
 		at := uint64(0xffffff9c)
 		if num == 281 {
+			if uint32(e)&^(atEmptyPath|atNoFollow) != 0 {
+				return -22
+			}
 			at, a, b, c = a, b, c, d
 		}
 		argv, ok := t.strings(b)
@@ -1576,21 +1643,44 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		if !ok {
 			return -14
 		}
-		name, code := t.resolvePath(at, a, true)
+		flags := uint64(0)
+		if num == 281 {
+			flags = e
+		}
+		if a == 0 {
+			return -14
+		}
+		name, file, code := t.atTarget(at, a, flags)
 		if code != 0 {
 			return code
 		}
-		if err := t.exec(name, argv, env); err != nil {
+		var node *vfs.Node
+		if file != nil {
+			node = file.node
+			if node == nil {
+				return -13
+			}
+			name = node.Path()
+		}
+		if flags&atNoFollow != 0 {
+			n := node
+			if n == nil {
+				var err error
+				n, err = t.fs().Lookup(name, false)
+				if err != nil {
+					return errno(err)
+				}
+			}
+			if n.Stat().Mode&vfs.TypeMask == vfs.Symlink {
+				return -40
+			}
+		}
+		if err := t.execFile(name, argv, env, node); err != nil {
 			return errno(err)
 		}
 		return resume
 	case 222:
 		return t.mmap(a, b, c, d, e, g)
-	case 223:
-		if f == nil {
-			return -9
-		}
-		return 0
 	case 224:
 		return t.swap(a, uint32(b), true)
 	case 225:
@@ -1706,6 +1796,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		t.clo[int(fd)] = b&1 != 0
 		return fd
 	case 278:
+		if uint32(c)&^uint32(7) != 0 || c&6 == 6 {
+			return -22
+		}
 		data := make([]byte, min(b, 1<<20))
 		rand.Read(data)
 		for done := 0; done < len(data); {

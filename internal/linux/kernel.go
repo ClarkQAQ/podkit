@@ -582,10 +582,14 @@ func (t *task) abs(s string) string {
 	return strings.TrimSuffix(t.Dir, "/") + "/" + s
 }
 func (t *task) exec(name string, args, env []string) error {
+	return t.execFile(name, args, env, nil)
+}
+
+func (t *task) execFile(name string, args, env []string, node *vfs.Node) error {
 	if len(args) == 0 {
 		args = []string{name}
 	}
-	if fn := t.Commands[path.Base(name)]; fn != nil && path.Dir(name) == "/run/host/bin" {
+	if fn := t.Commands[path.Base(name)]; node == nil && fn != nil && path.Dir(name) == "/run/host/bin" {
 		if !t.landlockExec(name) {
 			return os.ErrPermission
 		}
@@ -616,6 +620,18 @@ func (t *task) exec(name string, args, env []string) error {
 				return nil, 0, os.ErrPermission
 			}
 			return read(file)
+		}
+	}
+	if node != nil {
+		if !t.landlockExec(node.Path()) {
+			return os.ErrPermission
+		}
+		read := executable
+		executable = func(s string) ([]byte, uint64, error) {
+			if s == name {
+				return node.Executable()
+			}
+			return read(s)
 		}
 	}
 	img, err := t.loader.Load(elf.Config{AMD64: t.isX86(), Executable: executable, Path: name, Args: args, Env: env, UID: t.UID, GID: t.GID, MemoryMiB: t.MemoryMiB})

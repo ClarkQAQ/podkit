@@ -108,8 +108,11 @@ func (t *task) pidOperation(num, fd, b, c, d uint64) int64 {
 			return -22
 		}
 		target := t.tasks[int(int32(fd))]
-		if target == nil || target.Group != target.ID && b&0x80 == 0 {
+		if target == nil {
 			return -3
+		}
+		if target.tgid() != target.ID && b&0x80 == 0 {
+			return -2
 		}
 		return t.addfd(&file{name: "anon_inode:[pidfd]", pidfd: target.ID, flags: int(b) | 2}, 0, true)
 	}
@@ -411,10 +414,19 @@ func (t *task) groups(set bool, count, ptr uint64) int64 {
 }
 
 func (t *task) ioprio(set bool, which, who, value uint64) int64 {
-	if which < 1 || which > 3 {
-		return -22
+	which, who = uint64(uint32(which)), uint64(uint32(who))
+	if set {
+		// Linux stores 3 class bits, 10 I/O hint bits and 3 level bits.
+		value = uint64(uint16(value))
+		class := value >> 13
+		if class > 3 || class == 0 && value&7 != 0 {
+			return -22
+		}
+		if class == 1 && !t.hasCapability(capSysAdmin) && !t.hasCapability(capSysNice) {
+			return -1
+		}
 	}
-	if set && (value>>13 > 3 || value>>13 == 0 && value != 0 || value&0x1fff > 7) {
+	if which < 1 || which > 3 {
 		return -22
 	}
 	if who == 0 {

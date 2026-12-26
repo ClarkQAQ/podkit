@@ -950,6 +950,32 @@ func (c Creator) mknod(name string, mode uint32, exclusive bool) error {
 	return nil
 }
 
+// Executable keeps AT_EMPTY_PATH bound to the opened inode even after unlink.
+func (n *Node) Executable() ([]byte, uint64, error) {
+	f := n.fs
+	f.mu.Lock()
+	if n.closed {
+		f.mu.Unlock()
+		return nil, 0, syscall.EBADF
+	}
+	if n.host != nil {
+		name, ino := n.guestPath(), n.inode.Ino
+		f.mu.Unlock()
+		r, err := f.Reopen(name, ino, 0)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer r.Close()
+		if info := r.Stat(); info.Mode&TypeMask != Regular || info.Mode&0111 == 0 || r.guest != nil && r.guest.Flags&8 != 0 {
+			return nil, 0, syscall.EACCES
+		}
+		data, err := r.readFile()
+		return data, 0, err
+	}
+	copy := *n
+	return f.executableLocked(&copy)
+}
+
 // Executable returns a read-only image for the loader. A nonzero identity is
 // stable for the lifetime of this FS and the returned byte length. Host files
 // and files with writable page aliases are always read afresh.
@@ -960,6 +986,10 @@ func (f *FS) Executable(name string) ([]byte, uint64, error) {
 		f.mu.Unlock()
 		return nil, 0, err
 	}
+	return f.executableLocked(n)
+}
+
+func (f *FS) executableLocked(n *Node) ([]byte, uint64, error) {
 	i := n.inode
 	if i.Mode&TypeMask != Regular || i.Mode&0111 == 0 || n.guest != nil && n.guest.Flags&8 != 0 {
 		f.mu.Unlock()

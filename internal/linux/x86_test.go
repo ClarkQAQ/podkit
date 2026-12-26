@@ -209,3 +209,28 @@ func TestX86FilesystemQueries(t *testing.T) {
 	call(136, 1, 8192, 0, -14)
 	call(136, 99, buf, 0, -22)
 }
+
+func TestX86LegacyFileErrors(t *testing.T) {
+	p := notificationTask(t)
+	p.Platform = "linux/amd64"
+	if err := p.FS.Mkdir("/legacy", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.FS.Symlink("target", "/legacy/link"); err != nil {
+		t.Fatal(err)
+	}
+	p.Write(0x1000, []byte("/legacy\x00"))
+	p.Write(0x1100, []byte("/legacy/link\x00"))
+	for _, tc := range []struct {
+		num  uint64
+		args [6]uint64
+		want int64
+	}{
+		{84, [6]uint64{0x1000}, -39},
+		{89, [6]uint64{0x1100, 0x1200, 0}, -22},
+		{89, [6]uint64{0x1100, 0x1200, 1<<32 | 2}, 2},
+	} {
+		call, args := translateX86(tc.num, tc.args)
+		checkCall(t, p, tc.want, call, args[:]...)
+	}
+}
