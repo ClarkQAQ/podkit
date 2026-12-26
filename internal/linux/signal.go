@@ -29,6 +29,9 @@ func (info signalInfo) encode(sig int, b []byte) {
 		le.PutUint32(b[20:], info.UID)
 	}
 	le.PutUint64(b[24:], info.Value)
+	if sig == 11 && info.Code == 4 {
+		le.PutUint32(b[32:], info.Status) // si_pkey
+	}
 	if sig == 17 && info.Code > 0 {
 		le.PutUint32(b[24:], info.Status)
 		le.PutUint64(b[32:], info.Utime)

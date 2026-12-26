@@ -100,8 +100,13 @@ func (t *task) memoryLock(num, a, b, c uint64) int64 {
 	return 0
 }
 
+func validAdvice(advice uint64) bool {
+	return advice <= 4 || advice >= 8 && advice <= 25 || advice >= 100 && advice <= 103
+}
+
 func (t *task) advise(addr, n, advice uint64) int64 {
-	if addr&memory.Mask != 0 || int64(n) < 0 {
+	advice = uint64(uint32(advice))
+	if addr&memory.Mask != 0 || int64(n) < 0 || !validAdvice(advice) {
 		return -22
 	}
 	if n == 0 {
@@ -111,7 +116,7 @@ func (t *task) advise(addr, n, advice uint64) int64 {
 		return -12
 	}
 	switch advice {
-	case 4, 8, 10, 18, 24:
+	case 4, 8, 9, 10, 18, 24, 102:
 		if t.sealed(addr, n) {
 			for a, p := range t.AllPages {
 				if a >= addr && a < addr+n && p.Anonymous() && p.Prot&memory.Write == 0 && t.sealed(a, memory.PageSize) {
@@ -137,6 +142,12 @@ func (t *task) advise(addr, n, advice uint64) int64 {
 			return -12
 		}
 		for a := addr; a < addr+n; a += memory.PageSize {
+			if _, guarded := t.Guards[a]; guarded {
+				if advice != 3 {
+					return -14
+				}
+				continue
+			}
 			if f, _ := t.SecretAt(a); f != nil {
 				// MADV_POPULATE uses get_user_pages. WILLNEED is only a hint.
 				if advice != 3 {
@@ -152,7 +163,47 @@ func (t *task) advise(addr, n, advice uint64) int64 {
 				return -12
 			}
 		}
-	case 0, 1, 2, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21:
+	case 10, 11, 18, 19:
+		end := memory.Up(addr + n)
+		if !t.mappedSpan(addr, end) {
+			return -12
+		}
+		if advice == 18 {
+			for a, page := range t.AllPages {
+				if a >= addr && a < end && (page.Shared || !page.Anonymous()) {
+					return -22
+				}
+			}
+		}
+		t.SetForkAdvice(addr, end, advice >= 18, advice == 10 || advice == 18)
+	case 102, 103:
+		end := memory.Up(addr + n)
+		if !t.mappedSpan(addr, end) {
+			return -12
+		}
+		if advice == 102 {
+			for a := range t.Locked {
+				if a >= addr && a < end {
+					return -22
+				}
+			}
+		}
+		if !t.SetGuard(addr, end, advice == 102) {
+			return -12
+		}
+	case 0, 1, 2, 8, 9, 12, 13, 14, 15, 16, 17, 20, 21:
+		if !t.mappedSpan(addr, memory.Up(addr+n)) {
+			return -12
+		}
+		if advice == 9 {
+			p := t.PageAt(addr)
+			if p == nil || p.Anonymous() {
+				return -22
+			}
+			if !p.Shared {
+				return -13
+			}
+		}
 		// Paging and huge page hints have no host-side effect.
 	case 25:
 		return -22 // no huge pages
@@ -372,16 +423,25 @@ func (t *task) numa(num, a, b, c, d, e, f uint64) int64 {
 		if a&memory.Mask != 0 || c != 0 || d != 0 {
 			return -22
 		}
-		if !t.mappedRange(a, b) {
-			return -14
+		end := a + memory.Up(b)
+		if end < a {
+			return -22
 		}
-		for addr := a; addr < a+b; addr += memory.PageSize {
-			mode := t.NUMA[addr] & 7
-			if mode == 2 || mode == 5 {
-				return 0
+		if end == a {
+			return 0
+		}
+		// set_mempolicy_home_node skips holes and VMAs with no policy.
+		result := int64(-2)
+		for addr, policy := range t.NUMA {
+			if addr < a || addr >= end {
+				continue
 			}
+			if mode := policy & 7; mode != 2 && mode != 5 {
+				return -95
+			}
+			result = 0
 		}
-		return -2
+		return result
 	}
 	return 0
 }

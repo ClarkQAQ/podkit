@@ -337,7 +337,7 @@ func (t *task) pageAliases() map[*[memory.PageSize]byte]pageUsage {
 
 type procMapping struct {
 	start, end                 uint64
-	prot                       uint8
+	prot, pkey                 uint8
 	shared                     bool
 	pss                        float64
 	sharedClean, sharedDirty   int
@@ -368,8 +368,9 @@ func (t *task) procMaps(details bool) []byte {
 	var m *procMapping
 	for _, a := range sortedPages(t.Space) {
 		prot, shared, _ := t.Mapping(a)
-		if m == nil || m.end != a || m.prot != prot || m.shared != shared {
-			ranges = append(ranges, procMapping{start: a, prot: prot, shared: shared})
+		key := t.ProtectionKeys[a]
+		if m == nil || m.end != a || m.prot != prot || m.shared != shared || m.pkey != key {
+			ranges = append(ranges, procMapping{start: a, prot: prot, shared: shared, pkey: key})
 			m = &ranges[len(ranges)-1]
 		}
 		m.end = a + memory.PageSize
@@ -384,10 +385,14 @@ func (t *task) procMaps(details bool) []byte {
 			m.account(u)
 		}
 	}
-	// Uncommitted reservations consume no resident pages and may span many GiB.
+	// Uncommitted reservations may span many GiB.
 	for _, r := range t.Reserved {
 		if !r.Committed() {
-			ranges = append(ranges, procMapping{start: r.Start, end: r.End, prot: r.Prot})
+			prot := r.Prot
+			if nominal, guarded := t.Guards[r.Start]; guarded {
+				prot = nominal
+			}
+			ranges = append(ranges, procMapping{start: r.Start, end: r.End, prot: prot, pkey: t.ProtectionKeys[r.Start]})
 		}
 	}
 	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start < ranges[j].start })
@@ -404,6 +409,9 @@ func (t *task) procMaps(details bool) []byte {
 			b = fmt.Appendf(b, "Size: %d kB\nRss: %d kB\nPss: %d kB\n", (m.end-m.start)/1024, rss, int(m.pss))
 			b = fmt.Appendf(b, "Shared_Clean: %d kB\nShared_Dirty: %d kB\nPrivate_Clean: %d kB\nPrivate_Dirty: %d kB\n",
 				m.sharedClean, m.sharedDirty, m.privateClean, m.privateDirty)
+			if t.isX86() {
+				b = fmt.Appendf(b, "ProtectionKey: %d\n", m.pkey)
+			}
 		}
 	}
 	return b
@@ -794,7 +802,7 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 		case f.name == "/dev/null" || f.name == "/dev/zero" || f.name == "/dev/random" || f.name == "/dev/urandom":
 			n = len(b)
 		case f.node != nil:
-			if f.seals&8 != 0 || f.seals&4 != 0 && *offset+int64(len(b)) > f.node.Stat().Size {
+			if f.seals&sealWrites != 0 || f.seals&sealGrow != 0 && *offset+int64(len(b)) > f.node.Stat().Size {
 				return -1
 			}
 			n, err = f.node.WriteAtAs(b, *offset, t.hasCapability(capSysResource))
@@ -1005,7 +1013,7 @@ func (s commandStream) Write(buf []byte) (int, error) {
 
 func (f *file) resize(size int64) int64 {
 	old := f.node.Stat().Size
-	if size < old && f.seals&2 != 0 || size > old && f.seals&4 != 0 {
+	if size < old && f.seals&sealShrink != 0 || size > old && f.seals&sealGrow != 0 {
 		return -1
 	}
 	return errno(f.node.Truncate(size))
@@ -1033,7 +1041,7 @@ func (f *file) allocate(mode, off, length uint64, exempt bool) int64 {
 	case 1:
 		return 0
 	case 3:
-		if f.seals&8 != 0 {
+		if f.seals&sealWrites != 0 {
 			return -1
 		}
 		return errno(f.node.PunchHole(int64(off), int64(length)))

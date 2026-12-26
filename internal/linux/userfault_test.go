@@ -325,6 +325,11 @@ func TestSecretMemoryPinning(t *testing.T) {
 	if p.Uint64(0x1200) != 42 {
 		t.Fatal("process_vm local copy lost data")
 	}
+	checkCall(t, p, -14, 98, 0x6000, 1|futexRobustUnlock, 1, 0, 0x1200)
+	checkCall(t, p, 8, 271, 1, 0x1000, 1, 0x1010, 1)
+	if p.Uint64(0x1200) != 42 {
+		t.Fatal("shared robust unlock changed unpinnable memory")
+	}
 	checkCall(t, p, -14, 98, 0x6000, 0, 1)
 	checkCall(t, p, -14, 98, 0x6000, 1, 1)
 	checkCall(t, p, -11, 98, 0x6000, 128, 1)

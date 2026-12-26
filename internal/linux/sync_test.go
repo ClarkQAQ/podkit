@@ -223,7 +223,7 @@ func restoreIPC(t *testing.T, p *task) *Kernel {
 	if err != nil {
 		t.Fatal(err)
 	}
-	k, err := New(t.Context(), fs, Options{Interpret: true})
+	k, err := New(t.Context(), fs, Options{Platform: p.Platform, Interpret: true})
 	if err != nil {
 		t.Fatal(err)
 	}

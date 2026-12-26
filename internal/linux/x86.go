@@ -68,9 +68,15 @@ func (t *task) tickX86(budget int) {
 			return
 		}
 		sig := 4
+		info := signalInfo{Code: 1}
 		switch err {
+		case x86.ErrProtection:
+			sig, info.Code, t.Fault = 11, 128, 0
 		case x86.ErrFault:
-			if t.handlePageFault(false) {
+			if key, denied := t.KeyFault(); denied {
+				info.Code, info.Status = 4, uint32(key) // SEGV_PKUERR
+				t.FaultAccess = 0
+			} else if t.handlePageFault(false) {
 				return
 			}
 			sig = 11
@@ -84,7 +90,8 @@ func (t *task) tickX86(budget int) {
 			if sig == 11 {
 				addr = t.Fault
 			}
-			t.queueSignal(sig, signalInfo{Code: 1, PID: uint32(addr), UID: uint32(addr >> 32)})
+			info.PID, info.UID = uint32(addr), uint32(addr>>32)
+			t.queueSignal(sig, info)
 			return
 		}
 		i, _ := x86.DecodeAt(t.Space, pc)
@@ -334,6 +341,8 @@ func (t *task) legacyX86(num uint64, args [6]uint64) int64 {
 				t.X86.FS = b
 			}
 			return 0
+		case 0x1011: // ARCH_GET_CPUID
+			return 1
 		case 0x1003:
 			return t.words(b, t.X86.FS)
 		case 0x1004:

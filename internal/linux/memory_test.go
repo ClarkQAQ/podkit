@@ -129,3 +129,105 @@ func TestRemapFilePages(t *testing.T) {
 		t.Fatal("remapped page stopped aliasing the file")
 	}
 }
+
+func TestProtectionAcrossHole(t *testing.T) {
+	p := notificationTask(t)
+	const n = memory.PageSize
+	for _, flags := range []uint64{0x20, 0x23} {
+		checkCall(t, p, -22, 222, 0, n, 3, flags)
+	}
+	a := uint64(p.mmap(0, 3*n, 3, 0x22, 0, 0))
+	checkCall(t, p, 0, 226, a, 0, 1<<31)
+	checkCall(t, p, -22, 233, a, 0, 0x7fff)
+	checkCall(t, p, -22, 233, a, n, 9)
+	checkCall(t, p, 0, 215, a+n, n)
+	checkCall(t, p, -12, 233, a, 3*n, 0)
+	checkCall(t, p, -12, 462, a, 3*n)
+	checkCall(t, p, -12, 226, a, 3*n, 1)
+	if p.Put64(a, 1) || !p.Put64(a+2*n, 1) {
+		t.Fatal("mprotect must apply changes only before the gap")
+	}
+	checkCall(t, p, 0, 226, a, n, 3)
+}
+
+func TestMremapRetainedPages(t *testing.T) {
+	p := notificationTask(t)
+	const n = memory.PageSize
+	a := uint64(p.mmap(0, 4*n, 3, 0x22, 0, 0))
+	p.Put64(a, 17)
+	for _, args := range [][5]uint64{
+		{a, n, n, 8, 0}, {a, n, n, 2, a + n}, {a, n, n, 4, 0},
+		{a, n, n, 3, a + n + 1}, {a, n, 2 * n, 7, a + n}, {a, 0, n, 3, a + n},
+	} {
+		checkCall(t, p, -22, 216, args[:]...)
+	}
+	checkCall(t, p, int64(a+n), 216, a, n, n, 7, a+n)
+	if p.Uint64(a+n) != 17 || p.Uint64(a) != 0 || !p.Put64(a, 22) || p.Uint64(a+n) != 17 {
+		t.Fatal("retained private mapping must fault back in independently")
+	}
+	s := uint64(p.mmap(0, 3*n, 3, 0x21, 0, 0))
+	checkCall(t, p, int64(s+n), 216, s, 0, n, 3, s+n)
+	checkCall(t, p, int64(s+2*n), 216, s, n, n, 7, s+2*n)
+	if !p.Put64(s, 23) || p.Uint64(s+n) != 23 || p.Uint64(s+2*n) != 23 {
+		t.Fatal("shared remaps must reference the same page")
+	}
+}
+
+func TestMemfdWriteSeals(t *testing.T) {
+	p := notificationTask(t)
+	const n = memory.PageSize
+	checkCall(t, p, 0, 279, 0x1000, 2)
+	checkCall(t, p, 0, 46, 0, n)
+	checkCall(t, p, 0x6000, 222, 0x6000, n, 1, 1, 0)
+	checkCall(t, p, -16, 25, 0, 1033, sealWrite)
+	checkCall(t, p, 0, 25, 0, 1033, sealFutureWrite)
+	checkCall(t, p, -1, 64, 0, 0x1000, 1)
+	checkCall(t, p, -1, 222, 0, n, 3, 1, 0)
+	checkCall(t, p, 0, 226, 0x6000, n, 3)
+	if !p.Put64(0x6000, 42) {
+		t.Fatal("existing mapping lost write permission")
+	}
+	checkCall(t, p, 0x7000, 222, 0x7000, n, 1, 1, 0)
+	checkCall(t, p, -13, 226, 0x7000, n, 3)
+	checkCall(t, p, 0x8000, 216, 0x7000, n, n, 3, 0x8000)
+	checkCall(t, p, -13, 226, 0x8000, n, 3)
+	child := &task{Kernel: p.Kernel, Space: p.Fork(), taskState: taskState{ID: 2, Group: 2}}
+	p.tasks[2] = child
+	defer child.Release()
+	checkCall(t, p, 0, 215, 0x6000, n)
+	checkCall(t, p, -16, 25, 0, 1033, sealWrite)
+	child.Unmap(0x6000, n)
+	checkCall(t, p, 0, 25, 0, 1033, sealWrite)
+	checkCall(t, p, sealWrites, 25, 0, 1034)
+	checkCall(t, p, 0x8000, 222, 0x8000, n, 1, 0x32, 0)
+	checkCall(t, p, 0, 226, 0x8000, n, 3)
+	if child.Uint64(0x8000) != 42 || p.Uint64(0x8000) != 0 {
+		t.Fatal("replacement changed inherited backing")
+	}
+}
+
+func TestMemfdExecSeals(t *testing.T) {
+	p := notificationTask(t)
+	checkCall(t, p, -22, 279, 0x1000, 0x18)
+	checkCall(t, p, 0, 279, 0x1000, 0x08)
+	checkCall(t, p, sealExec, 25, 0, 1034)
+	checkCall(t, p, -1, 52, 0, 0700)
+	checkCall(t, p, 0, 52, 0, 0600)
+	checkCall(t, p, 1, 279, 0x1000, 0x12)
+	checkCall(t, p, 0, 25, 1, 1033, sealExec)
+	checkCall(t, p, sealExec|sealWrites|sealGrow|sealShrink, 25, 1, 1034)
+}
+
+func TestMemoryHomeNode(t *testing.T) {
+	p := notificationTask(t)
+	const n = memory.PageSize
+	a := uint64(p.mmap(0, 3*n, 3, 0x22, 0, 0))
+	p.Unmap(a+n, n)
+	checkCall(t, p, 0, 450, a, 0, 0, 0)
+	checkCall(t, p, -2, 450, a+n, n, 0, 0)
+	p.Put64(0x1000, 1)
+	checkCall(t, p, 0, 235, a, n, 2, 0x1000, 64)
+	checkCall(t, p, 0, 450, a, 3*n, 0, 0)
+	checkCall(t, p, 0, 235, a+2*n, n, 1, 0x1000, 64)
+	checkCall(t, p, -95, 450, a, 3*n, 0, 0)
+}

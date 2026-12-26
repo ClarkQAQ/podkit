@@ -662,7 +662,8 @@ func (t *task) execFile(name string, args, env []string, node *vfs.Node) error {
 	t.CPU = arm64.CPU{PC: img.PC}
 	t.X[31] = img.SP
 	if t.isX86() {
-		t.X86 = &x86.CPU{RIP: img.PC, RFLAGS: 0x202, MXCSR: 0x1f80, FCW: 0x37f}
+		t.ReadExec = true
+		t.X86 = &x86.CPU{PKRU: initialPKRU, RIP: img.PC, RFLAGS: 0x202, MXCSR: 0x1f80, FCW: 0x37f}
 		t.X86.R[4] = img.SP
 	}
 	t.unshare(0x400)
@@ -819,6 +820,9 @@ func (t *task) finishTurn(wasWaiting bool, begin time.Time) {
 }
 
 func (t *task) prepareTick() int {
+	if t.X86 != nil && t.Space != nil {
+		t.UseKeyRights(t.X86.PKRU)
+	}
 	t.Processor = t.processor() + 1
 	if t.Limits != nil {
 		t.checkCPULimit()

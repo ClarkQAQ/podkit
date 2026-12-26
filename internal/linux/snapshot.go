@@ -71,16 +71,26 @@ type mapping struct {
 	NoReserve bool
 	Dirty     bool
 }
+type sharedOffsetImage struct{ File, Index int }
+
 type spaceImage struct {
-	Sealed          [][2]uint64
-	AIO             map[uint64]*aioContext
-	Segments        map[uint64]int
-	Locked          map[uint64]bool
-	LockFuture      uint8
-	NUMA            map[uint64]uint32
-	Reserved        []memory.Reservation
-	Heap, Brk, Next uint64
-	Pages           map[uint64]mapping
+	Barriers             uint32
+	Keys                 uint16
+	ExecuteKey           int8
+	ProtectionKeys       map[uint64]uint8
+	Guards               map[uint64]uint8
+	DontFork, WipeOnFork []memory.AdviceRange
+	SharedAnon           map[uint64]sharedOffsetImage
+	Memfd                map[uint64]memory.MemfdPage
+	Sealed               [][2]uint64
+	AIO                  map[uint64]*aioContext
+	Segments             map[uint64]int
+	Locked               map[uint64]bool
+	LockFuture           uint8
+	NUMA                 map[uint64]uint32
+	Reserved             []memory.Reservation
+	Heap, Brk, Next      uint64
+	Pages                map[uint64]mapping
 }
 type taskImage struct {
 	Opening int
@@ -93,6 +103,7 @@ type taskImage struct {
 }
 type Machine struct {
 	CADDisabled           bool
+	SharedFiles           [][]int
 	BPFID                 uint32
 	Platform              string
 	FilterID              uint64
@@ -196,6 +207,22 @@ func (k *Kernel) Snapshot(ctx context.Context, shared *shm.Device, keys func() (
 		}
 	}
 	refs := k.FS.SharedPages()
+	sharedFiles := map[*memory.SharedFile]int{}
+	savePage := func(data *[memory.PageSize]byte) int {
+		if data == nil {
+			return 0
+		}
+		if index := pages[data]; index != 0 {
+			return index
+		}
+		item := pageImage{Ref: refs[data]}
+		if item.Ref.Ino == 0 {
+			item.Data = data[:]
+		}
+		img.Pages = append(img.Pages, item)
+		pages[data] = len(img.Pages)
+		return len(img.Pages)
+	}
 	for _, t := range k.tasks {
 		if t.Space != nil && (t.HasSecrets() || len(t.Traps) != 0) {
 			return nil, fmt.Errorf("cannot save secret or userfault-managed mappings on pid %d", t.ID)
@@ -270,10 +297,32 @@ func (k *Kernel) Snapshot(ctx context.Context, shared *shm.Device, keys func() (
 		if t.Space != nil && spaces[t.Space] == 0 {
 			s := spaceImage{Reserved: t.Reserved, Heap: t.Heap, Brk: t.Brk, Next: t.Next, Pages: map[uint64]mapping{}}
 			s.Sealed = t.Sealed
+			s.Memfd = t.Memfd
 			s.AIO = k.aio[t.Space]
 			for _, ctx := range s.AIO {
 				if err := saveRefs(requestRefs(ctx.Pending)); err != nil {
 					return nil, err
+				}
+			}
+			s.Keys = t.Keys
+			s.ExecuteKey = t.ExecuteKey
+			s.ProtectionKeys = t.ProtectionKeys
+			s.Guards, s.DontFork, s.WipeOnFork = t.Guards, t.DontFork, t.WipeOnFork
+			s.Barriers = t.Barriers
+			if len(t.SharedAnon) != 0 {
+				s.SharedAnon = make(map[uint64]sharedOffsetImage, len(t.SharedAnon))
+				for a, ref := range t.SharedAnon {
+					id, ok := sharedFiles[ref.File]
+					if !ok {
+						id = len(img.SharedFiles)
+						sharedFiles[ref.File] = id
+						indices := make([]int, len(ref.File.Pages))
+						for i, p := range ref.File.Pages {
+							indices[i] = savePage(p.Data)
+						}
+						img.SharedFiles = append(img.SharedFiles, indices)
+					}
+					s.SharedAnon[a] = sharedOffsetImage{id, ref.Index}
 				}
 			}
 			s.Locked, s.LockFuture, s.NUMA = t.Locked, t.LockFuture, t.NUMA
@@ -281,17 +330,7 @@ func (k *Kernel) Snapshot(ctx context.Context, shared *shm.Device, keys func() (
 			for addr, p := range t.AllPages {
 				m := mapping{Prot: p.Prot, Shared: p.Shared, Anonymous: p.Anonymous(), Dirty: p.Dirty}
 				m.NoReserve = m.Anonymous && t.NoReserve(addr)
-				if p.Data != nil {
-					if pages[p.Data] == 0 {
-						item := pageImage{Ref: refs[p.Data]}
-						if item.Ref.Ino == 0 {
-							item.Data = p.Data[:]
-						}
-						img.Pages = append(img.Pages, item)
-						pages[p.Data] = len(img.Pages)
-					}
-					m.Index = pages[p.Data]
-				}
+				m.Index = savePage(p.Data)
 				s.Pages[addr] = m
 			}
 			img.Spaces = append(img.Spaces, s)
@@ -504,6 +543,17 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 			obj.pages = append(obj.pages, pages[index])
 		}
 	}
+	sharedFiles := make([]*memory.SharedFile, len(img.SharedFiles))
+	for i, indices := range img.SharedFiles {
+		file := &memory.SharedFile{Pages: make([]*memory.Page, len(indices))}
+		for j, index := range indices {
+			if index < 0 || index >= len(pages) {
+				return bad
+			}
+			file.Pages[j] = &memory.Page{Shared: true, Data: pages[index]}
+		}
+		sharedFiles[i] = file
+	}
 	spaces := make([]*memory.Space, len(img.Spaces)+1)
 	for i, s := range img.Spaces {
 		m := memory.New(k.MemoryMiB)
@@ -552,8 +602,32 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 				p.Data = data
 			}
 		}
+		m.Keys = s.Keys
+		m.ExecuteKey = s.ExecuteKey
+		m.ReadExec = k.Platform == "linux/amd64"
+		m.ProtectionKeys = s.ProtectionKeys
+		m.Guards, m.DontFork, m.WipeOnFork = s.Guards, s.DontFork, s.WipeOnFork
+		m.Barriers = s.Barriers
+		if len(s.SharedAnon) != 0 {
+			m.SharedAnon = make(map[uint64]memory.SharedOffset, len(s.SharedAnon))
+			for a, ref := range s.SharedAnon {
+				p := m.PageAt(a)
+				if a&memory.Mask != 0 || p == nil || !p.Shared || ref.File < 0 || ref.File >= len(sharedFiles) {
+					return bad
+				}
+				file := sharedFiles[ref.File]
+				if ref.Index < 0 || ref.Index >= len(file.Pages) || p.Data != file.Pages[ref.Index].Data {
+					return bad
+				}
+				if p.Data == nil {
+					file.Pages[ref.Index] = p
+				}
+				m.SharedAnon[a] = memory.SharedOffset{File: file, Index: ref.Index}
+			}
+		}
 		m.Locked, m.LockFuture, m.NUMA = s.Locked, s.LockFuture, s.NUMA
 		m.Sealed = s.Sealed
+		m.Memfd = s.Memfd
 		spaces[i+1] = m
 	}
 	k.nsSeq = img.NSSeq

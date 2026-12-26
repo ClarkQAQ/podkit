@@ -32,7 +32,8 @@ func cpuGroup(t testing.TB, opts Options, code ...uint32) *Kernel {
 		p := &task{Kernel: k, Space: m, ctx: k.ctx}
 		p.ID, p.Group = k.pid(), 1
 		if p.isX86() {
-			p.X86 = &x86.CPU{RFLAGS: 0x202}
+			m.ReadExec = true
+			p.X86 = &x86.CPU{PKRU: initialPKRU, RFLAGS: 0x202}
 		} else if !k.Interpret {
 			p.engine, err = k.translations.Engine()
 			if err != nil {

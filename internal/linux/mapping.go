@@ -12,6 +12,70 @@ const (
 	sealWrites = sealWrite | sealFutureWrite
 )
 
+func (t *task) addSeals(f *file, seals uint64) int64 {
+	if !f.memoryFile || seals&^(sealSeal|sealShrink|sealGrow|sealWrites|sealExec) != 0 {
+		return -22
+	}
+	if f.seals&sealSeal != 0 {
+		return -1
+	}
+	info := f.node.Stat()
+	if seals&sealExec != 0 && info.Mode&0111 != 0 {
+		seals |= sealShrink | sealGrow | sealWrites
+	}
+	if seals&sealWrite != 0 && f.seals&sealWrite == 0 {
+		for _, p := range t.tasks {
+			if p.Space == nil {
+				continue
+			}
+			for _, m := range p.Memfd {
+				if m.Inode == info.Ino && m.MayWrite {
+					return -16
+				}
+			}
+		}
+	}
+	f.seals |= seals
+	return 0
+}
+
+func (t *task) protectRange(addr, size uint64, prot uint8, key int32) int64 {
+	if !memory.Valid(addr, size) {
+		return -12
+	}
+	end := memory.Up(addr + size)
+	var err int64
+	// Linux applies permissions in address order up to the first failing VMA.
+	for _, r := range t.Sealed {
+		if addr < r[1] && r[0] < end {
+			end, err = max(addr, r[0]), -1
+		}
+	}
+	if prot&memory.Write != 0 {
+		for a, m := range t.Memfd {
+			if a >= addr && a < end && !m.MayWrite {
+				end, err = a, -13
+			}
+		}
+	}
+	if end > addr {
+		if key < 0 && prot == memory.Exec && t.isX86() {
+			if _, _, ok := t.Mapping(addr); !ok {
+				return -12
+			}
+			key = t.executeOnlyKey()
+		}
+		complete := t.ProtectPrefix(addr, end-addr, prot, key)
+		if key >= 0 && t.X86 != nil {
+			t.UseKeyRights(t.X86.PKRU)
+		}
+		if !complete {
+			return -12
+		}
+	}
+	return err
+}
+
 func (t *task) sealed(addr, n uint64) bool {
 	if n == 0 {
 		return false
@@ -35,19 +99,7 @@ func (t *task) mseal(addr, n, flags uint64) int64 {
 		return -12
 	}
 	end := memory.Up(addr + n)
-	left := end - addr
-	// Reservations include sparse PROT_NONE mappings that have no page objects.
-	for _, r := range t.Reserved {
-		if lo, hi := max(r.Start, addr), min(r.End, end); lo < hi {
-			left -= hi - lo
-		}
-	}
-	for a := range t.AllPages {
-		if a >= addr && a < end {
-			left -= memory.PageSize
-		}
-	}
-	if left != 0 {
+	if !t.mappedSpan(addr, end) {
 		return -12
 	}
 	kept := t.Sealed[:0]
@@ -62,6 +114,30 @@ func (t *task) mseal(addr, n, flags uint64) int64 {
 	return 0
 }
 
+func (t *task) mappedSpan(addr, end uint64) bool {
+	if (end-addr)/memory.PageSize <= uint64(len(t.Pages)) {
+		for a := addr; a < end; a += memory.PageSize {
+			if t.Free(a, memory.PageSize) {
+				return false
+			}
+		}
+		return true
+	}
+	left := end - addr
+	// Reservations include sparse PROT_NONE mappings that have no page objects.
+	for _, r := range t.Reserved {
+		if lo, hi := max(r.Start, addr), min(r.End, end); lo < hi {
+			left -= hi - lo
+		}
+	}
+	for a := range t.AllPages {
+		if a >= addr && a < end {
+			left -= memory.PageSize
+		}
+	}
+	return left == 0
+}
+
 func (t *task) remapFilePages(addr, n, prot, offset, flags uint64) int64 {
 	addr, n = memory.Down(addr), memory.Down(n)
 	if prot != 0 || n == 0 || !memory.Valid(addr, n) || offset > ((1<<63)-1-n)/memory.PageSize {
@@ -71,6 +147,12 @@ func (t *task) remapFilePages(addr, n, prot, offset, flags uint64) int64 {
 		return -1
 	}
 	first := t.PageAt(addr)
+	if ref, ok := t.SharedAnon[addr]; ok {
+		if !t.RemapAnonymous(addr, n, offset, ref.File) {
+			return -22
+		}
+		return 0
+	}
 	if first == nil || !first.Shared || first.Data == nil {
 		return -22
 	}

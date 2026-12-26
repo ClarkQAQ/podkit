@@ -71,7 +71,7 @@ func TestNoReserveRemap(t *testing.T) {
 	}
 	checkCall(t, p, dst, 216, start, 2*size, 3*size, 3, dst)
 	if !p.Free(start, 2*size) || p.Uint64(dst) != 42 || p.Uint64(dst+size) != 17 ||
-		p.CommittedPages() != before+2 || p.Free(dst+3*size-page, page) || p.Put64(dst+2*size, 1) {
+		p.CommittedPages() != before+2 || !p.mappedSpan(dst, dst+3*size) || p.Put64(dst+2*size, 1) {
 		t.Fatal("move lost data, changed accounting or overlapped a reservation")
 	}
 	checkCall(t, p, start, 216, dst, 3*size, 3*size, 7, start)
@@ -131,5 +131,26 @@ func TestNoReserveDontNeed(t *testing.T) {
 	checkCall(t, p, 0, 233, start, 2*page, 4)
 	if p.Uint64(start) != 0 || p.CommittedPages() != before+1 || !p.Put64(start, 1) {
 		t.Fatal("discarded page was not faulted back in as zero")
+	}
+}
+
+func TestNoReservePKeyAndGuard(t *testing.T) {
+	const start, page = 0x40000000, memory.PageSize
+	p := cpuGroup(t, Options{Platform: "linux/amd64", CPUs: 1, Interpret: true}).tasks[1]
+	before := p.CommittedPages()
+	checkCall(t, p, start, 222, start, 3*page, 3, 0x4022)
+	checkCall(t, p, 1, 289, 0, 2) // disable writes through key 1
+	checkCall(t, p, 0, 288, start, page, 3, 1)
+	checkCall(t, p, 0, 233, start+page, page, 102) // MADV_GUARD_INSTALL
+	checkCall(t, p, 0, 226, start, 3*page, 3)
+	if p.CommittedPages() != before || p.Put32(start+page, 1) {
+		t.Fatal("mprotect committed a sparse page or removed its guard")
+	}
+	if p.Put32(start, 1) || p.Pointer(start, 1, false) == 0 || !p.Put32(start+2*page, 1) {
+		t.Fatal("protection key lost on fault or applied to neighbouring pages")
+	}
+	checkCall(t, p, 0, 233, start+page, page, 103)
+	if !p.Put32(start+page, 1) || p.CommittedPages() != before+3 {
+		t.Fatal("guard removal failed to restore sparse mapping")
 	}
 }

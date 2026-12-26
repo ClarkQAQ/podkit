@@ -187,7 +187,11 @@ func (k *Kernel) runParallel(cursor int) int {
 				s.xjit = k.xcache.Engine()
 			}
 		}
-		s.view = t.Space.View()
+		if t.X86 != nil {
+			s.view = t.Space.ViewWithRights(t.X86.PKRU)
+		} else {
+			s.view = t.Space.View()
+		}
 	}
 	p.join.Add(n - 1)
 	for _, s := range slots[1:] {
@@ -204,6 +208,9 @@ func (k *Kernel) runParallel(cursor int) int {
 		// A trap or mapping fault left PC on the uncommitted instruction.
 		// Another task's syscall may have exited or stopped this thread.
 		if s.executed < s.quantum && !t.Exited && !t.suspended() {
+			if t.X86 != nil {
+				t.UseKeyRights(t.X86.PKRU)
+			}
 			if s.serial {
 				t.runSerial(s.quantum)
 			} else {

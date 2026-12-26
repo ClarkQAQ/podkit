@@ -467,6 +467,12 @@ func (t *task) mmap(addr, n, prot, flags, fd, off uint64) int64 {
 		t.unmapSegments(start, n)
 		t.ClearPolicy(start, n)
 	}
+	if prot == memory.Exec && t.isX86() {
+		if err := t.protectRange(start, n, memory.Exec, -1); err != 0 {
+			t.Unmap(start, n)
+			return err
+		}
+	}
 	if (t.LockFuture != 0 || flags&0x2000 != 0) && prot != 0 {
 		if err := t.lockRange(start, n, true, t.LockFuture&4 != 0 && flags&0x2000 == 0); err != 0 {
 			t.Unmap(start, n)
@@ -478,6 +484,9 @@ func (t *task) mmap(addr, n, prot, flags, fd, off uint64) int64 {
 
 func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 	if n == 0 || n >= memory.Limit || off&memory.Mask != 0 {
+		return -22
+	}
+	if kind := flags & 15; kind != 1 && kind != 2 && !(kind == 3 && flags&32 == 0) {
 		return -22
 	}
 	fixed := flags&(16|0x100000) != 0
@@ -534,7 +543,7 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 		if f.flags&3 == 0 {
 			return -13
 		}
-		if f.seals&8 != 0 {
+		if f.seals&sealWrites != 0 {
 			return -1
 		}
 	}
@@ -569,6 +578,18 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 	if !t.Map(addr, n, uint8(prot), flags&1 != 0) {
 		return -12
 	}
+	if flags&33 == 33 {
+		t.BindAnonymous(addr, n)
+	}
+	if flags&32 == 0 && flags&1 != 0 && f.memoryFile {
+		if t.Memfd == nil {
+			t.Memfd = make(map[uint64]memory.MemfdPage)
+		}
+		m := memory.MemfdPage{Inode: f.node.Stat().Ino, MayWrite: f.flags&3 != 0 && f.seals&sealWrites == 0}
+		for a := addr; a < addr+n; a += memory.PageSize {
+			t.Memfd[a] = m
+		}
+	}
 	if flags&32 == 0 {
 		for i := uint64(0); i < n; i += memory.PageSize {
 			p := t.PageAt(addr + i)
@@ -592,39 +613,58 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 	return int64(addr)
 }
 func (t *task) remap(a, b, c, d, e uint64) int64 {
-	if a&4095 != 0 || b == 0 || c == 0 || !memory.Valid(a, b) || c >= memory.Limit {
+	const mayMove, fixed, dontUnmap = 1, 2, 4
+	if d&^(mayMove|fixed|dontUnmap) != 0 || a&memory.Mask != 0 || c == 0 || !memory.Valid(a, b) || c >= memory.Limit {
 		return -22
 	}
 	b = memory.Up(b)
 	c = memory.Up(c)
-	if t.sealed(a, b) || d&2 != 0 && t.sealed(e, c) {
+	if d&(fixed|dontUnmap) != 0 {
+		if d&mayMove == 0 || d&dontUnmap != 0 && b != c || e&memory.Mask != 0 || !memory.Valid(e, c) || e < a+b && a < e+c {
+			return -22
+		}
+	}
+	if t.sealed(a, max(b, 1)) || d&fixed != 0 && t.sealed(e, c) {
 		return -1
 	}
 	prot, shared, ok := t.Mapping(a)
 	if !ok {
 		return -14
 	}
-	mapAnonymous := t.MapAnonymous
-	unreserved := t.NoReserve(a)
-	if unreserved {
-		mapAnonymous = t.MapNoReserve
-	}
-	mapRange := func(addr, n, offset uint64) bool {
-		if f, off := t.SecretAt(a); f != nil {
-			return t.MapSecret(f, addr, n, off+offset, prot)
-		}
-		if p := t.PageAt(a); p == nil || p.Anonymous() {
-			return mapAnonymous(addr, n, prot)
-		}
-		return t.Map(addr, n, prot, shared)
-	}
-	keep := unreserved && d&4 != 0
-	if keep && (d&1 == 0 || b != c) {
+	if b == 0 && !shared {
 		return -22
 	}
-	if keep && d&2 == 0 {
-		e = t.Alloc(c)
-	} else if d&2 == 0 {
+	mapAnonymous := t.MapAnonymous
+	if t.NoReserve(a) {
+		mapAnonymous = t.MapNoReserve
+	}
+	key := t.ProtectionKeys[a]
+	inheritKey := func(addr, n uint64) {
+		if key != 0 {
+			for off := uint64(0); off < n; off += memory.PageSize {
+				t.ProtectionKeys[addr+off] = key
+			}
+		}
+	}
+	mapRange := func(addr, n, offset uint64) bool {
+		var mapped bool
+		if f, off := t.SecretAt(a); f != nil {
+			mapped = t.MapSecret(f, addr, n, off+offset, prot)
+		} else if p := t.PageAt(a); p == nil || p.Anonymous() {
+			mapped = mapAnonymous(addr, n, prot)
+		} else {
+			mapped = t.Map(addr, n, prot, shared)
+		}
+		if mapped {
+			inheritKey(addr, n)
+		}
+		return mapped
+	}
+	if d&fixed == 0 && d&dontUnmap != 0 {
+		if e == 0 || !t.Free(e, c) {
+			e = t.Alloc(c)
+		}
+	} else if d&fixed == 0 {
 		if c <= b {
 			t.Unmap(a+c, b-c)
 			return int64(a)
@@ -632,20 +672,50 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 		if t.Free(a+b, c-b) && mapRange(a+b, c-b, b) {
 			return int64(a)
 		}
-		if d&1 == 0 {
+		if d&mayMove == 0 {
 			return -12
 		}
 		e = t.Alloc(c)
 	}
-	if e < a+b && a < e+c {
-		return -22
+	alias := shared && (b == 0 || d&dontUnmap != 0)
+	if alias {
+		for off := uint64(0); off < c; off += memory.PageSize {
+			if p := t.PageAt(a + off); p == nil || !p.Shared {
+				return -14
+			}
+		}
 	}
 	if e == 0 || !mapRange(e, c, 0) {
 		return -12
 	}
+	if alias {
+		if f, _ := t.SecretAt(a); f == nil {
+			for off := uint64(0); off < c; off += memory.PageSize {
+				src, dst := t.PageAt(a+off), t.PageAt(e+off)
+				if src.Data == nil {
+					src.Data = new([memory.PageSize]byte)
+				}
+				dst.Data, dst.Prot = src.Data, src.Prot
+				if ref, ok := t.SharedAnon[a+off]; ok {
+					t.SharedAnon[e+off] = ref
+				}
+				if key, ok := t.ProtectionKeys[a+off]; ok {
+					t.ProtectionKeys[e+off] = key
+				}
+				if m, ok := t.Memfd[a+off]; ok {
+					t.Memfd[e+off] = m
+				}
+			}
+		}
+		return int64(e)
+	}
 	t.Move(a, min(b, c), e)
-	if keep {
-		t.MapNoReserve(a, b, prot)
+	if d&dontUnmap != 0 {
+		// The original private address range faults back in as zero pages.
+		if !mapAnonymous(a, b, prot) {
+			return -12
+		}
+		inheritKey(a, b)
 	} else {
 		t.Unmap(a, b)
 	}
@@ -733,14 +803,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		case 1031, 1032:
 			return f.pipeCapacity(b == 1031, uint32(c))
 		case 1033:
-			if !f.memoryFile || c&^15 != 0 {
-				return -22
-			}
-			if f.seals&1 != 0 {
-				return -1
-			}
-			f.seals |= c
-			return 0
+			return t.addSeals(f, uint64(uint32(c)))
 		case 1034:
 			if !f.memoryFile {
 				return -22
@@ -997,6 +1060,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			t.setDirectory(n.Path())
 			return 0
 		case 52:
+			if f.seals&sealExec != 0 && (n.Stat().Mode^uint32(b))&0111 != 0 {
+				return -1
+			}
 			return t.pathResult(n.Path(), inAttrib, n.Chmod(uint32(b)))
 		case 55:
 			return t.pathResult(n.Path(), inAttrib, n.ChownAs(int(int32(b)), int(int32(c)), t.hasCapability(capSysResource)))
@@ -1304,7 +1370,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		return t.copyout(a, pending[:b])
 	case 139:
 		return t.sigreturn()
-	case 124, 227:
+	case 227:
+		return t.syncMemory(a, b, uint32(c))
+	case 124:
 		return 0
 	case 101:
 		return t.nanosleep(1, 0, a)
@@ -1665,29 +1733,31 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 225:
 		return t.swap(a, 0, false)
 	case 226, 288:
-		if a&memory.Mask != 0 || c&^uint64(7) != 0 {
+		if a&memory.Mask != 0 || c&0x3000000 == 0x3000000 {
 			return -22
 		}
 		if b == 0 {
 			return 0
 		}
-		if num == 288 && int32(d) != 0 && int32(d) != -1 {
+		if c&^uint64(7) != 0 {
 			return -22
 		}
-		if t.sealed(a, b) {
-			return -1
+		key := int32(-1)
+		if num == 288 {
+			key = int32(d)
+			if key != -1 && !t.keyAllocated(key) {
+				return -22
+			}
 		}
-		if !t.Protect(a, b, uint8(c)) {
-			return -12
-		}
-		return 0
+		return t.protectRange(a, b, uint8(c), key)
 	case 289:
-		if a != 0 || b&^3 != 0 {
+		return t.allocateKey(a, b)
+	case 290:
+		if !t.keyAllocated(int32(a)) {
 			return -22
 		}
-		return -28 // No additional protection keys on this guest CPU.
-	case 290:
-		return -22
+		t.Keys &^= 1 << uint32(a)
+		return 0
 	case 293:
 		return t.rseq(a, uint32(b), uint32(c), uint32(d))
 	case 471:
@@ -1753,24 +1823,28 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		// Neither guest CPU exposes user shadow stacks (CET or GCS).
 		return -95
 	case 283:
-		// The scheduler serializes guest execution at syscall boundaries.
-		switch a {
-		case 0:
-			return 1 | 8 | 16
-		case 1, 8, 16:
-			return 0
-		}
-		return -22
+		return t.memoryBarrier(uint32(a), uint32(b), int32(c))
 	case 279:
+		b = uint64(uint32(b))
+		if b&^31 != 0 || b&24 == 24 {
+			return -22
+		}
 		name := "/dev/shm/.memfd-" + rand.Text()
-		fd := t.openFile(name, 0xc2, 0600, true)
+		mode := uint32(0777)
+		if b&8 != 0 {
+			mode = 0666
+		}
+		fd := t.openFile(name, 0xc2, mode, true)
 		if fd < 0 {
 			return fd
 		}
 		t.fs().Remove(name, false)
-		t.fds[int(fd)].memoryFile = true
-		if b&2 == 0 {
-			t.fds[int(fd)].seals = 1
+		m := t.fds[int(fd)]
+		m.memoryFile = true
+		if b&8 != 0 {
+			m.seals = sealExec
+		} else if b&2 == 0 {
+			m.seals = sealSeal
 		}
 		t.clo[int(fd)] = b&1 != 0
 		return fd

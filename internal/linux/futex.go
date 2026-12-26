@@ -285,6 +285,9 @@ func (t *task) futex(num uint64, args [6]uint64) int64 {
 			if addr&3 != 0 || uint32(mask) == 0 {
 				return -22
 			}
+			if !private && t.PinnableBytes(addr, 4) != 4 {
+				return -14
+			}
 			if !t.Put32(addr, 0) || !t.clearRobustPending(to, flags) {
 				return -14
 			}
