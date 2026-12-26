@@ -11,6 +11,7 @@ require (
 	github.com/telesma-app/ble v0.2.1
 	github.com/tridentsx/go-usb v0.1.2
 	go.bug.st/serial v1.8.0
+	golang.org/x/arch v0.33.0
 	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0

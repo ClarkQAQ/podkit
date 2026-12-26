@@ -13,11 +13,22 @@ import (
 )
 
 func BenchmarkExec(b *testing.B) {
-	fs, err := vfs.Load(testguest.Open(b))
+	for _, arch := range []string{"arm64", "amd64"} {
+		for _, mode := range []string{"single", "auto"} {
+			opts := Options{Platform: "linux/" + arch}
+			if mode == "single" {
+				opts.CPUs = 1
+			}
+			b.Run(arch+"/"+mode, func(b *testing.B) { benchmarkExec(b, opts) })
+		}
+	}
+}
+func benchmarkExec(b *testing.B, opts Options) {
+	fs, err := vfs.Load(testguest.RootFSFor(b, opts.Platform))
 	if err != nil {
 		b.Fatal(err)
 	}
-	k, err := New(b.Context(), fs, Options{})
+	k, err := New(b.Context(), fs, opts)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -49,9 +60,16 @@ func BenchmarkExec(b *testing.B) {
 			}
 			run()
 			b.ReportAllocs()
+			before := k.Stats()
 			for b.Loop() {
 				run()
 			}
+			after := k.Stats()
+			b.ReportMetric(float64(after.Native-before.Native)/float64(b.N), "native/op")
+			b.ReportMetric(float64(after.Interpreted-before.Interpreted)/float64(b.N), "interpreted/op")
+			b.ReportMetric(float64(after.Compiled-before.Compiled)/float64(b.N), "compiled/op")
+			b.ReportMetric(float64(after.CompileNanos-before.CompileNanos)/float64(b.N), "compile-ns/op")
+			b.ReportMetric(float64(after.Blocks-before.Blocks)/float64(b.N), "blocks/op")
 		})
 	}
 }
@@ -61,7 +79,7 @@ func TestChildExitWakesWaiter(t *testing.T) {
 	parent := &task{Kernel: k, taskState: taskState{ID: 1, Group: 1}, wake: make(chan struct{}, 1)}
 	child := &task{Kernel: k, taskState: taskState{ID: 2, Group: 2, Parent: 1}}
 	k.tasks[1], k.tasks[2] = parent, child
-	if parent.wait(-1, 0, 0) != 0 || !parent.waiting {
+	if parent.wait(-1, 0, 0, 0) != 0 || !parent.waiting {
 		t.Fatal("parent did not wait for child exit")
 	}
 	child.exit(0, 0, nil)

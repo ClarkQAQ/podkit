@@ -243,3 +243,55 @@ func TestDarwinFalseStoredBlock(t *testing.T) {
 		t.Fatal("fallback produced different contents")
 	}
 }
+
+func TestDarwinBorrowedGzipInput(t *testing.T) {
+	want := bytes.Repeat([]byte("borrowed gzip archive"), 1<<14)
+	raw := append([]byte("prefix"), gzipMember(t, want)...)
+	for _, corrupt := range []bool{false, true} {
+		data := bytes.Clone(raw)
+		if corrupt {
+			data[len(data)-8] ^= 1
+		}
+		br := bytes.NewReader(data)
+		_, err := br.Seek(6, io.SeekStart)
+		check(t, err)
+		archive := unpackGzip(br)
+		if corrupt {
+			if archive != nil || br.Len() != len(raw)-6 {
+				t.Fatal("failed member consumed the input")
+			}
+			continue
+		}
+		if archive == nil || br.Len() != 0 || !bytes.Equal(data, raw) {
+			t.Fatal("borrowed input modified or not consumed")
+		}
+		clear(data)
+		got, err := io.ReadAll(archive)
+		check(t, err)
+		if !bytes.Equal(got, want) || <-archive.digest != sha256.Sum256(want) {
+			t.Fatal("decoder retained input")
+		}
+	}
+}
+
+func TestDarwinDigestFallback(t *testing.T) {
+	original := nativeDigest
+	defer func() { nativeDigest = original }()
+	nativeDigest = func(blocks <-chan []byte) ([sha256.Size]byte, bool) {
+		for range blocks {
+		}
+		return [sha256.Size]byte{}, false
+	}
+	var raw bytes.Buffer
+	w := tar.NewWriter(&raw)
+	check(t, w.WriteHeader(&tar.Header{Name: "file", Size: 1, Mode: 0600}))
+	_, err := w.Write([]byte{42})
+	check(t, err)
+	check(t, w.Close())
+	f, err := Load(bytes.NewReader(gzipMember(t, raw.Bytes())))
+	check(t, err)
+	defer f.Close()
+	if f.disk.Base != sha256.Sum256(raw.Bytes()) {
+		t.Fatal("fallback lost archive identity")
+	}
+}

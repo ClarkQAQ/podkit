@@ -83,7 +83,7 @@ func TestContainerDiscovery(t *testing.T) {
 	if _, err := os.Stat(string(home)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("listing created a store: %v", err)
 	}
-	b := binding{Reference: "alpine:3.22", Digest: "sha256:" + strings.Repeat("a", 64)}
+	b := binding{Version: bindingVersion, Platform: "linux/arm64", Reference: "alpine:3.22", Digest: "sha256:" + strings.Repeat("a", 64)}
 	for _, name := range []string{"zulu", "alpha"} {
 		if err := createContainer(home.Path("containers/"+name), b); err != nil {
 			t.Fatal(err)
@@ -99,7 +99,7 @@ func TestContainerDiscovery(t *testing.T) {
 	list, err := ListContainers(home)
 	if err != nil || len(list) != 2 || list[0].Name != "alpha" || list[1].Name != "zulu" ||
 		list[0].Reference != "index.docker.io/library/alpine:3.22" || list[1].Size != 6 {
-		t.Fatalf("legacy store: %+v %v", list, err)
+		t.Fatalf("container store: %+v %v", list, err)
 	}
 	for _, path := range []string{"oci/.store.lock", "containers/alpha/root.ugfs.uglock"} {
 		if _, err := os.Stat(home.Path(path)); !errors.Is(err, os.ErrNotExist) {
@@ -125,5 +125,27 @@ func TestContainerDiscovery(t *testing.T) {
 	}
 	if _, err := os.Stat(unrelated); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestContainerBindingVersion(t *testing.T) {
+	for _, b := range []binding{
+		{},
+		{Version: bindingVersion},
+		{Version: bindingVersion, Platform: "unknown"},
+		{Version: bindingVersion + 1, Platform: "linux/arm64"},
+	} {
+		b.Reference = "alpine:3.22"
+		b.Digest = "sha256:" + strings.Repeat("a", 64)
+		home := storage.Home(t.TempDir())
+		if err := createContainer(home.Path("containers/dev"), b); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := InspectContainer(home, "dev"); err == nil {
+			t.Fatalf("accepted incompatible binding: %+v", b)
+		}
+		if _, _, err := Open(t.Context(), "", Options{Home: home, Name: "dev", Pull: PullNever}, podkit.Config{}); err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("opened incompatible binding: %+v, %v", b, err)
+		}
 	}
 }

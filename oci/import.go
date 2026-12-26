@@ -18,7 +18,7 @@ func Load(ctx context.Context, src io.Reader, opts Options) (*Image, error) {
 }
 
 // Import caches a saved image, Docker save archive, OCI layout tar or
-// linux/arm64 root tar. A nonempty tag replaces the archive's tags.
+// Linux root tar. A nonempty tag replaces the archive's tags.
 func Import(ctx context.Context, src io.Reader, tag string, opts Options) (*Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -78,7 +78,7 @@ func importArchive(ctx context.Context, dir string, f *io.SectionReader, tag str
 	if err != nil {
 		return nil, nil, err
 	}
-	e, err := files.selectImage(f)
+	e, err := files.selectImage(f, opts.Platform)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -90,7 +90,7 @@ func importArchive(ctx context.Context, dir string, f *io.SectionReader, tag str
 	if err != nil {
 		return nil, nil, err
 	}
-	img, err := cacheImage(ctx, dir, e.digest, refs, opts.Progress, func() (archiveSource, error) { return src, nil })
+	img, err := cacheImage(ctx, dir, e.digest, refs, e.platform, e.multi, opts.Progress, func() (archiveSource, error) { return src, nil })
 	if err != nil {
 		return nil, nil, err
 	}

@@ -45,9 +45,14 @@ func (i *softwareInput) Read(ctx context.Context, buf []int16) (int, error) {
 func (i *softwareInput) Close() error { close(i.done); return nil }
 
 func TestALSAFromGuest(t *testing.T) {
+	for _, arch := range []string{"arm64", "amd64"} {
+		t.Run(arch, func(t *testing.T) { testALSAFromGuest(t, arch) })
+	}
+}
+func testALSAFromGuest(t *testing.T, arch string) {
 	dir := t.TempDir()
 	build := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-ldflags=-s -w", "-o", filepath.Join(dir, "alsa"), "testdata/alsa.go")
-	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0")
+	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
 	if b, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build guest: %v: %s", err, b)
 	}
@@ -63,11 +68,11 @@ func TestALSAFromGuest(t *testing.T) {
 		out.format = cfg.Format
 		return out, nil
 	}
-	root := testguest.Open(t)
+	root := testguest.RootFSFor(t, arch)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	vm, err := podkit.Open(ctx, podkit.Config{
-		RootFS:  root,
+		Platform: "linux/" + arch, RootFS: root,
 		Devices: []podkit.Device{d},
 		Mounts:  []podkit.Mount{{HostPath: dir, GuestPath: "/fixture", ReadOnly: true}},
 	})

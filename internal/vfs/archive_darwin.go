@@ -15,13 +15,14 @@ import (
 //go:cgo_import_dynamic libcompression_init compression_stream_init "/usr/lib/libcompression.dylib"
 //go:cgo_import_dynamic libcompression_process compression_stream_process "/usr/lib/libcompression.dylib"
 //go:cgo_import_dynamic libcompression_destroy compression_stream_destroy "/usr/lib/libcompression.dylib"
-//go:linkname compressionCall syscall.syscall
+//go:linkname archiveCall syscall.syscall
 //go:uintptrescapes
-func compressionCall(fn, a, b, c uintptr) (uintptr, uintptr, syscall.Errno)
+func archiveCall(fn, a, b, c uintptr) (uintptr, uintptr, syscall.Errno)
 
 const archiveBlockSize = 128 << 10
 
 var initStream, processStream, destroyStream uintptr
+var nativeDigest func(<-chan []byte) ([sha256.Size]byte, bool)
 
 type compressionStream struct {
 	dst     *byte
@@ -54,13 +55,48 @@ func unpackGzip(r io.Reader) *unpackedTar {
 	if _, err := src.ReadAt(magic[:], start); err != nil || magic != [3]byte{0x1f, 0x8b, 8} {
 		return nil
 	}
-	// Keep the trailer allocated beyond the Deflate payload. The native
-	// stream advances src and dst to the end of their respective buffers.
-	data := make([]byte, length)
-	if _, err := src.ReadAt(data, start); err != nil {
+	var archive *unpackedTar
+	if br, ok := src.(*bytes.Reader); ok {
+		// WriteTo lends the unread slice for the duration of Write.
+		// Use a copy so failed decoding never consumes the caller's input.
+		cursor := *br
+		d := gzipMemberDecoder{length: length}
+		if _, err := cursor.WriteTo(&d); err != nil {
+			return nil
+		}
+		archive = d.archive
+	} else {
+		data := make([]byte, length)
+		if _, err := src.ReadAt(data, start); err != nil {
+			return nil
+		}
+		archive = decodeMember(data)
+	}
+	if archive == nil {
 		return nil
 	}
-	payloadEnd := length - 8
+	if pos, err := src.Seek(0, io.SeekEnd); err != nil || pos != end {
+		_, _ = src.Seek(start, io.SeekStart)
+		return nil
+	}
+	return archive
+}
+
+type gzipMemberDecoder struct {
+	length  int
+	archive *unpackedTar
+}
+
+func (d *gzipMemberDecoder) Write(data []byte) (int, error) {
+	if len(data) == d.length {
+		d.archive = decodeMember(data)
+	}
+	return len(data), nil
+}
+
+func decodeMember(data []byte) *unpackedTar {
+	// The gzip trailer keeps the native decoder's final cursor in bounds.
+	payloadEnd := len(data) - 8
 	tail := data[payloadEnd:]
 	n := int(binary.LittleEndian.Uint32(tail[4:]))
 	if n == 0 || n > 64<<20 {
@@ -76,15 +112,7 @@ func unpackGzip(r io.Reader) *unpackedTar {
 		return nil
 	}
 	payload := data[payloadEnd-body.Len() : payloadEnd]
-	archive := decodeTar(payload, n, binary.LittleEndian.Uint32(tail[:]))
-	if archive == nil {
-		return nil
-	}
-	if pos, err := src.Seek(0, io.SeekEnd); err != nil || pos != end {
-		_, _ = src.Seek(start, io.SeekStart)
-		return nil
-	}
-	return archive
+	return decodeTar(payload, n, binary.LittleEndian.Uint32(tail[:]))
 }
 
 // A stored DEFLATE block covering the entire history window lets the
@@ -121,7 +149,16 @@ func decodeTar(payload []byte, n int, expected uint32) *unpackedTar {
 	}
 	blocks := make(chan []byte, depth)
 	digest := make(chan [sha256.Size]byte, 1)
+	native := nativeDigest
 	go func() {
+		if native != nil {
+			if sum, ok := native(blocks); ok {
+				digest <- sum
+			} else {
+				close(digest)
+			}
+			return
+		}
 		h := sha256.New()
 		for b := range blocks {
 			h.Write(b)
@@ -129,18 +166,18 @@ func decodeTar(payload []byte, n int, expected uint32) *unpackedTar {
 		digest <- [sha256.Size]byte(h.Sum(nil))
 	}()
 	var crc uint32
-	reader := inflate(payload, n, func(b []byte) {
+	data := inflate(payload, n, func(b []byte) {
 		blocks <- b
 		crc = crc32.Update(crc, crc32.IEEETable, b)
 	})
 	close(blocks)
-	if reader == nil || crc != expected {
+	if data == nil || crc != expected {
 		return nil
 	}
-	return &unpackedTar{reader, digest}
+	return &unpackedTar{bytes.NewReader(data), data, digest}
 }
 
-func inflate(payload []byte, n int, consume func([]byte)) io.Reader {
+func inflate(payload []byte, n int, consume func([]byte)) []byte {
 	out := make([]byte, n+2)
 	// On amd64 under binary translation the digest dominates startup.
 	// Keep a single decoder and overlap it with hashing on that platform.
@@ -152,7 +189,7 @@ func inflate(payload []byte, n int, consume func([]byte)) io.Reader {
 		if decodeChunk(payload, out[:n+1], nil, consume) != n {
 			return nil
 		}
-		return bytes.NewReader(out[:n])
+		return out[:n]
 	}
 	size := int(binary.LittleEndian.Uint16(payload[split+1:]))
 	end := split + 5 + size
@@ -171,7 +208,8 @@ func inflate(payload []byte, n int, consume func([]byte)) io.Reader {
 		return nil
 	}
 	consume(tail[size:b])
-	return io.MultiReader(bytes.NewReader(out[:a]), bytes.NewReader(tail[size:b]))
+	copy(out[a:n], tail[size:b])
+	return out[:n]
 }
 
 // decodeChunk returns the length of one complete raw DEFLATE stream, or -1.
@@ -179,7 +217,7 @@ func inflate(payload []byte, n int, consume func([]byte)) io.Reader {
 func decodeChunk(data, out, last []byte, consume func([]byte)) int {
 	var stream compressionStream
 	const decode, deflate, final = 1, 0x205, 1
-	status, _, _ := compressionCall(initStream, uintptr(unsafe.Pointer(&stream)), decode, deflate)
+	status, _, _ := archiveCall(initStream, uintptr(unsafe.Pointer(&stream)), decode, deflate)
 	if status != 0 {
 		return -1
 	}
@@ -203,7 +241,7 @@ func decodeChunk(data, out, last []byte, consume func([]byte)) int {
 			stream.dstSize = min(archiveBlockSize, stream.dstSize)
 		}
 		in, left := stream.srcSize, stream.dstSize
-		status, _, _ = compressionCall(processStream, uintptr(unsafe.Pointer(&stream)), flags, 0)
+		status, _, _ = archiveCall(processStream, uintptr(unsafe.Pointer(&stream)), flags, 0)
 		produced := int(left - stream.dstSize)
 		if consume != nil && produced > 0 {
 			consume(out[written : written+produced])
@@ -214,7 +252,7 @@ func decodeChunk(data, out, last []byte, consume func([]byte)) int {
 		}
 	}
 	valid := flags == final && status == 1 && stream.srcSize == 0 && written < len(out)
-	compressionCall(destroyStream, uintptr(unsafe.Pointer(&stream)), 0, 0)
+	archiveCall(destroyStream, uintptr(unsafe.Pointer(&stream)), 0, 0)
 	runtime.KeepAlive(data)
 	runtime.KeepAlive(last)
 	runtime.KeepAlive(out)

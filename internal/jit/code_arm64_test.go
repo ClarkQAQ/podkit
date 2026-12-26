@@ -134,6 +134,115 @@ func TestNativeIndirectBranch(t *testing.T) {
 	if n := invoke(entry, &c, &e.table); n != 3 || c.PC != base+4 || c.X[0] != 1 {
 		t.Fatalf("indirect chain: n=%d pc=%x x0=%d", n, c.PC, c.X[0])
 	}
+	// Evict the regular dispatch entry. A full-key hit can still chain,
+	// unless this invocation exhausted its budget or the cache was reset.
+	*slot = cachedBlock{}
+	run := func(dest, limit uint64, want int) {
+		t.Helper()
+		e.table.limit = limit
+		c.PC, c.X[30] = base, dest
+		if n := invoke(entry, &c, &e.table); n != want || n == 1 && c.PC != dest {
+			t.Fatalf("target=%x limit=%d n=%d pc=%x", dest, limit, n, c.PC)
+		}
+	}
+	run(addr, 64, 3)
+	run(addr, 0, 1)
+	run(addr+4, 64, 1)
+	e.dispatch.clear(e.generation + 1)
+	run(addr, 64, 1)
+	run(^uint64(0), 64, 1)
+}
+
+func TestNativeLoadHint(t *testing.T) {
+	const load, store = pageSize, pageSize + 8
+	const a, alias = 2 * pageSize, 258 * pageSize
+	s := mappedProgram(t, 0xf9400022) // LDR X2,[X1]
+	defer s.Release()
+	if !s.Put32(store, 0xf9000022) || !s.Put32(store+4, 0xd4000001) ||
+		!s.Map(a, pageSize, memory.Read|memory.Write, false) || !s.Put64(a, 11) ||
+		!s.Map(alias, pageSize, memory.Read|memory.Write, false) || !s.Put64(alias, 22) {
+		t.Fatal("map data and store")
+	}
+	child := s.Fork()
+	defer child.Release()
+	e := newEngine(t)
+	run := func(pc, addr, initial, want uint64, steps int) {
+		t.Helper()
+		c := arm64.CPU{PC: pc}
+		c.X[1], c.X[2] = addr, initial
+		n, fallback := e.RunUntilFallback(&c, s, 64)
+		if n != steps || !fallback || c.PC != pc+uint64(steps)*4 || c.X[2] != want {
+			t.Fatalf("pc=%x addr=%x n=%d next=%x x2=%d fallback=%v", pc, addr, n, c.PC, c.X[2], fallback)
+		}
+	}
+	run(load, a, 0, 11, 1)
+	clear(e.table.pages[:])
+	run(load, a, 0, 11, 1)
+	if e.table.pages[a/pageSize].tag != 0 {
+		t.Fatal("warm load used the regular TLB")
+	}
+	run(load, alias, 0, 22, 1)
+	run(load, a, 0, 11, 1)
+	run(load, a+pageSize-4, 33, 33, 0)
+	run(store, a, 44, 44, 1)
+	run(load, a, 0, 44, 1)
+	if child.Uint64(a) != 11 {
+		t.Fatal("copy-on-write affected child")
+	}
+	if !s.Protect(a, pageSize, memory.Write) {
+		t.Fatal("change protection")
+	}
+	e.InvalidateMemory()
+	run(load, a, 55, 55, 0)
+	run(load, ^uint64(7), 66, 66, 0)
+}
+
+func TestNativeReadPrefetch(t *testing.T) {
+	const p = pageSize
+	const rw = memory.Read | memory.Write
+	s := memory.New(2)
+	defer s.Release()
+	if !s.Map(0, 3*p, rw, false) || !s.Map(3*p, p, rw, true) ||
+		!s.Map(4*p, 2*p, rw, false) || !s.Map(261*p, p, rw, false) {
+		t.Fatal("map neighbours")
+	}
+	for _, i := range []uint64{0, 1, 2, 3, 5, 261} {
+		if !s.Put64(i*p, i+1) {
+			t.Fatal("seed page", i)
+		}
+	}
+	if !s.Protect(2*p, p, memory.Write) {
+		t.Fatal("write-only page")
+	}
+	var table tlb
+	fill := func(page uint64) {
+		t.Helper()
+		ptr := s.Pointer(page*p, p, false)
+		if ptr == 0 {
+			t.Fatal("missing page", page)
+		}
+		table.update(page, uint64(ptr), false, s)
+	}
+	fill(261)
+	fill(0)
+	if slot := table.pages[1]; slot.tag != ^uint64(1) || slot.read+p != uint64(s.Pointer(p, p, false)) || slot.write != 0 {
+		t.Fatal("invalid neighbouring translation", slot)
+	}
+	for _, i := range []int{2, 3, 4, 6, 7} {
+		if table.pages[i] != (translation{}) {
+			t.Fatal("prefetched protected, shared, absent or lazy page", i)
+		}
+	}
+	if s.PageAt(4*p).Data != nil || table.pages[5].tag != ^uint64(261) {
+		t.Fatal("prefetch faulted a page or evicted an active translation")
+	}
+	clear(table.pages[:])
+	s.Traps = map[uint64]memory.Trap{4 * p: {Missing: true}}
+	defer func() { s.Traps = nil }()
+	fill(0)
+	if table.pages[1].tag != 0 {
+		t.Fatal("prefetched a monitored address space")
+	}
 }
 
 func TestNativeRegisters(t *testing.T) {
@@ -260,6 +369,58 @@ func TestNativeGroupedAccess(t *testing.T) {
 	before := e.table.blocks
 	if n := e.Run(&c, m); n != len(m.code) || c.X[11] != 123 || c.X[12] != 456 || e.table.blocks != before+1 {
 		t.Fatalf("warm stack slots: n=%d x11=%x x12=%x blocks=%d", n, c.X[11], c.X[12], e.table.blocks-before)
+	}
+}
+
+func TestNativeOffsetPair(t *testing.T) {
+	e := newEngine(t)
+	var c arm64.CPU
+	c.X[31] = pageSize - 16
+	c.X[19], c.X[20], c.X[21], c.X[22] = 111, 222, 333, 444
+	// The frame crosses a page, but every individual pair fits on one side.
+	// Store forward from SP+16, then load in reverse and pop the frame.
+	m := &testMemory{code: []uint32{
+		0xa90153f3, 0xa9025bf5, 0xa9005bf5,
+		0xa9420fe2, 0xa94107e0, 0xa8c11fe6,
+	}}
+	compare(t, e, m, c)
+	// A 4-byte pair offset cannot be reused as an 8-byte scaled base.
+	c.X[31] = 128
+	m.code = []uint32{0x2900d3f3, 0xf9000bf5, 0x294087e0, 0xf9400be2}
+	compare(t, e, m, c)
+
+	e.Invalidate()
+	c.X[31] = pageSize - 24
+	m.code = []uint32{0xa90153f3}
+	before := m.data
+	if n := e.Run(&c, m); n != 0 || c.PC != 0 || m.data != before {
+		t.Fatalf("partially committed a cross-page pair: n=%d pc=%#x", n, c.PC)
+	}
+}
+
+func TestNativeGroupPermissionChange(t *testing.T) {
+	// LDR X2,[X1,#8] then STR X3,[X1,#8] can share a span check but
+	// must not share a permission check.
+	s := mappedProgram(t, 0xf9400422)
+	defer s.Release()
+	const data = 2 * pageSize
+	if !s.Put32(pageSize+4, 0xf9000423) || !s.Put32(pageSize+8, 0xd4000001) ||
+		!s.Map(data, pageSize, memory.Read, false) {
+		t.Fatal("map protected data")
+	}
+	e := newEngine(t)
+	c := arm64.CPU{PC: pageSize}
+	c.X[1], c.X[2], c.X[3] = data, 11, 44
+	if n := e.Run(&c, s); n != 1 || c.PC != pageSize+4 || c.X[2] != 0 || s.Uint64(data+8) != 0 {
+		t.Fatalf("write to a protected field: n=%d pc=%x x2=%d", n, c.PC, c.X[2])
+	}
+	if !s.Protect(data, pageSize, memory.Read|memory.Write) {
+		t.Fatal("make data writable")
+	}
+	e.InvalidateMemory()
+	c.PC = pageSize
+	if n := e.Run(&c, s); n != 2 || s.Uint64(data+8) != 44 {
+		t.Fatalf("store after mprotect: n=%d data=%d", n, s.Uint64(data+8))
 	}
 }
 

@@ -5,6 +5,8 @@ Each directory contains a standalone Go program. Run these commands from the rep
 ```sh
 export CGO_ENABLED=0
 go run ./examples/oci --home ./state
+go run ./examples/oci --home ./state --platform linux/amd64 -- uname -sm
+go run ./examples/oci --home ./state --platform linux/arm64 -- uname -sm
 go run ./examples/oci --home ./state -- sh -c 'cat /etc/alpine-release && id'
 ```
 
@@ -12,7 +14,7 @@ The examples share an Alpine 3.22 image cache under `./state`. The first run pul
 
 | Example | What to try | Output |
 | --- | --- | --- |
-| [oci](oci/main.go) | Run `uname -sm` or pass a command after `--`. | `Linux aarch64` |
+| [oci](oci/main.go) | Run `uname -sm` or pass a command after `--`. | `Linux aarch64` or `Linux x86_64` |
 | [persist](persist/main.go) | Reopen the named container `sdk-counter` and read a file written by the previous VM. | `visits=1`, then `visits=2` |
 | [service](service/main.go) | Publish guest port 8080 on a free host TCP port and send an HTTP request. | `hello from PodKit` |
 | [network](network/main.go) | Connect two guests on a temporary network using the DNS alias `api`. | `hello` |

@@ -8,6 +8,14 @@ import (
 // Serialize atomic read-modify-write instructions across virtual CPUs.
 var atomicMu sync.Mutex
 
+// NeedsSerialStep identifies traps and interpreter operations that must
+// run after all native blocks have stopped. In particular the interpreter's
+// read/modify/write sequence cannot race a native exclusive store.
+func NeedsSerialStep(op uint32) bool {
+	return op == 0xd4000001 || op&0x3f000000 == 0x08000000 ||
+		op&0x3f200c00 == 0x38200000 || op&0xfffff01f == 0xd503301f
+}
+
 func (c *CPU) exclusive(op uint32, m Memory) error {
 	atomicMu.Lock()
 	defer atomicMu.Unlock()

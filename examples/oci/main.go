@@ -15,14 +15,15 @@ import (
 
 func main() {
 	home := flag.String("home", "./state", "PodKit data directory")
+	platform := flag.String("platform", "", "Linux guest platform (linux/arm64 or linux/amd64)")
 	flag.Parse()
-	if err := run(context.Background(), storage.Home(*home), flag.Args()); err != nil {
+	if err := run(context.Background(), storage.Home(*home), *platform, flag.Args()); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, home storage.Home, args []string) error {
-	image, err := oci.Pull(ctx, "alpine:3.22", oci.Options{Home: home})
+func run(ctx context.Context, home storage.Home, platform string, args []string) error {
+	image, err := oci.Pull(ctx, "alpine:3.22", oci.Options{Home: home, Platform: platform})
 	if err != nil {
 		return err
 	}

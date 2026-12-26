@@ -21,6 +21,10 @@ import (
 
 const module = "github.com/ClarkQAQ/podkit"
 
+type guest struct {
+	platform, machine, archive, home string
+}
+
 func main() {
 	if err := check(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -38,28 +42,30 @@ func check() error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	archive, err := testguest.Path()
-	if err != nil {
-		return err
-	}
-	if err := os.Setenv("PODKIT_TEST_ROOTFS", archive); err != nil {
-		return err
-	}
-	if err := cacheFixture(tmp); err != nil {
-		return err
+	guests := []guest{{platform: "linux/arm64", machine: "aarch64"}, {platform: "linux/amd64", machine: "x86_64"}}
+	for i := range guests {
+		g := &guests[i]
+		g.home = filepath.Join(tmp, g.machine)
+		g.archive, err = testguest.PathFor(g.platform)
+		if err != nil {
+			return err
+		}
+		if err := cacheFixture(*g); err != nil {
+			return fmt.Errorf("cache %s: %w", g.platform, err)
+		}
 	}
 	for _, example := range []struct {
 		name    string
 		outputs []string
 	}{
-		{"oci", []string{"Linux aarch64\n"}},
+		{"oci", []string{"Linux %s\n"}},
 		{"archive", []string{"offline\n"}},
 		{"persist", []string{"visits=1\n", "visits=2\n"}},
 		{"snapshot", []string{"restored: hello\n"}},
 		{"service", []string{"hello from PodKit\n"}},
 		{"network", []string{"hello\n"}},
 	} {
-		if err := sdk(root, tmp, archive, example.name, example.outputs...); err != nil {
+		if err := sdk(root, tmp, guests, example.name, example.outputs...); err != nil {
 			return fmt.Errorf("SDK %s: %w", example.name, err)
 		}
 	}
@@ -76,7 +82,7 @@ func check() error {
 			if err := cmd.Run(); err != nil {
 				result = errors.Join(result, fmt.Errorf("build %s/%s: %w", system, arch, err))
 			} else if system == runtime.GOOS && arch == runtime.GOARCH {
-				result = errors.Join(result, cli(tmp, executable(dir, "podkit"), archive))
+				result = errors.Join(result, cli(tmp, executable(dir, "podkit"), guests))
 			}
 		}
 	}
@@ -102,19 +108,19 @@ func executable(dir, name string) string {
 	return filepath.Join(dir, name)
 }
 
-func cacheFixture(tmp string) error {
-	root, err := testguest.Reader()
+func cacheFixture(g guest) error {
+	root, err := testguest.ReaderFor(g.platform)
 	if err != nil {
 		return err
 	}
-	img, err := oci.Import(context.Background(), root, "alpine:3.22", oci.Options{Home: storage.Home(tmp)})
+	img, err := oci.Import(context.Background(), root, "alpine:3.22", oci.Options{Home: storage.Home(g.home), Platform: g.platform})
 	if err != nil {
 		return err
 	}
 	return img.Close()
 }
 
-func sdk(root, tmp, archive, name string, outputs ...string) error {
+func sdk(root, tmp string, guests []guest, name string, outputs ...string) error {
 	fmt.Println("SDK", name)
 	dir := filepath.Join(tmp, "sdk-"+name)
 	if err := os.Mkdir(dir, 0700); err != nil {
@@ -143,55 +149,68 @@ func sdk(root, tmp, archive, name string, outputs ...string) error {
 	if err := goCommand(dir, "build", "-mod=readonly", "-o", bin, ".").Run(); err != nil {
 		return err
 	}
-	if err := checkBinary(bin, archive); err != nil {
+	if err := checkBinary(bin, guests); err != nil {
 		return err
 	}
-	for _, want := range outputs {
-		if err := run(tmp, bin, []string{"--home", tmp}, "", want, "", 0); err != nil {
-			return err
+	for _, g := range guests {
+		for _, want := range outputs {
+			if err := run(tmp, bin, []string{"--home", g.home}, "", strings.ReplaceAll(want, "%s", g.machine), "", 0); err != nil {
+				return fmt.Errorf("%s: %w", g.platform, err)
+			}
 		}
 	}
 	return nil
 }
 
-func checkBinary(bin, archive string) error {
-	data, err := os.ReadFile(archive)
-	if err != nil {
-		return err
-	}
+func checkBinary(bin string, guests []guest) error {
 	program, err := os.ReadFile(bin)
 	if err != nil {
 		return err
 	}
-	if bytes.Contains(program, data) {
-		return errors.New("unexpected root filesystem contents in executable")
+	for _, g := range guests {
+		data, err := os.ReadFile(g.archive)
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(program, data) {
+			return fmt.Errorf("unexpected %s root filesystem contents in executable", g.platform)
+		}
 	}
 	fmt.Printf("%s: %d bytes\n", filepath.Base(bin), len(program))
 	return nil
 }
 
-func cli(tmp, bin, archive string) error {
-	fmt.Println("offline CLI")
-	if err := checkBinary(bin, archive); err != nil {
+func cli(tmp, bin string, guests []guest) error {
+	if err := checkBinary(bin, guests); err != nil {
 		return err
 	}
-	args := []string{"--rootfs", archive, "--network", "off", "--", "/bin/sh", "-c", "cat /etc/alpine-release && uname -m && cat && echo diagnostic >&2 && exit 7"}
-	if err := run(tmp, bin, args, "stdin\n", "3.24.4\naarch64\nstdin\n", "diagnostic\n", 7); err != nil {
+	for _, g := range guests {
+		fmt.Println("offline CLI", g.platform)
+		if err := guestCLI(tmp, bin, g); err != nil {
+			return fmt.Errorf("%s: %w", g.platform, err)
+		}
+	}
+	return nil
+}
+
+func guestCLI(tmp, bin string, g guest) error {
+	args := []string{"--platform", g.platform, "--rootfs", g.archive, "--network", "off", "--", "/bin/sh", "-c", "cat /etc/alpine-release && uname -m && cat && echo diagnostic >&2 && exit 7"}
+	if err := run(tmp, bin, args, "stdin\n", "3.24.4\n"+g.machine+"\nstdin\n", "diagnostic\n", 7); err != nil {
 		return err
 	}
-	if err := run(tmp, bin, []string{"--rootfs", archive, "--network", "off", "--interpreter"}, "uname -m\n", "aarch64\n", "", 0); err != nil {
+	if err := run(tmp, bin, []string{"--rootfs", g.archive, "--platform", g.platform, "--network", "off", "--interpreter"}, "uname -m\n", g.machine+"\n", "", 0); err != nil {
 		return err
 	}
 	for _, args := range [][]string{
-		{"--image", filepath.Join(tmp, "alpine.tar"), "--network", "off", "--", "uname", "-m"},
-		{"run", "--home", tmp, "--pull", "never", "--network", "off", "local/alpine:offline", "uname", "-m"},
+		{"--image", filepath.Join(g.home, "alpine.tar"), "--network", "off", "--", "uname", "-m"},
+		{"run", "--home", g.home, "--pull", "never", "--network", "off", "local/alpine:offline", "uname", "-m"},
 	} {
-		if err := run(tmp, bin, args, "", "aarch64\n", "", 0); err != nil {
+		if err := run(tmp, bin, args, "", g.machine+"\n", "", 0); err != nil {
 			return err
 		}
 	}
-	args = []string{"--restore", filepath.Join(tmp, "sdk.snap"), "--network", "off", "--", "cat", "/tmp/message"}
-	return run(tmp, bin, args, "", "hello\n", "", 0)
+	args = []string{"--restore", filepath.Join(g.home, "sdk.snap"), "--network", "off", "--", "sh", "-c", "uname -m && cat /tmp/message"}
+	return run(tmp, bin, args, "", g.machine+"\nhello\n", "", 0)
 }
 
 func run(tmp, bin string, args []string, input, stdout, stderr string, exit int) error {

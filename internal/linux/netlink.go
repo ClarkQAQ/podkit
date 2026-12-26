@@ -2,21 +2,26 @@ package linux
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"slices"
 
 	"github.com/ClarkQAQ/podkit/network"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 const (
-	nlmsgDone  = 3
-	rtmNewLink = 16
-	rtmGetLink = 18
-	rtmNewAddr = 20
-	rtmGetAddr = 22
+	nlmsgDone   = 3
+	rtmNewLink  = 16
+	rtmGetLink  = 18
+	rtmNewAddr  = 20
+	rtmGetAddr  = 22
+	rtmNewRoute = 24
+	rtmGetRoute = 26
 )
 
 func netlinkAddr(port uint32) []byte {
@@ -71,23 +76,126 @@ func txQueueLen(loopback bool) uint32 {
 	return network.GuestTXQueueLen
 }
 
-func (t *task) getTxQueueLen(ptr uint64) int64 {
-	var req [40]byte // struct ifreq
-	if !t.Read(ptr, req[:]) {
-		return -14
+func linkDetails(g *network.Guest, nic stack.NICInfo) (kind uint16, flags uint32, mac [6]byte) {
+	if nic.Flags.Loopback {
+		kind, flags = 772, 8 // ARPHRD_LOOPBACK
+	} else {
+		kind, flags = 1, 2|0x1000 // IFF_BROADCAST | IFF_MULTICAST
+		mac = g.Gateway.MAC()
+	}
+	if nic.Flags.Up {
+		flags |= 1
+	}
+	if nic.Flags.Running {
+		flags |= 0x40 | 0x10000 // IFF_RUNNING | IFF_LOWER_UP
+	}
+	return
+}
+
+func (t *task) interfaceIoctl(op, ptr uint64) int64 {
+	switch op {
+	case 0x8910, 0x8912, 0x8913, 0x8915, 0x8917, 0x8919, 0x891b, 0x891d, 0x8921, 0x8927, 0x8933, 0x8942, 0x8970:
+	default:
+		return -25
 	}
 	g, err := t.internet()
 	if err != nil {
 		return -100
 	}
+	nics := g.NICInfo()
+	if op == 0x8912 { // SIOCGIFCONF
+		return t.interfaceList(ptr, nics)
+	}
+	var req [40]byte // struct ifreq on arm64
+	if !t.Read(ptr, req[:]) {
+		return -14
+	}
 	name, _, _ := bytes.Cut(req[:16], []byte{0})
-	for _, nic := range g.NICInfo() {
-		if nic.Name == string(name) {
-			le.PutUint32(req[16:], txQueueLen(nic.Flags.Loopback))
+	for id, nic := range nics {
+		if op == 0x8910 { // SIOCGIFNAME
+			if uint32(id) != le.Uint32(req[16:]) {
+				continue
+			}
+			clear(req[:16])
+			copy(req[:16], nic.Name)
 			return t.copyout(ptr, req[:])
 		}
+		if nic.Name != string(name) {
+			continue
+		}
+		kind, flags, mac := linkDetails(g, nic)
+		out := req[16:]
+		clear(out)
+		switch op {
+		case 0x8913: // SIOCGIFFLAGS
+			le.PutUint16(out, uint16(flags))
+		case 0x8915, 0x8917, 0x8919, 0x891b: // address, peer, broadcast, netmask
+			addr, err := g.GetMainNICAddress(id, ipv4.ProtocolNumber)
+			if err != nil || addr.Address.Len() != 4 {
+				return -99
+			}
+			le.PutUint16(out, afInet)
+			subnet := addr.Subnet()
+			switch op {
+			case 0x891b:
+				mask := subnet.Mask()
+				copy(out[4:], mask.AsSlice())
+			case 0x8919:
+				if !nic.Flags.Loopback && addr.PrefixLen < 31 {
+					ip := subnet.Broadcast()
+					copy(out[4:], ip.AsSlice())
+				}
+			default:
+				copy(out[4:], addr.Address.AsSlice())
+			}
+		case 0x891d, 0x8970: // metric and hardware map are zero for these virtual devices.
+		case 0x8921: // SIOCGIFMTU
+			le.PutUint32(out, nic.MTU)
+		case 0x8927: // SIOCGIFHWADDR
+			le.PutUint16(out, kind)
+			copy(out[2:], mac[:])
+		case 0x8933: // SIOCGIFINDEX
+			le.PutUint32(out, uint32(id))
+		case 0x8942: // SIOCGIFTXQLEN
+			le.PutUint32(out, txQueueLen(nic.Flags.Loopback))
+		}
+		return t.copyout(ptr, req[:])
 	}
 	return -19 // ENODEV
+}
+
+func (t *task) interfaceList(ptr uint64, nics map[tcpip.NICID]stack.NICInfo) int64 {
+	var conf [16]byte
+	if !t.Read(ptr, conf[:]) {
+		return -14
+	}
+	limit, addr := int32(le.Uint32(conf[:])), le.Uint64(conf[8:])
+	var used int32
+	for _, id := range slices.Sorted(maps.Keys(nics)) {
+		nic := nics[id]
+		for _, p := range nic.ProtocolAddresses {
+			if p.Protocol != ipv4.ProtocolNumber {
+				continue
+			}
+			var entry [40]byte
+			if addr != 0 {
+				if limit-used < int32(len(entry)) {
+					break
+				}
+				copy(entry[:16], nic.Name)
+				le.PutUint16(entry[16:], afInet)
+				copy(entry[20:], p.AddressWithPrefix.Address.AsSlice())
+				if !t.Write(addr+uint64(used), entry[:]) {
+					return -14
+				}
+			}
+			used += int32(len(entry))
+		}
+	}
+	if !t.Put32(ptr, uint32(used)) {
+		return -14
+	}
+	return 0
 }
 
 // NETLINK_ROUTE interface dumps for getifaddrs. Both rtgenmsg and the
@@ -97,7 +205,9 @@ func (t *task) sendNetlink(s *socket, req, dest []byte) int64 {
 		return -22
 	}
 	kind := le.Uint16(req[4:])
-	if kind != rtmGetLink && kind != rtmGetAddr || le.Uint16(req[6:])&0x301 != 0x301 {
+	flags := le.Uint16(req[6:])
+	dump := flags&0x300 == 0x300
+	if flags&1 == 0 || kind != rtmGetRoute && (!dump || kind != rtmGetLink && kind != rtmGetAddr) {
 		return -95
 	}
 	if err := t.connectNetlink(s, dest); err != 0 {
@@ -110,33 +220,24 @@ func (t *task) sendNetlink(s *socket, req, dest []byte) int64 {
 	reply := func(kind uint16, b []byte) {
 		le.PutUint32(b, uint32(len(b)))
 		le.PutUint16(b[4:], kind)
-		le.PutUint16(b[6:], 2) // NLM_F_MULTI
+		if dump {
+			le.PutUint16(b[6:], 2) // NLM_F_MULTI
+		}
 		copy(b[8:12], req[8:12])
 		copy(b[12:16], s.local[4:8])
 		s.messages = append(s.messages, message{data: b, from: netlinkAddr(0)})
 	}
 	nics := g.NICInfo()
+	if kind == rtmGetRoute {
+		return netlinkRoutes(g, nics, req, dump, reply)
+	}
 	for _, id := range slices.Sorted(maps.Keys(nics)) {
 		nic := nics[id]
 		name := append([]byte(nic.Name), 0)
 		if kind == rtmGetLink {
 			b := make([]byte, 32)
-			var flags uint32
-			var mac [6]byte
-			if nic.Flags.Loopback {
-				le.PutUint16(b[18:], 772) // ARPHRD_LOOPBACK
-				flags |= 8
-			} else {
-				le.PutUint16(b[18:], 1) // ARPHRD_ETHER
-				flags |= 2 | 0x1000     // IFF_BROADCAST | IFF_MULTICAST
-				mac = g.Gateway.MAC()
-			}
-			if nic.Flags.Up {
-				flags |= 1
-			}
-			if nic.Flags.Running {
-				flags |= 0x40 | 0x10000 // IFF_RUNNING | IFF_LOWER_UP
-			}
+			kind, flags, mac := linkDetails(g, nic)
+			le.PutUint16(b[18:], kind)
 			le.PutUint32(b[20:], uint32(id))
 			le.PutUint32(b[24:], flags)
 			b = netlinkAttr(b, 1, mac[:])                                                // IFLA_ADDRESS
@@ -176,4 +277,98 @@ func (t *task) sendNetlink(s *socket, req, dest []byte) int64 {
 	}
 	reply(nlmsgDone, make([]byte, 20))
 	return int64(len(req))
+}
+
+// Route dumps and destination lookups share the guest stack's actual routes.
+func netlinkRoutes(g *network.Guest, nics map[tcpip.NICID]stack.NICInfo, req []byte, dump bool, reply func(uint16, []byte)) int64 {
+	var target tcpip.Address
+	if !dump {
+		length := int(le.Uint32(req))
+		if length < 28 {
+			return -22
+		}
+		for attrs := req[28:length]; len(attrs) >= 4; {
+			n := int(le.Uint16(attrs))
+			if n < 4 || n > len(attrs) {
+				return -22
+			}
+			if le.Uint16(attrs[2:]) == 1 { // RTA_DST
+				if n != 8 && n != 20 {
+					return -22
+				}
+				target = tcpip.AddrFromSlice(attrs[4:n])
+			}
+			attrs = attrs[min((n+3)&^3, len(attrs)):]
+		}
+		if target.Len() == 0 {
+			return -22
+		}
+	}
+	for _, r := range g.GetRouteTable() {
+		dst := r.Destination.ID()
+		prefix := r.Destination.Prefix()
+		family, proto := byte(afInet), ipv4.ProtocolNumber
+		if dst.Len() == 16 {
+			family, proto = afInet6, ipv6.ProtocolNumber
+		}
+		if req[16] != 0 && req[16] != family {
+			continue
+		}
+		if !dump {
+			if !r.Destination.Contains(target) {
+				continue
+			}
+			dst, prefix = target, target.Len()*8
+		}
+		b := make([]byte, 28)
+		b[16], b[17] = family, byte(prefix)
+		b[20], b[21], b[22], b[23] = 254, 2, 253, 1 // main table, kernel, link, unicast
+		if nics[r.NIC].Flags.Loopback {
+			b[20], b[22], b[23] = 255, 254, 2 // local table, host, local
+		}
+		if prefix != 0 {
+			b = netlinkAttr(b, 1, dst.AsSlice())
+		}
+		b = netlinkAttr(b, 4, le.AppendUint32(nil, uint32(r.NIC)))
+		if r.Gateway.Len() != 0 {
+			b[22] = 0
+			b = netlinkAttr(b, 5, r.Gateway.AsSlice())
+		}
+		if src, err := g.GetMainNICAddress(r.NIC, proto); err == nil {
+			b = netlinkAttr(b, 7, src.Address.AsSlice())
+		}
+		reply(rtmNewRoute, b)
+		if !dump {
+			return int64(len(req))
+		}
+	}
+	if !dump {
+		return -101
+	}
+	reply(nlmsgDone, make([]byte, 20))
+	return int64(len(req))
+}
+
+func (t *task) procRoutes() []byte {
+	data := []byte("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n")
+	g, err := t.internet()
+	if err != nil {
+		return data
+	}
+	nics := g.NICInfo()
+	for _, r := range g.GetRouteTable() {
+		dst := r.Destination.ID()
+		nic := nics[r.NIC]
+		if dst.Len() != 4 || nic.Flags.Loopback {
+			continue
+		}
+		gateway, flags := uint32(0), 1
+		if r.Gateway.Len() == 4 {
+			gateway = le.Uint32(r.Gateway.AsSlice())
+			flags |= 2
+		}
+		mask := r.Destination.Mask()
+		data = fmt.Appendf(data, "%s\t%08X\t%08X\t%04X\t0\t0\t0\t%08X\t%d\t0\t0\n", nic.Name, le.Uint32(dst.AsSlice()), gateway, flags, le.Uint32(mask.AsSlice()), r.MTU)
+	}
+	return data
 }

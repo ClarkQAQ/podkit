@@ -167,14 +167,14 @@ func TestHomeSnapshot(t *testing.T) {
 	}
 	cwd := t.TempDir()
 	snap := filepath.Join("sessions", "test.snap")
-	checkCLI(t, cwd, 0, "", "--rootfs", root, "--network", "off", "--home", "home", "--save", snap, "--", "sh", "-c", "echo saved >/tmp/marker")
+	checkCLI(t, cwd, 0, "", "--rootfs", root, "--platform", "linux/arm64", "--network", "off", "--home", "home", "--save", snap, "--", "sh", "-c", "echo saved >/tmp/marker")
 	if _, err := os.Stat(filepath.Join(cwd, "home", snap)); err != nil {
 		t.Fatal(err)
 	}
 	checkCLI(t, cwd, 0, "saved\n", "--network", "off", "--home", "home", "--restore", snap, "--", "cat", "/tmp/marker")
 	absolute := filepath.Join(cwd, "outside.ugfs")
-	checkCLI(t, cwd, 0, "", "--rootfs", root, "--network", "off", "--home", "home", "--data", absolute, "--", "sh", "-c", "echo disk >/tmp/marker")
-	checkCLI(t, cwd, 0, "disk\n", "--rootfs", root, "--network", "off", "--home", "other", "--data", absolute, "--", "cat", "/tmp/marker")
+	checkCLI(t, cwd, 0, "", "--rootfs", root, "--platform", "linux/arm64", "--network", "off", "--home", "home", "--data", absolute, "--", "sh", "-c", "echo disk >/tmp/marker")
+	checkCLI(t, cwd, 0, "disk\n", "--rootfs", root, "--platform", "linux/arm64", "--network", "off", "--home", "other", "--data", absolute, "--", "cat", "/tmp/marker")
 }
 
 func TestParsePort(t *testing.T) {

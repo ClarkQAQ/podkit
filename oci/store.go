@@ -1,7 +1,6 @@
 package oci
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,25 +21,10 @@ func withStoreLock(dir string, fn func() error) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	return withLockFile(dir, os.O_RDWR|os.O_CREATE, fn)
+	return filelock.WithStore(dir, os.O_RDWR|os.O_CREATE, fn)
 }
 
 // Older stores may have no lock yet. A query must not create one.
 func withStoreReadLock(dir string, fn func() error) error {
-	return withLockFile(dir, os.O_RDONLY, fn)
-}
-
-func withLockFile(dir string, flags int, fn func() error) error {
-	f, err := os.OpenFile(filepath.Join(dir, ".store.lock"), flags, 0600)
-	if flags == os.O_RDONLY && errors.Is(err, os.ErrNotExist) {
-		return fn()
-	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := filelock.Lock(f); err != nil {
-		return err
-	}
-	return fn()
+	return filelock.WithStore(dir, os.O_RDONLY, fn)
 }

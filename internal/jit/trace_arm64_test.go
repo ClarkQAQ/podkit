@@ -100,7 +100,7 @@ func TestNativeFold(t *testing.T) {
 	for i, op := range ops {
 		s.Put32(uint64(i)*4, op)
 	}
-	probe := compiler{page: &codePage{data: *s.CodePage(0)}}
+	probe := compiler{page: &codePage{offsets: &emptyOffsets, data: *s.CodePage(0)}}
 	if !probe.fold() {
 		t.Fatal("multiword arithmetic not folded")
 	}
@@ -194,7 +194,7 @@ func TestNativeHotConditional(t *testing.T) {
 		for i, op := range []uint32{branch, 0xd2800041, 0x14000002, 0xd2800021, 0x91000421} {
 			s.Put32(uint64(i)*4, op)
 		}
-		p := &codePage{data: *s.CodePage(0), visits: new([pageSize / 4]uint8), pageID: 1}
+		p := &codePage{offsets: &emptyOffsets, data: *s.CodePage(0), visits: new([pageSize / 4]uint8), pageID: 1}
 		p.visits[0], p.visits[3] = 10, 10
 		e.dispatch.pages[0] = p
 		if e.lookup(0, s) == 0 || len(p.links[3]) != 0 {

@@ -3,6 +3,9 @@ package jit
 import (
 	"encoding/binary"
 	"math/bits"
+	"unsafe"
+
+	"github.com/ClarkQAQ/podkit/internal/memory"
 )
 
 // X6 reserves eleven bits for the budget and one for exhaustion. The
@@ -38,6 +41,14 @@ func (t *tlb) update(page, ptr uint64, write bool, m Memory) {
 	p := &t.pages[page&255]
 	base := page * pageSize
 	if write {
+		// A write fault can detach a COW page. Other load sites may
+		// still remember the old host address, even after TLB eviction.
+		if s, ok := m.(*memory.Space); !ok {
+			clear(t.loads[:])
+		} else if s.Version != t.version {
+			clear(t.loads[:])
+			t.version = s.Version
+		}
 		p.write, p.extra = ^page, ptr-base
 		ptr = uint64(m.Pointer(base, pageSize, false))
 		if ptr == 0 {
@@ -46,6 +57,29 @@ func (t *tlb) update(page, ptr uint64, write bool, m Memory) {
 		}
 	}
 	p.tag, p.read = ^page, ptr-base
+	if !write {
+		if s, ok := m.(*memory.Space); ok && s.Traps == nil {
+			t.prefetch(s, page)
+		}
+	}
+}
+
+// Loading an ELF image often walks neighbouring pages. Fill empty read
+// slots without faulting pages in, installing write access or evicting a hit.
+func (t *tlb) prefetch(s *memory.Space, page uint64) {
+	const count = 8
+	start := page &^ (count - 1)
+	for i := start; i < start+count; i++ {
+		slot := &t.pages[i&255]
+		if slot.tag != 0 {
+			continue
+		}
+		p := s.PageAt(i * pageSize)
+		if p == nil || p.Prot&memory.Read == 0 || p.Shared || p.Data == nil {
+			continue
+		}
+		slot.tag, slot.read = ^i, uint64(uintptr(unsafe.Pointer(p.Data)))-i*pageSize
+	}
 }
 
 type armBranch struct {
@@ -73,11 +107,29 @@ type archCompiler struct {
 	misses    [maxInstructions]armMiss
 	nmiss     int
 	groupBase uint32 // host register whose translated address is held in X5
+	groupBias uint32 // first byte covered by the translation, relative to groupBase
 }
 
-type archTLB struct{}
+// Cache the last matching translation and indirect target by instruction
+// site. Each hit must still match the complete virtual page or guest PC.
+const hintCount = 128
 
-func (*archTLB) invalidateHints() {}
+type archTLB struct {
+	loads    [hintCount]struct{ tag, bias uint64 }
+	branches [hintCount]cachedBlock
+	version  uint64
+}
+
+func (t *archTLB) invalidateHints() {
+	clear(t.loads[:])
+	clear(t.branches[:])
+	t.version = 0
+}
+
+// Scaled LDR/STR offsets from X4. Both kinds of hints occupy two words.
+func hintOffset(base uintptr, pc uint64) uint32 {
+	return uint32(base/8) + 2*uint32((pc>>2^pc>>13)&(hintCount-1))
+}
 
 type archCache struct{}
 
@@ -195,10 +247,21 @@ func (b *compiler) jump(target int) {
 // Chaining never changes NZCV. A key mismatch, exhausted budget, or cached
 // interpreter fallback returns to invoke with the next PC plus one in X1.
 func (b *compiler) chain(pc uint64, dynamic bool) {
+	var slot, extra uint32
 	if dynamic {
+		slot = hintOffset(unsafe.Offsetof(tlb{}.branches), b.pc)
+		b.word(0xf9400082 | slot<<10)     // LDR X2,key
+		b.word(0xf9400085 | (slot+1)<<10) // LDR X5,entry
+		b.word(0xca010042)                // EOR X2,X2,X1
+		b.word(0xb50000a2)                // CBNZ X2,lookup
+		b.word(0x36580066)                // TBZ X6,#11,return
+		b.word(0xb4000045)                // CBZ X5,return (also covers a wrapped PC+1)
+		b.word(0xd61f00a0)                // BR X5
+		b.word(0xd65f03c0)
+		// For an aligned PC, adding one leaves the lookup bits intact.
 		b.word(0xca413822) // EOR X2,X1,X1,LSR #14
 		b.word(0xd3423c42) // UBFX X2,X2,#2,#14
-		b.word(0x91000421) // ADD X1,X1,#1
+		extra = 2 << 5     // Skip both stores on a miss or exhausted budget.
 	} else {
 		if b.local(pc) {
 			return
@@ -215,13 +278,17 @@ func (b *compiler) chain(pc uint64, dynamic bool) {
 		b.imm(1, pc+1)
 		b.imm(2, slot)
 	}
-	b.word(0xf9500c83) // LDR X3,[X4,#8216]
-	b.word(0x8b021062) // ADD X2,X3,X2,LSL #4
-	b.word(0x365800c6) // TBZ X6,#11,return
-	b.word(0xa9401443) // LDP X3,X5,[X2]
-	b.word(0xca010063) // EOR X3,X3,X1
-	b.word(0xb5000063) // CBNZ X3,return
-	b.word(0xb4000045) // CBZ X5,return
+	b.word(0xf9500c83)         // LDR X3,[X4,#8216]
+	b.word(0x8b021062)         // ADD X2,X3,X2,LSL #4
+	b.word(0x365800c6 + extra) // TBZ X6,#11,return
+	b.word(0xa9401443)         // LDP X3,X5,[X2]
+	b.word(0xca010063)         // EOR X3,X3,X1
+	b.word(0xb5000063 + extra) // CBNZ X3,return
+	b.word(0xb4000045 + extra) // CBZ X5,return
+	if dynamic {
+		b.word(0xf9000081 | slot<<10)     // STR X1,key
+		b.word(0xf9000085 | (slot+1)<<10) // STR X5,entry
+	}
 	b.word(0xd61f00a0) // BR X5
 	b.word(0xd65f03c0)
 }
@@ -252,8 +319,10 @@ func (b *compiler) branch(op uint32) bool {
 		return true
 	case op&0xfffffc1f == 0xd61f0000 || op&0xfffffc1f == 0xd63f0000 || op&0xfffffc1f == 0xd65f0000:
 		src := b.src(op>>5&31, 1, false)
-		if src != 1 {
-			b.word(0xaa0003e1 | src<<16)
+		if src == 31 {
+			b.imm(1, 1)
+		} else {
+			b.word(0x91000401 | src<<5) // Capture target+1 before BLR writes LR.
 		}
 		if op>>21&3 == 1 {
 			b.imm(hostReg[30], b.pc+4)
@@ -274,9 +343,12 @@ func (b *compiler) branch(op uint32) bool {
 	default:
 		return false
 	}
+	target := b.pc + delta
+	if target == b.start && b.registerLoop(op, cond) {
+		return true
+	}
 	// Conditional branches retain a side exit with the prefix's count.
 	// Follow an observed hot target by emitting the opposite condition.
-	target := b.pc + delta
 	redirect := b.nexits < len(b.exits) && (cond&0xff000000 != 0x54000000 || cond&15 < 14) && b.trace(target, false)
 	if redirect {
 		if cond&0xff000000 == 0x54000000 {
@@ -310,8 +382,6 @@ func (b *compiler) emit(op uint32) bool {
 	}
 	rd, rn, rm := op&31, op>>5&31, op>>16&31
 	w := op>>31 == 0
-	set := op>>29&1 != 0
-	srcSP, dstSP, useM, old := false, false, false, false
 	switch {
 	case op&0xffc00000 == 0xf9800000 || op&0xff000000 == 0xd8000000: // PRFM
 		return true
@@ -368,42 +438,6 @@ func (b *compiler) emit(op uint32) bool {
 		b.word(op&^31 | d)
 		b.save(rd, d)
 		return true
-	case op&0x1f800000 == 0x11000000:
-		srcSP, dstSP = true, !set
-	case op&0x1f200000 == 0x0b000000:
-		if op>>22&3 == 3 || w && op>>15&1 != 0 {
-			return false
-		}
-		useM = true
-	case op&0x1fe00000 == 0x0b200000:
-		if op>>10&7 > 4 {
-			return false
-		}
-		srcSP, dstSP, useM = true, !set, true
-	case op&0x1f000000 == 0x0a000000:
-		if w && op>>15&1 != 0 {
-			return false
-		}
-		useM = true
-	case op&0x1f800000 == 0x12000000:
-		s := op >> 10 & 63
-		l := bits.Len32(op>>22&1<<6|^s&63) - 1
-		if l < 1 || w && l > 5 || s&((1<<l)-1) == (1<<l)-1 {
-			return false
-		}
-		dstSP = op>>29&3 != 3
-	case op&0x1f800000 == 0x13000000:
-		if op>>29&3 == 3 || op>>22&1 != op>>31 || w && op&0x208000 != 0 {
-			return false
-		}
-		old = op>>29&3 == 1
-	case op&0x7fa00000 == 0x13800000:
-		if op>>22&1 != op>>31 || w && op>>15&1 != 0 {
-			return false
-		}
-		useM = true
-	case op&0x3fe00800 == 0x1a800000 || op&0x1fe0fc00 == 0x1a000000:
-		useM = true
 	case op&0x3fe00410 == 0x3a400000:
 		a := b.src(rn, 2, false)
 		if op>>11&1 == 0 {
@@ -411,37 +445,90 @@ func (b *compiler) emit(op uint32) bool {
 		}
 		b.word(op&^(31<<5) | a<<5)
 		return true
-	case op&0x7fe00000 == 0x1ac00000:
-		switch op >> 10 & 63 {
-		case 2, 3, 8, 9, 10, 11:
-			useM = true
-		default:
-			return false
-		}
-	case op&0x7fff0000 == 0x5ac00000:
-		n := op >> 10 & 63
-		if n > 5 || w && n == 3 {
-			return false
-		}
-	case op&0x7fe00000 == 0x1b000000 || op&0xff600000 == 0x9b200000:
-		op = op&^(31<<10) | b.src(op>>10&31, 5, false)<<10
-		useM = true
-	case op&0xff60fc00 == 0x9b407c00:
-		useM = true
-	default:
+	}
+	f, ok := integerForm(op)
+	if !ok {
 		return b.floating(op)
 	}
-	a := b.src(rn, 2, srcSP)
-	if useM {
+	if f.useA {
+		op = op&^(31<<10) | b.src(op>>10&31, 5, false)<<10
+	}
+	a := b.src(rn, 2, f.srcSP)
+	if f.useM {
 		op = op&^(31<<16) | b.src(rm, 3, false)<<16
 	}
-	d := dst(rd, dstSP)
-	if old && d == 1 {
+	d := dst(rd, f.dstSP)
+	if f.old && d == 1 {
 		b.src(rd, 1, false)
 	}
 	b.word(op&^1023 | a<<5 | d)
 	b.save(rd, d)
 	return true
+}
+
+type operandForm struct{ srcSP, dstSP, useM, useA, old bool }
+
+// Register-only operations can run unchanged once every operand has a host register.
+func integerForm(op uint32) (f operandForm, ok bool) {
+	w, set := op>>31 == 0, op>>29&1 != 0
+	switch {
+	case op&0x1f800000 == 0x11000000:
+		f.srcSP, f.dstSP = true, !set
+	case op&0x1f200000 == 0x0b000000:
+		if op>>22&3 == 3 || w && op>>15&1 != 0 {
+			return f, false
+		}
+		f.useM = true
+	case op&0x1fe00000 == 0x0b200000:
+		if op>>10&7 > 4 {
+			return f, false
+		}
+		f.srcSP, f.dstSP, f.useM = true, !set, true
+	case op&0x1f000000 == 0x0a000000:
+		if w && op>>15&1 != 0 {
+			return f, false
+		}
+		f.useM = true
+	case op&0x1f800000 == 0x12000000:
+		s := op >> 10 & 63
+		l := bits.Len32(op>>22&1<<6|^s&63) - 1
+		if l < 1 || w && l > 5 || s&((1<<l)-1) == (1<<l)-1 {
+			return f, false
+		}
+		f.dstSP = op>>29&3 != 3
+	case op&0x1f800000 == 0x13000000:
+		if op>>29&3 == 3 || op>>22&1 != op>>31 || w && op&0x208000 != 0 {
+			return f, false
+		}
+		f.old = op>>29&3 == 1
+	case op&0x7fa00000 == 0x13800000:
+		if op>>22&1 != op>>31 || w && op>>15&1 != 0 {
+			return f, false
+		}
+		f.useM = true
+	case op&0x3fe00800 == 0x1a800000 || op&0x1fe0fc00 == 0x1a000000:
+		f.useM = true
+	case op&0x7fe00000 == 0x1ac00000:
+		switch op >> 10 & 63 {
+		case 2, 3, 8, 9, 10, 11:
+			f.useM = true
+		default:
+			return f, false
+		}
+	case op&0x7fff0000 == 0x5ac00000:
+		n := op >> 10 & 63
+		if n > 5 || w && n == 3 {
+			return f, false
+		}
+	case op&0x7fe00000 == 0x1b000000 || op&0xff600000 == 0x9b200000:
+		f.useA = true
+		f.useM = true
+	case op&0xff60fc00 == 0x9b407c00:
+		f.useM = true
+	default:
+		return f, false
+	}
+	return f, true
 }
 
 // Only emit architecturally valid base FP/AdvSIMD encodings. General-purpose
@@ -553,13 +640,25 @@ func (b *compiler) groupAccess(a access) bool {
 	if off > 255-uint64(a.bytes()) || off&((1<<a.size)-1) != 0 {
 		return false
 	}
-	width := uint32(off) + a.bytes()
+	offset := uint32(off)
 	accessType := a.request() & 256
 
 	pre := a.update && !a.post
-	if !pre && b.groupBase == base && uint32(b.misses[b.nmiss-1].request)&256 == accessType {
+	if !a.update && b.groupBase == base && b.groupBias == 0 &&
+		offset+a.bytes() <= uint32(b.misses[b.nmiss-1].request)&255 &&
+		uint32(b.misses[b.nmiss-1].request)&256 != accessType {
+		// The previous span check covers this field. The new access
+		// still needs its own permission and ends the checked group.
+		if a.rn == 31 {
+			accessType |= stackSlot
+		}
+		b.translate(base, accessType|(offset+a.bytes()), true)
+		b.word(0x8b0000a5 | base<<16)
+	} else if !pre && b.groupBase == base && offset >= b.groupBias && b.groupBias&((1<<a.size)-1) == 0 &&
+		uint32(b.misses[b.nmiss-1].request)&256 == accessType {
+		offset -= b.groupBias
 		m := &b.misses[b.nmiss-1]
-		if width > uint32(m.request)&255 {
+		if width := offset + a.bytes(); width > uint32(m.request)&255 {
 			m.request = m.request&^255 | uint16(width)
 		}
 	} else {
@@ -567,18 +666,24 @@ func (b *compiler) groupAccess(a access) bool {
 			return false
 		}
 		addr := base
-		if pre {
+		b.groupBias = 0
+		// A pair may access the next page even though the frame starts
+		// in the previous one. Translate from the first touched byte.
+		if a.pair && offset != 0 {
+			b.groupBias, offset = offset, 0
+		}
+		if b.groupBias != 0 || pre {
 			b.offset(1, base, a.offset)
 			addr = 1
 		}
 		if a.rn == 31 {
 			accessType |= stackSlot
 		}
-		b.translate(addr, accessType|width, false)
+		b.translate(addr, accessType|(offset+a.bytes()), false)
 		b.word(0x8b0000a5 | addr<<16)
 		b.groupBase = base
 	}
-	index := uint32(off) >> a.size
+	index := offset >> a.size
 	if a.pair {
 		b.accessPair(a, index)
 	} else {
@@ -597,7 +702,10 @@ func (b *compiler) groupAccess(a access) bool {
 
 // The stack usually remains on one page across many blocks. Try the last
 // slot first and recompute its index on a tag mismatch.
-const stackSlot = 1 << 9
+const (
+	stackSlot = 1 << 9
+	loadHint  = 1 << 10
+)
 
 func (b *compiler) probe(addr, request, slot uint32, hash bool) {
 	if hash {
@@ -613,6 +721,13 @@ func (b *compiler) translate(addr, request uint32, aligned bool) {
 	b.groupBase = 0
 	if request&stackSlot != 0 {
 		b.probe(addr, request, 8, false)
+	} else if request <= 8 {
+		// Independent loads avoid waiting for a computed TLB index.
+		slot := hintOffset(unsafe.Offsetof(tlb{}.loads), b.pc)
+		b.word(0xf9400083 | slot<<10)
+		b.word(0xf9400085 | (slot+1)<<10)
+		b.word(0xca603063 | addr<<16)
+		request |= loadHint
 	} else {
 		b.probe(addr, request, 2, true)
 	}
@@ -709,8 +824,21 @@ func (b *compiler) slowPaths() {
 	}
 	for _, m := range b.misses[:b.nmiss] {
 		b.patch(int(m.tag), 0xb5000003)
-		if m.request&stackSlot != 0 {
+		if m.request&loadHint != 0 {
+			pc := b.start&^(pageSize-1) + uint64(m.pc)
+			slot := hintOffset(unsafe.Offsetof(tlb{}.loads), pc)
+			addr := uint32(m.address)
+			// Retain the indexed slot's own tag and bias as a pair.
+			b.word(0xd34c4c02 | addr<<5)
+			b.word(0x8b021482)
+			b.word(0xa9401443)
+			b.word(0xf9000083 | slot<<10)
+			b.word(0xf9000085 | (slot+1)<<10)
+			b.word(0xca603063 | addr<<16)
+		} else if m.request&stackSlot != 0 {
 			b.probe(uint32(m.address), uint32(m.request), 8, true)
+		}
+		if m.request&(stackSlot|loadHint) != 0 {
 			// Retry at the span check if the indexed slot matched.
 			back := uint32(int(m.tag) + 4 - len(b.code))
 			b.word(0xb4000003 | (back&0x1fffff)<<3) // CBZ X3
@@ -720,7 +848,7 @@ func (b *compiler) slowPaths() {
 			binary.LittleEndian.PutUint32(b.code[m.span:], 0x91000003|uint32(m.address)<<5|(width-1)<<10)
 			b.patch(int(m.span)+8, 0x37600003)
 		}
-		b.imm(2, uint64(m.request)&^stackSlot)
+		b.imm(2, uint64(m.request)&^(stackSlot|loadHint))
 		b.word(0xf9100082)
 		b.word(0xf9100480 | uint32(m.address))
 		b.retire(int(m.count))

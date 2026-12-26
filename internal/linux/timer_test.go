@@ -96,11 +96,11 @@ func TestRealTimer(t *testing.T) {
 		t.Fatal("unexpected itimerval")
 	}
 	const interval = 10*time.Second + 250*time.Millisecond
-	first := p.RealTimer.Deadline
+	first := p.Timers.Interval[0].Deadline
 	p.started = time.Now().Add(-first - 2*interval - time.Second)
-	p.checkAlarm()
+	p.checkTimers()
 	info := p.dequeueSignal(14)
-	if info.Code != 128 || p.Pending != 0 || p.RealTimer.Deadline != first+3*interval {
+	if info.Code != 128 || p.Pending != 0 || p.Timers.Interval[0].Deadline != first+3*interval {
 		t.Fatal("missed periods should send one SIGALRM and preserve the timer phase")
 	}
 
@@ -110,8 +110,8 @@ func TestRealTimer(t *testing.T) {
 		t.Fatal("lost previous timer interval")
 	}
 	p.started = p.started.Add(-6 * time.Second)
-	p.checkAlarm()
-	if p.Pending != 1<<13 || p.RealTimer.Deadline != 0 {
+	p.checkTimers()
+	if p.Pending != 1<<13 || p.Timers.Interval[0].Deadline != 0 {
 		t.Fatal("one-shot timer did not expire")
 	}
 }
@@ -127,19 +127,19 @@ func TestRealTimerSharing(t *testing.T) {
 	p.words(0x1000, 1, 0, 30, 0)
 	checkCall(t, p.tasks[2], 0, 103, 0, 0x1000)
 	checkCall(t, p, 3, 220, 17) // fork
-	if p.RealTimer == nil || p.RealTimer != p.tasks[2].RealTimer || p.tasks[3].RealTimer != nil {
+	if p.Timers == nil || p.Timers != p.tasks[2].Timers || p.tasks[3].Timers != nil {
 		t.Fatal("ITIMER_REAL must be shared by threads and cleared on fork")
 	}
 	p.Mask = 1 << 13
 	p.tasks[2].Stopped = false
 	p.started = p.started.Add(-31 * time.Second)
-	p.checkAlarm()
+	p.checkTimers()
 	p.tasks[2].Stopped = true
 	if p.Pending != 0 || p.tasks[2].Pending != 1<<13 {
 		t.Fatal("SIGALRM did not reach the unmasked thread")
 	}
 	checkCall(t, p, 0, 103, 0, 0)
-	if p.tasks[2].RealTimer.Deadline != 0 || p.tasks[2].RealTimer.Interval != 0 {
+	if p.tasks[2].Timers.Interval[0].Deadline != 0 || p.tasks[2].Timers.Interval[0].Interval != 0 {
 		t.Fatal("timer still armed after disarming from another thread")
 	}
 }
@@ -194,7 +194,7 @@ func TestNotificationSnapshot(t *testing.T) {
 	p.words(0x1000, 0, 0, 60, 0)
 	checkCall(t, p, 0, 86, 0, 0, 0x1000)
 	checkCall(t, p, 0, 103, 0, 0x1000)
-	p.tasks[2] = &task{Kernel: p.Kernel, Space: p.Space, taskState: taskState{ID: 2, Group: p.Group, Stopped: true, RealTimer: p.RealTimer}}
+	p.tasks[2] = &task{Kernel: p.Kernel, Space: p.Space, taskState: taskState{ID: 2, Group: p.Group, Stopped: true, Timers: p.Timers}}
 	checkCall(t, p, 1, 23, 0)
 	p.Mask = 1 << 9
 	p.Put64(0x1000, p.Mask)
@@ -238,10 +238,10 @@ func TestNotificationSnapshot(t *testing.T) {
 		t.Fatalf("restored timer remaining %v", left)
 	}
 	k.started = k.started.Add(-time.Minute)
-	if r.RealTimer == nil || r.RealTimer != k.tasks[2].RealTimer {
+	if r.Timers == nil || r.Timers != k.tasks[2].Timers {
 		t.Fatal("lost shared ITIMER_REAL on restore")
 	}
-	r.checkAlarm()
+	r.checkTimers()
 	if r.Pending != 1<<13 {
 		t.Fatal("restored ITIMER_REAL did not fire")
 	}

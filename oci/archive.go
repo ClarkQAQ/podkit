@@ -56,8 +56,9 @@ func (i *Image) writeTo(ctx context.Context, w io.Writer) (int64, error) {
 		return 0, err
 	}
 	layer := v1.Descriptor{MediaType: types.OCIUncompressedLayer, Digest: h, Size: n}
+	arch := strings.TrimPrefix(i.platform, "linux/")
 	raw, config, err := jsonBlob(types.OCIConfigJSON, v1.ConfigFile{
-		OS: "linux", Architecture: "arm64", Config: i.config,
+		OS: "linux", Architecture: arch, Config: i.config,
 		RootFS: v1.RootFS{Type: "layers", DiffIDs: []v1.Hash{h}},
 	})
 	if err != nil {
@@ -69,7 +70,7 @@ func (i *Image) writeTo(ctx context.Context, w io.Writer) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	desc.Platform = &v1.Platform{OS: "linux", Architecture: "arm64"}
+	desc.Platform = &v1.Platform{OS: "linux", Architecture: arch}
 	index := v1.IndexManifest{
 		SchemaVersion: 2, MediaType: types.OCIImageIndex, Annotations: map[string]string{sourceDigest: i.digest},
 	}
@@ -133,6 +134,11 @@ func (i *Image) writeTo(ctx context.Context, w io.Writer) (int64, error) {
 // Files and bytes.Reader are borrowed. Keep them available while using the
 // image. A non-seekable input is buffered in memory.
 func Read(src io.Reader) (*Image, error) {
+	return ReadPlatform(src, "")
+}
+
+// ReadPlatform opens a saved image, checking its platform when specified.
+func ReadPlatform(src io.Reader, platform string) (*Image, error) {
 	section := inputSection(src)
 	if section == nil {
 		b, err := io.ReadAll(src)
@@ -146,7 +152,7 @@ func Read(src io.Reader) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	entry, err := files.selectImage(section)
+	entry, err := files.selectImage(section, platform)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +164,7 @@ func Read(src io.Reader) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Image{digest: entry.original.String(), refs: entry.RepoTags, root: root, config: config}, nil
+	return &Image{digest: entry.original.String(), refs: entry.RepoTags, root: root, config: config.Config, platform: entry.platform}, nil
 }
 
 func inputSection(src io.Reader) *io.SectionReader {

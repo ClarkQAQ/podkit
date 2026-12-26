@@ -1,4 +1,4 @@
-// Package podkit executes AArch64 Linux programs in an isolated guest filesystem.
+// Package podkit executes arm64 and amd64 Linux programs in an isolated guest filesystem.
 package podkit
 
 import (
@@ -37,15 +37,20 @@ type Image interface {
 }
 
 type Config struct {
+	// Platform selects linux/amd64 or linux/arm64. An image or snapshot
+	// supplies its own platform. Bare filesystems default to HostPlatform.
+	Platform string
 	// Choose one source: Image, a tar or tar.gz RootFS, or a snapshot.
 	Image  Image
 	RootFS io.Reader
-	// JITCacheDir opts amd64 into cross-VM profiling. The directory stores
-	// copies of guest code pages and branch hints, never host machine code.
+	// JITCacheDir enables cross-VM profiling for single-CPU amd64 guests
+	// and arm64 guests on amd64 hosts. It stores guest code pages and
+	// execution feedback, never host machine code.
 	JITCacheDir       string
 	Restore           *snapshot.Image
 	Hostname          string // Defaults to the restored hostname or "podkit".
-	MemoryMiB, CPUs   int
+	MemoryMiB         int
+	CPUs              int // Zero selects runtime.GOMAXPROCS(0).
 	Interpret         bool
 	Trace             io.Writer
 	DataFile, DataDir string
@@ -93,9 +98,21 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
+	if c.Platform != "" {
+		c.Platform, err = ResolvePlatform(c.Platform)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if c.Image != nil {
 		if c.RootFS != nil || c.Restore != nil {
 			return nil, errors.New("choose only one of Image, RootFS or Restore")
+		}
+		if src, ok := c.Image.(interface{ Platform() string }); ok {
+			c.Platform, err = boundPlatform(c.Platform, src.Platform())
+			if err != nil {
+				return nil, err
+			}
 		}
 		c.RootFS = c.Image.RootFS()
 	}
@@ -107,6 +124,10 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 			return nil, e
 		}
 		img, err = linux.ReadImage(c.Restore, c.Disks, keys)
+		if err != nil {
+			return nil, err
+		}
+		c.Platform, err = boundPlatform(c.Platform, img.Platform)
 		if err != nil {
 			return nil, err
 		}
@@ -122,8 +143,11 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 		if c.RootFS == nil {
 			return nil, errors.New("missing root filesystem")
 		}
+		if c.Platform == "" {
+			c.Platform = HostPlatform()
+		}
 		if c.JITCacheDir != "" && !c.Interpret {
-			finish := linux.PrepareJIT(c.JITCacheDir)
+			finish := linux.PrepareJIT(c.JITCacheDir, c.Platform, c.CPUs)
 			defer func() {
 				if vm == nil {
 					finish(nil)
@@ -150,7 +174,7 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 			}
 		}
 	}()
-	if err = fs.Persist(c.DataFile, c.DataDir); err != nil {
+	if err = fs.PersistPlatform(c.DataFile, c.DataDir, c.Platform); err != nil {
 		return nil, err
 	}
 	for _, m := range c.Mounts {
@@ -165,7 +189,7 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 		}
 	}
 	v.k, err = linux.New(ctx, fs, linux.Options{
-		Hostname: c.Hostname, MemoryMiB: c.MemoryMiB, CPUs: c.CPUs, Interpret: c.Interpret, Trace: c.Trace,
+		Platform: c.Platform, Hostname: c.Hostname, MemoryMiB: c.MemoryMiB, CPUs: c.CPUs, Interpret: c.Interpret, Trace: c.Trace,
 		Commands: c.Commands, Devices: bus, Disks: c.Disks, Network: c.Network,
 	})
 	if err != nil {

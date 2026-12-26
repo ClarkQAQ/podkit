@@ -1,4 +1,4 @@
-// Package elf constructs a Linux AArch64 process image in guest memory.
+// Package elf constructs a Linux arm64 or amd64 process image in guest memory.
 package elf
 
 import (
@@ -30,10 +30,10 @@ const (
 	mappingOffset   = 128 * memory.PageSize
 )
 
-func mapELF(m *memory.Space, data []byte, base uint64, immutable bool) (segmentMap, error) {
+func mapELF(m *memory.Space, data []byte, base uint64, immutable bool, machine elf.Machine) (segmentMap, error) {
 	var out segmentMap
 	f, err := elf.NewFile(bytes.NewReader(data))
-	if err != nil || f.Class != elf.ELFCLASS64 || f.Data != elf.ELFDATA2LSB || f.Machine != elf.EM_AARCH64 || (f.Type != elf.ET_EXEC && f.Type != elf.ET_DYN) {
+	if err != nil || f.Class != elf.ELFCLASS64 || f.Data != elf.ELFDATA2LSB || f.Machine != machine || (f.Type != elf.ET_EXEC && f.Type != elf.ET_DYN) {
 		return out, syscall.ENOEXEC
 	}
 	if f.Type == elf.ET_EXEC {
@@ -91,13 +91,14 @@ func mapELF(m *memory.Space, data []byte, base uint64, immutable bool) (segmentM
 		}
 		out.end = max(out.end, hi)
 	}
-	if _, ok := m.Fetch(out.entry); !ok || f.Entry >= memory.Limit {
+	if _, ok := m.FetchByte(out.entry); !ok || f.Entry >= memory.Limit || machine == elf.EM_AARCH64 && out.entry&3 != 0 {
 		return out, syscall.ENOEXEC
 	}
 	return out, nil
 }
 
 type Config struct {
+	AMD64 bool
 	// Executable may return an immutable file identity for reuse by Loader.
 	// File is used for sources without stable identities.
 	Executable func(string) ([]byte, uint64, error)
@@ -114,6 +115,7 @@ type identity struct {
 }
 
 type template struct {
+	machine  elf.Machine
 	exe, ld  identity
 	main     segmentMap
 	pc, base uint64
@@ -136,8 +138,12 @@ func (cfg Config) read(name string) ([]byte, identity, error) {
 func Load(cfg Config) (Image, error) { return new(Loader).Load(cfg) }
 
 func (l *Loader) prepare(cfg Config, data []byte, key identity) (template, error) {
+	machine := elf.EM_AARCH64
+	if cfg.AMD64 {
+		machine = elf.EM_X86_64
+	}
 	t, ok := l.images[key.inode]
-	hit := ok && t.exe == key && t.space.MaxPages == uint64(cfg.MemoryMiB)*256
+	hit := ok && t.machine == machine && t.exe == key && t.space.MaxPages == uint64(cfg.MemoryMiB)*256
 	var ld []byte
 	var loaderID identity
 	if hit && t.main.interp != "" {
@@ -153,11 +159,11 @@ func (l *Loader) prepare(cfg Config, data []byte, key identity) (template, error
 		return t, nil
 	}
 	m := memory.New(cfg.MemoryMiB)
-	main, err := mapELF(m, data, 0x40000000, key.inode != 0)
+	main, err := mapELF(m, data, 0x40000000, key.inode != 0, machine)
 	if err != nil {
 		return template{}, err
 	}
-	t = template{exe: key, main: main, pc: main.entry, space: m}
+	t = template{machine: machine, exe: key, main: main, pc: main.entry, space: m}
 	if main.interp != "" {
 		if ld == nil {
 			ld, loaderID, err = cfg.read(main.interp)
@@ -165,7 +171,7 @@ func (l *Loader) prepare(cfg Config, data []byte, key identity) (template, error
 				return template{}, fmt.Errorf("interpreter %s: %w", main.interp, err)
 			}
 		}
-		dynamic, err := mapELF(m, ld, interpreterBase, loaderID.inode != 0)
+		dynamic, err := mapELF(m, ld, interpreterBase, loaderID.inode != 0, machine)
 		if err != nil {
 			return template{}, err
 		}
@@ -247,9 +253,15 @@ func (l *Loader) Load(cfg Config) (Image, error) {
 		m.Write(sp, []byte(s))
 		return sp
 	}
-	name, platform := str(cfg.Path), str("aarch64")
+	arch, hwcap := "aarch64", uint64(3|1<<11) // FP, ASIMD, CPUID
+	if cfg.AMD64 {
+		arch, hwcap = "x86_64", 0x07888111
+	}
+	name, platform := str(cfg.Path), str(arch)
 	uid, gid := uint64(cfg.UID), uint64(cfg.GID)
-	aux := [...]uint64{3, main.phdr, 4, main.phent, 5, main.phnum, 6, memory.PageSize, 7, base, 8, 0, 9, main.entry, 11, uid, 12, uid, 13, gid, 14, gid, 15, platform, 16, 3, 17, 100, 23, 0, 25, rnd, 26, 0, 31, name, 0, 0}
+	aux := [...]uint64{3, main.phdr, 4, main.phent, 5, main.phnum, 6, memory.PageSize, 7, base, 8, 0, 9, main.entry, 11, uid, 12, uid, 13, gid, 14, gid, 15, platform, 16, hwcap, 17, 100, 23, 0, 25, rnd, 26, 0,
+		27, 28, 28, 32, // AT_RSEQ_FEATURE_SIZE through mm_cid, AT_RSEQ_ALIGN
+		31, name, 0, 0}
 	n := 8 * (3 + len(args) + len(cfg.Env) + len(aux))
 	if uint64(n) > sp-bottom {
 		m.Release()

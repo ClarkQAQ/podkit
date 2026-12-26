@@ -1,4 +1,4 @@
-// Package linux implements the guest process model and Linux arm64 system calls.
+// Package linux implements the guest process model and Linux system calls.
 package linux
 
 import (
@@ -23,29 +23,62 @@ import (
 	"github.com/ClarkQAQ/podkit/internal/arm64"
 	"github.com/ClarkQAQ/podkit/internal/elf"
 	"github.com/ClarkQAQ/podkit/internal/jit"
+	"github.com/ClarkQAQ/podkit/internal/jitx86"
 	"github.com/ClarkQAQ/podkit/internal/memory"
 	"github.com/ClarkQAQ/podkit/internal/vfs"
+	"github.com/ClarkQAQ/podkit/internal/x86"
 	"github.com/ClarkQAQ/podkit/network"
 	"github.com/ClarkQAQ/podkit/storage/disk"
 )
 
 type Options struct {
-	Hostname        string
-	Network         *network.Config
-	Devices         *device.Bus
-	Disks           []disk.Device
-	MemoryMiB, CPUs int
-	Interpret       bool
-	Trace           io.Writer
-	Commands        map[string]hostcmd.Handler
+	UnprivilegedBPFDisabled uint8
+	Platform                string
+	Hostname                string
+	Network                 *network.Config
+	Devices                 *device.Bus
+	Disks                   []disk.Device
+	MemoryMiB, CPUs         int
+	Interpret               bool
+	Trace                   io.Writer
+	Commands                map[string]hostcmd.Handler
 }
 type Kernel struct {
-	queue        []*task
-	ready        chan struct{}
-	ioBuffer     []byte
-	loader       elf.Loader
-	translations jit.Cache
-	ptys         map[int]*file
+	bpfID         uint32
+	secretCharges map[uint32]*uint64
+	perf          map[uint64]*perfEvent
+	filterID      uint64
+	listeners     map[uint64]*file
+	perfID        uint64
+	perfActive    []int
+	nsSeq         uint64
+	diskUsage     []diskUsage
+	log           guestLog
+	uts           map[uint64]utsName
+	adjust        clockAdjustment
+	accounting    *vfs.Node
+	aio           map[*memory.Space]map[uint64]*aioContext
+	ringWork      map[*file]bool
+	keys          keyStore
+	queues        map[int]*messageQueue
+	queueID       int
+	notifiers     map[*file]bool
+	moveCookie    uint32
+	wallOffset    int64
+	domain        string
+	queue         []*task
+	ready         chan struct{}
+	ioBuffer      []byte
+	loader        elf.Loader
+	translations  jit.Cache
+	xjit          *jitx86.Engine
+	xprofile      string
+	xcache        jitx86.Cache
+	parallel      executionPool
+	ptys          map[int]*file
+	fifos         map[uint64]*stream
+	locks         lockTable
+	ipc           sysvIPC
 	sockets
 	Options
 	FS      *vfs.FS
@@ -112,18 +145,52 @@ func (p *Process) Signal(name string) error {
 }
 
 type taskState struct {
-	Terminal    *terminal
-	DetachUntil time.Time
-	Pending     uint64
-	SignalQueue map[int][]signalInfo
-	RealTimer   *intervalTimer
-	AltStack    [3]uint64
-	Futex       uint64
-	FutexMask   uint32
-	Woken       bool
-	FileGroup   int
-	VForkChild  int
+	Landlock                                      landlockDomain
+	Processor                                     int // last vCPU plus one
+	Ptrace                                        *traceState
+	PerfCPU                                       int
+	MntNS                                         uint64
+	UTS                                           uint64
+	Restart                                       uint64
+	Rseq                                          rseqRegistration
+	Root                                          string
+	FSGroup                                       int
+	RingSubmitted                                 uint64
+	ThreadKeyring, ProcessKeyring, SessionKeyring int32
+	RequestKeyring                                int32
+	IPCWait                                       int
+	SemWait                                       uint16
+	SemWaitZero                                   bool
+	SemGroup                                      int
+	LockWait                                      int
+	Limits                                        map[uint64][2]uint64
+	IOPriority                                    int
+	Personality                                   uint32
+	FSUID, FSGID                                  *uint32
+	Groups                                        []uint32
+	Terminal                                      *terminal
+	DetachUntil                                   time.Time
+	Pending                                       uint64
+	SignalQueue                                   map[int][]signalInfo
+	Timers                                        *processTimers
+	ChildEvent                                    int
+	PGID, SID                                     int
+	Children                                      resourceUsage
+	MaxRSS                                        uint64
+	SleepCPU                                      time.Duration
+	MemoryPolicy                                  uint32
+	AltStack                                      [3]uint64
+	Futexes                                       []futexWait
+	FutexResult                                   int64
+	PIBoost                                       int32
+	RobustList                                    uint64
+	Woken                                         bool
+	FileGroup                                     int
+	VForkChild                                    int
 	arm64.CPU
+	X86               *x86.CPU
+	X86Call           uint64
+	X86Trace          *x86TraceCall
 	ID, Parent, Group int
 	StartedTicks      uint64
 	CPUTime           time.Duration
@@ -135,6 +202,9 @@ type taskState struct {
 	Policy            uint32
 	Affinity          []byte
 	NoNewPrivs        bool
+	SeccompMode       uint8
+	SeccompFilters    []seccompFilter
+	SeccompWait       *seccompNotification
 	KeepCaps          bool
 	Comm              [16]byte
 	Cmd               Command
@@ -145,9 +215,13 @@ type taskState struct {
 	ExitCode, Signal  int
 	Exited, Stopped   bool
 	Until             time.Time
+	LDT               []byte
 }
 
 type task struct {
+	faultWait    *userfault
+	mmsg         *messageBatch
+	opening      *file
 	wake         chan struct{}
 	streamChange <-chan struct{}
 	retry        time.Time
@@ -162,12 +236,29 @@ type task struct {
 	proc             *Process
 	ctx              context.Context
 	waiting          bool
+	computing        bool
 	failure          error
 }
 
 // PrepareJIT overlaps recompilation with archive loading. The caller joins
 // the worker before publishing the kernel, including on an open failure.
-func PrepareJIT(dir string) func(*Kernel) {
+func PrepareJIT(dir, platform string, cpus int) func(*Kernel) {
+	if platform == "linux/amd64" {
+		if cpus != 1 && !(cpus == 0 && runtime.GOMAXPROCS(0) == 1) {
+			return func(*Kernel) {}
+		}
+		ready := jitx86.PrepareProfile(dir)
+		return func(k *Kernel) {
+			e := ready()
+			if k == nil || k.CPUs != 1 {
+				if e != nil {
+					e.Close()
+				}
+				return
+			}
+			k.xjit, k.xprofile = e, dir
+		}
+	}
 	ready := jit.PrepareCache(dir)
 	return func(k *Kernel) {
 		cache := ready()
@@ -197,6 +288,12 @@ func New(ctx context.Context, fs *vfs.FS, cfg Options) (*Kernel, error) {
 	if err := ValidateHostname(cfg.Hostname); err != nil {
 		return nil, err
 	}
+	if cfg.Platform == "" {
+		cfg.Platform = "linux/arm64"
+	}
+	if cfg.Platform != "linux/arm64" && cfg.Platform != "linux/amd64" {
+		return nil, fmt.Errorf("unknown guest platform %q", cfg.Platform)
+	}
 	if cfg.Hostname == "" {
 		cfg.Hostname = "podkit"
 	}
@@ -204,7 +301,7 @@ func New(ctx context.Context, fs *vfs.FS, cfg Options) (*Kernel, error) {
 		cfg.MemoryMiB = 256
 	}
 	if cfg.CPUs == 0 {
-		cfg.CPUs = 1
+		cfg.CPUs = runtime.GOMAXPROCS(0)
 	}
 	if cfg.MemoryMiB < 1 || cfg.CPUs < 1 {
 		return nil, errors.New("invalid guest CPU count or memory size")
@@ -241,6 +338,7 @@ func New(ctx context.Context, fs *vfs.FS, cfg Options) (*Kernel, error) {
 		cancel()
 		return nil, err
 	}
+	k.initLog()
 	return k, nil
 }
 func (k *Kernel) SetCommands(cmds map[string]hostcmd.Handler) error {
@@ -283,10 +381,25 @@ func (k *Kernel) Close() error {
 			t.exit(137, 9, k.ctx.Err())
 		}
 	}
+	if k.accounting != nil {
+		k.accounting.Close()
+		k.accounting = nil
+	}
+	k.parallel.stop()
 	k.mu.Unlock()
 	k.closeSockets()
 	k.wg.Wait()
+	k.mu.Lock()
+	k.parallel.release()
+	k.mu.Unlock()
 	k.translations.Close()
+	if k.xjit != nil {
+		if k.xprofile != "" {
+			k.xjit.SaveProfile(k.xprofile)
+		}
+		k.xjit.Close()
+		k.xcache.Close()
+	}
 	return k.FS.Close()
 }
 func (s *Stats) collect(engine *jit.Engine) {
@@ -301,6 +414,12 @@ func (k *Kernel) Stats() Stats {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	stats := k.stats
+	stats.collectX86(k.xjit)
+	for i, s := range k.parallel.slots {
+		if i != 0 {
+			stats.collectX86(s.xjit)
+		}
+	}
 	for _, t := range k.tasks {
 		stats.collect(t.engine)
 	}
@@ -454,6 +573,9 @@ func (t *task) exec(name string, args, env []string) error {
 		args = []string{name}
 	}
 	if fn := t.Commands[path.Base(name)]; fn != nil && path.Dir(name) == "/run/host/bin" {
+		if !t.landlockExec(name) {
+			return os.ErrPermission
+		}
 		t.releaseSpace()
 		t.Args = args
 		t.Exe = name
@@ -461,11 +583,33 @@ func (t *task) exec(name string, args, env []string) error {
 		t.hostCommand(fn)
 		return nil
 	}
-	img, err := t.loader.Load(elf.Config{Executable: t.FS.Executable, Path: name, Args: args, Env: env, UID: t.UID, GID: t.GID, MemoryMiB: t.MemoryMiB})
+	executable := t.fs().Executable
+	if len(t.notifiers) != 0 {
+		executable = t.fanExecutable
+	}
+	if t.Root != "" || len(t.Landlock) != 0 {
+		name = t.guestPath(name)
+		read := executable
+		executable = func(s string) ([]byte, uint64, error) {
+			root := t.Root
+			if root == "" {
+				root = "/"
+			}
+			file, err := t.fs().ResolveAt(root, root, s, true, 0)
+			if err != nil {
+				return nil, 0, err
+			}
+			if !t.landlockExec(file) {
+				return nil, 0, os.ErrPermission
+			}
+			return read(file)
+		}
+	}
+	img, err := t.loader.Load(elf.Config{AMD64: t.isX86(), Executable: executable, Path: name, Args: args, Env: env, UID: t.UID, GID: t.GID, MemoryMiB: t.MemoryMiB})
 	if err != nil {
 		return err
 	}
-	if !t.Interpret && t.engine == nil {
+	if !t.Interpret && !t.isX86() && t.engine == nil {
 		t.engine, err = t.translations.Engine()
 		if err != nil {
 			img.Space.Release()
@@ -480,15 +624,30 @@ func (t *task) exec(name string, args, env []string) error {
 		}
 	}
 	t.AltStack = [3]uint64{0, 2, 0}
+	t.Rseq = rseqRegistration{}
+	t.ThreadKeyring, t.ProcessKeyring = 0, 0
+	if t.Timers != nil {
+		t.Timers.POSIX = nil
+	}
 	t.releaseSpace()
 	t.Space = img.Space
 	t.compiled, t.mapped = img.Space.CodeVersion, img.Space.Version
 	t.CPU = arm64.CPU{PC: img.PC}
 	t.X[31] = img.SP
+	if t.isX86() {
+		t.X86 = &x86.CPU{RIP: img.PC, RFLAGS: 0x202, MXCSR: 0x1f80, FCW: 0x37f}
+		t.X86.R[4] = img.SP
+	}
+	t.unshare(0x400)
 	t.Exe = img.Path
 	t.KeepCaps = false
 	t.Comm = [16]byte{}
 	copy(t.Comm[:15], path.Base(img.Path))
+	for _, event := range t.perf {
+		if event.PID == t.ID && event.Flags&perfOnExec != 0 {
+			event.Flags &^= perfOnExec | perfDisabled
+		}
+	}
 	t.Args = args
 	t.Env = env
 	for n := range t.clo {
@@ -500,6 +659,7 @@ func (t *task) exec(name string, args, env []string) error {
 }
 func (k *Kernel) start(t *task) {
 	t.wake = make(chan struct{}, 1)
+	t.computing = false
 	t.streamChange = nil
 	t.retry = time.Time{}
 	k.tasks[t.ID] = t
@@ -520,7 +680,7 @@ func notifyReady(ch chan<- struct{}) {
 }
 
 func (t *task) suspended() bool {
-	return t.Stopped || t.stopHost != nil || t.VForkChild != 0
+	return t.faultWait != nil || t.Stopped || t.Ptrace != nil && t.Ptrace.Stop != 0 || t.stopHost != nil || t.VForkChild != 0
 }
 
 func (t *task) canRun() bool {
@@ -539,8 +699,8 @@ func (t *task) canRun() bool {
 	return true
 }
 
-// All guest execution is serialized under mu. One worker rotates tasks at
-// syscall and quantum boundaries, releasing mu between turns.
+// The scheduler owns mu until every CPU in a round has returned. Kernel
+// operations, including snapshots, only observe completed user-mode rounds.
 func (k *Kernel) schedule() {
 	var timer *time.Timer
 	cursor, idle, consecutive := 0, 0, 0
@@ -550,6 +710,7 @@ func (k *Kernel) schedule() {
 			cursor = 0
 		}
 		t := k.queue[cursor]
+		advance := 1
 		if !t.Exited {
 			if err := k.ctx.Err(); err != nil {
 				t.exit(137, 9, err)
@@ -559,12 +720,17 @@ func (k *Kernel) schedule() {
 				t.exit(129, 1, context.DeadlineExceeded)
 			} else if t.canRun() {
 				idle = 0
-				t.streamChange = nil
-				begin := time.Now()
-				t.tick()
-				k.accountCPU(t, begin, time.Now())
-				if t.waiting {
-					t.retry = time.Now().Add(time.Millisecond)
+				if k.CPUs > 1 && cursor+1 < len(k.queue) && !t.waiting && (t.computing || t.Space == k.queue[cursor+1].Space) {
+					advance = k.runParallel(cursor)
+				}
+				if advance == 1 {
+					t.streamChange = nil
+					wasWaiting := t.waiting
+					begin := time.Now()
+					before := k.stats.Native + k.stats.Interpreted
+					t.tick()
+					t.computing = k.stats.Native+k.stats.Interpreted-before >= parallelThreshold
+					t.finishTurn(wasWaiting, begin)
 				}
 			} else {
 				idle++
@@ -572,14 +738,17 @@ func (k *Kernel) schedule() {
 		}
 		if t.Exited {
 			idle = 0
+			for _, event := range k.perf {
+				delete(event.Children, t.ID)
+			}
 			k.queue = slices.Delete(k.queue, cursor, cursor+1)
+			advance--
 			if len(k.queue) == 0 {
 				k.mu.Unlock()
 				return
 			}
-		} else {
-			cursor++
 		}
+		cursor += advance
 		sleep := idle >= len(k.queue)
 		k.mu.Unlock()
 		consecutive++
@@ -603,22 +772,73 @@ func (k *Kernel) schedule() {
 	}
 }
 
-func (t *task) tick() {
-	if t.RealTimer != nil && t.RealTimer.Deadline != 0 {
-		t.checkAlarm()
+func (t *task) finishTurn(wasWaiting bool, begin time.Time) {
+	end := time.Now()
+	t.accountCPU(t, begin, end)
+	if len(t.perf) != 0 && !(wasWaiting && t.waiting) {
+		t.accountPerf(t, end.Sub(begin))
+	}
+	if t.waiting {
+		t.retry = end.Add(time.Millisecond)
+	}
+}
+
+func (t *task) prepareTick() int {
+	t.Processor = t.processor() + 1
+	if t.Limits != nil {
+		t.checkCPULimit()
+		if t.Exited {
+			return 0
+		}
+	}
+	if t.Rseq.Addr != 0 && !t.resumeRseq() {
+		t.fatalSignal(11)
+		return 0
+	}
+	if len(t.aio) != 0 || len(t.ringWork) != 0 {
+		t.advanceIO()
+	}
+	if t.Timers != nil {
+		t.checkTimers()
+		if t.Exited || t.Stopped {
+			return 0
+		}
 	}
 	if t.Pending != 0 {
 		t.deliver()
-		if t.Exited {
-			return
+		if t.Exited || t.Stopped {
+			return 0
 		}
 	}
 	t.waiting = false
-	quantum := 16384
-	if t.Policy == 5 { // SCHED_IDLE
-		quantum = 512
-	} else if t.Nice != 0 {
-		quantum -= int(t.Nice) * 512
+	quantum := 16384 - int(t.effectiveNice())*512
+	// Long x86 traces can retire several native windows per scheduling
+	// turn. Keep the short first turn for new tasks and I/O-bound work.
+	if t.computing && t.isX86() && !t.Interpret {
+		quantum *= 4
+	}
+	return quantum
+}
+
+func (t *task) tick() {
+	if quantum := t.prepareTick(); quantum != 0 {
+		t.runSerial(quantum)
+	}
+}
+
+func (t *task) runSerial(quantum int) {
+	if t.HasSecrets() || t.Traps != nil {
+		s := t.Space
+		s.FaultAccess = 0
+		if s.HasSecrets() {
+			s.UserMode = true
+			s.UserLockLimit = t.limit(8)[0]
+			defer func() { s.UserMode = false }()
+		}
+	}
+	if t.isX86() {
+		t.tickX86(quantum)
+		return
 	}
 	for count := 0; count < quantum; {
 		if t.engine != nil {
@@ -628,14 +848,14 @@ func (t *task) tick() {
 			} else if t.mapped != t.Version {
 				t.engine.InvalidateMemory()
 			}
-			n := t.engine.RunBudget(&t.CPU, t.Space, quantum-count)
+			n, fallback := t.engine.RunUntilFallback(&t.CPU, t.Space, quantum-count)
 			// A direct write fault installs the detached COW page in this
 			// engine's TLB. Other threads still observe the version change.
 			t.mapped = t.Version
 			if n != 0 {
 				t.stats.Native += uint64(n)
 				count += n
-				if count >= quantum || t.engine.ColdCode() == nil {
+				if !fallback {
 					continue
 				}
 			}
@@ -662,9 +882,23 @@ func (t *task) tick() {
 			continue
 		}
 		if errors.Is(err, arm64.ErrSyscall) {
+			t.UserMode = false
+			if t.Ptrace != nil && t.traceEnter(pc) {
+				return
+			}
 			num := t.X[8]
 			args := [6]uint64(t.X[:6])
-			ret := t.syscall(num, args)
+			var ret int64
+			var blocked bool
+			if t.SeccompMode != 0 {
+				ret, blocked = t.filterCall(num, t.PC, args)
+			}
+			if !blocked {
+				ret = t.syscall(num, args)
+			}
+			if !blocked && ret == -14 {
+				t.handlePageFault(true)
+			}
 			if t.Trace != nil && !t.waiting {
 				fmt.Fprintf(t.Trace, "[%d] %x syscall %d %x = %d\n", t.ID, pc, num, args, ret)
 			}
@@ -672,16 +906,25 @@ func (t *task) tick() {
 				t.PC = pc
 				return
 			}
-			if t.Exited || t.Stopped {
+			if t.SeccompWait != nil {
+				t.clearSeccompWait()
+			}
+			if t.Exited {
 				return
 			}
 			if ret != resume {
 				t.X[0] = uint64(ret)
 			}
+			if t.Ptrace != nil {
+				t.traceLeave(num, ret)
+			}
 			return
 		}
 		sig := 4
 		if errors.Is(err, arm64.ErrFault) {
+			if t.handlePageFault(false) {
+				return
+			}
 			sig = 11
 		}
 		t.exit(128+sig, sig, fmt.Errorf("%s: %w at pc=%#x opcode=%08x address=%#x", t.Exe, err, pc, op, t.Fault))
@@ -693,6 +936,14 @@ func (t *task) exit(code, sig int, err error) {
 		return
 	}
 	t.Exited = true
+	if t.SeccompWait != nil {
+		t.clearSeccompWait()
+	}
+	if err != nil && (sig == 4 || sig == 7 || sig == 11) {
+		t.logMessage(3, "%s[%d]: signal %d pc=%#x address=%#x", path.Base(t.Exe), t.ID, sig, t.PC, t.Fault)
+	}
+	t.undoSemaphores()
+	t.cancelFIFO()
 	if t.stopHost != nil {
 		t.stopHost()
 		t.stopHost = nil
@@ -708,7 +959,7 @@ func (t *task) exit(code, sig int, err error) {
 	}
 	if t.ClearTID != 0 && t.Space != nil {
 		t.Put32(t.ClearTID, 0)
-		t.futex(t.ClearTID, 1, 1, 0, 0)
+		t.wakeFutex(t.ClearTID, false, 1, futexAll)
 	}
 	if t.engine != nil {
 		t.stats.collect(t.engine)
@@ -736,24 +987,23 @@ func (t *task) exit(code, sig int, err error) {
 		p.err = err
 		close(p.done)
 	}
-	t.releaseSpace()
-	if parent := t.tasks[t.Parent]; parent != nil && t.Group == t.ID {
-		info := signalInfo{PID: uint32(t.ID), UID: t.UID, Code: 1, Status: uint32(code)}
-		if sig != 0 {
-			info.Code, info.Status = 2, uint32(sig)
+	if t.Group == t.ID && (t.Parent != 0 || t.accounting != nil) {
+		t.sampleRSS()
+		if t.accounting != nil {
+			t.writeAccounting()
 		}
-		parent.queueSignal(17, info)
-		if parent.waiting {
-			notifyReady(parent.wake)
-			notifyReady(parent.Kernel.ready)
-		}
+		t.notifyParent()
 	}
+	t.releaseSpace()
+	t.releaseNS(t.MntNS)
+	t.releaseNS(t.UTS)
 	if t.Parent == 0 || t.tasks[t.Parent] == nil || t.Group != t.ID {
 		delete(t.tasks, t.ID)
 	}
 	for id, c := range t.tasks {
 		if c.Parent == t.ID {
 			c.Parent = 0
+			c.Ptrace = nil
 			if err == nil {
 				c.ctx = t.Kernel.ctx
 			}
@@ -764,6 +1014,13 @@ func (t *task) exit(code, sig int, err error) {
 	}
 }
 func (t *task) releaseSpace() {
+	t.cancelPageWait()
+	t.LDT = nil
+	if t.RobustList != 0 && t.Space != nil {
+		t.releaseRobust()
+	}
+	t.clearFutex()
+	t.ClearTID = 0
 	// A vfork child may use its parent's stack until exec or exit.
 	if parent := t.tasks[t.Parent]; parent != nil && parent.VForkChild == t.ID {
 		parent.VForkChild = 0
@@ -778,22 +1035,52 @@ func (t *task) releaseSpace() {
 			return // CLONE_VM
 		}
 	}
+	for addr := range t.ipc.attached[s] {
+		t.detachSegment(s, addr)
+	}
+	t.releaseAIO(s)
 	s.Release()
 }
 
 func (t *task) block() int64 { t.waiting = true; return 0 }
 func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
-	// CLONE_NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET and NEWNS
+	// CLONE_NEWCGROUP, NEWIPC, NEWUSER, NEWPID, and NEWNET
 	// require separate namespaces, which this process model does not provide.
-	const namespaces = 0x7e020000
-	if flags&namespaces != 0 {
+	const namespaces = 0x7a000000
+	if flags&namespaces != 0 || flags&cloneMount != 0 && flags&0x200 != 0 {
 		return -22
 	}
 	c := *t
+	c.SeccompWait = nil
+	c.Ptrace = nil
+	if flags&cloneMount != 0 {
+		c.newMountNS()
+	}
+	if flags&cloneUTS != 0 {
+		c.newUTS()
+	}
+	c.opening = nil
+	c.IPCWait = 0
+	c.SemGroup = 0
+	if flags&0x40000 != 0 {
+		if t.SemGroup == 0 {
+			t.SemGroup = t.ID
+		}
+		c.SemGroup = t.SemGroup
+	}
+	c.LockWait = 0
 	c.ID = t.pid()
 	c.StartedTicks = uint64(time.Since(t.started) / clockTick)
 	c.CPUTime = 0
 	c.ExitedCPU = 0
+	c.Children = resourceUsage{}
+	c.MaxRSS = 0
+	c.ChildEvent = 0
+	c.ThreadKeyring = 0
+	if flags&0x100 != 0 { // CLONE_VM
+		c.Rseq = rseqRegistration{}
+	}
+	c.PGID, c.SID = t.pgid(), t.sid()
 	c.Parent = t.ID
 	c.proc = nil
 	c.Cmd.DetachID = ""
@@ -801,13 +1088,17 @@ func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
 	c.ClearTID = 0
 	c.Pending = 0
 	c.SignalQueue = nil
-	c.Futex = 0
+	c.Futexes = nil
+	c.PIBoost = 0
+	c.RobustList = 0
 	c.Woken = false
 	if flags&0x10000 == 0 {
 		c.Group = c.ID
-		c.RealTimer = nil
+		c.Limits = maps.Clone(t.Limits)
+		c.Timers = nil
+		c.ProcessKeyring = 0
 	}
-	if !c.Interpret {
+	if !c.Interpret && !c.isX86() {
 		var err error
 		c.engine, err = t.translations.Engine()
 		if err != nil {
@@ -816,10 +1107,20 @@ func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
 	}
 	if flags&0x100 == 0 {
 		c.Space = t.Fork()
+		if segments := t.ipc.attached[t.Space]; len(segments) != 0 {
+			t.ipc.attached[c.Space] = maps.Clone(segments)
+		}
+	}
+	c.FSGroup = 0
+	if flags&0x200 != 0 {
+		if t.FSGroup == 0 {
+			t.FSGroup = c.ID
+		}
+		c.FSGroup = t.FSGroup
 	}
 	if flags&0x400 != 0 {
 		if t.FileGroup == 0 {
-			t.FileGroup = t.ID
+			t.FileGroup = c.ID
 		}
 		c.FileGroup = t.FileGroup
 	} else {
@@ -834,6 +1135,18 @@ func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
 		c.X[31] = sp
 	}
 	c.X[0] = 0
+	if t.X86 != nil {
+		cpu := *t.X86
+		cpu.R[0] = 0
+		if sp != 0 {
+			cpu.R[4] = sp
+		}
+		if flags&0x80000 != 0 {
+			cpu.FS = tls
+		}
+		c.X86 = &cpu
+		c.PC = cpu.RIP
+	}
 	if flags&0x80000 != 0 {
 		c.TLS = tls
 	}
@@ -849,6 +1162,15 @@ func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
 	if flags&0x4000 != 0 { // CLONE_VFORK
 		t.VForkChild = c.ID
 	}
+	c.PerfCPU = 0
+	for _, event := range t.perf {
+		if event.Flags&perfInherit != 0 && event.PID != -1 && event.matches(t.ID) {
+			if event.Children == nil {
+				event.Children = make(map[int]bool)
+			}
+			event.Children[c.ID] = true
+		}
+	}
 	t.start(&c)
 	return int64(c.ID)
 }
@@ -856,7 +1178,9 @@ func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
 const pipeSize = 65536
 
 type stream struct {
+	fifo      *fifo
 	pipe      bool
+	capacity  int
 	onInput   func([]byte) (int, error)
 	mu        sync.Mutex
 	buf       bytes.Buffer
@@ -866,7 +1190,7 @@ type stream struct {
 	scheduler chan<- struct{}
 }
 
-func newStream() *stream { return &stream{wake: make(chan struct{}, 1)} }
+func newStream() *stream { return &stream{capacity: pipeSize, wake: make(chan struct{}, 1)} }
 
 // waitStream subscribes to a change while checking the condition under the
 // same lock. Host writers can arrive between the failed read and this call.
@@ -875,7 +1199,7 @@ func (t *task) waitStream(s *stream, writeSize int) int64 {
 	defer s.mu.Unlock()
 	ready := s.buf.Len() > 0
 	if writeSize > 0 {
-		free := pipeSize - s.buf.Len()
+		free := s.capacity - s.buf.Len()
 		ready = free > 0 && (writeSize > 4096 || free >= writeSize)
 	}
 	if ready || s.closed {
@@ -914,11 +1238,11 @@ func (s *stream) Write(b []byte) (int, error) {
 func (s *stream) write(b []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.fifo != nil && s.fifo.Readers == 0 {
 		return 0, io.ErrClosedPipe
 	}
 	if s.pipe {
-		free := pipeSize - s.buf.Len()
+		free := s.capacity - s.buf.Len()
 		if free == 0 || len(b) <= 4096 && free < len(b) {
 			return 0, syscall.EAGAIN
 		}
@@ -929,13 +1253,24 @@ func (s *stream) write(b []byte) (int, error) {
 	return n, nil
 }
 func (s *stream) take(b []byte) (int, error) {
+	return s.takeTo(len(b), func(src []byte) bool {
+		copy(b, src)
+		return true
+	})
+}
+func (s *stream) takeTo(limit int, copyout func([]byte) bool) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.buf.Len() > 0 {
+		n := min(limit, s.buf.Len())
+		if !copyout(s.buf.Bytes()[:n]) {
+			return 0, syscall.EFAULT
+		}
+		s.buf.Next(n)
 		s.changed()
-		return s.buf.Read(b)
+		return n, nil
 	}
-	if s.closed {
+	if s.closed || s.fifo != nil && s.fifo.Writers == 0 {
 		return 0, io.EOF
 	}
 	return 0, nil

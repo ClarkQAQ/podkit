@@ -259,6 +259,93 @@ func Remove(home storage.Home, name string) error {
 	})
 }
 
+// Acquire the store lock before the network lock so a slow image open
+// does not stall DNS and traffic on existing networks.
+func (e *Endpoint) claim(dir, owner string) error {
+	base := storage.Home(filepath.Dir(filepath.Dir(dir)))
+	assign := func(info Info) error {
+		taken, saved, err := reservedAddresses(base, info, owner)
+		if err != nil {
+			return err
+		}
+		if !e.self.Address.IsValid() {
+			e.self.Address = saved
+		}
+		addr, err := allocate(info, e.self, taken)
+		if err != nil {
+			return err
+		}
+		e.subnet = info.Subnet
+		e.self.Address = addr
+		e.dir = filepath.Join(filepath.Dir(dir), info.Name)
+		e.lease, err = writeLease(e.dir, e.self)
+		return err
+	}
+	return filelock.WithStore(base.Path("oci"), os.O_RDONLY, func() error {
+		return onNetwork(dir, true, assign)
+	})
+}
+
+// The container directory owns the reservation, so rename and removal
+// need no separate network update. Only allocation scans launch settings.
+func reservedAddresses(home storage.Home, info Info, owner string) (map[netip.Addr]string, netip.Addr, error) {
+	taken := make(map[netip.Addr]string)
+	var saved netip.Addr
+	dir := home.Path("containers")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return taken, saved, nil
+	}
+	if err != nil {
+		return nil, saved, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name(), "launch.json")
+		b, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, saved, err
+		}
+		var cfg struct {
+			Network string     `json:"network"`
+			IP      netip.Addr `json:"ip_address"`
+		}
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			return nil, saved, fmt.Errorf("%s: %w", path, err)
+		}
+		if !strings.EqualFold(cfg.Network, info.Name) || !info.Subnet.Contains(cfg.IP) {
+			continue
+		}
+		if sameContainer(dir, entry, owner) {
+			saved = cfg.IP
+		} else {
+			taken[cfg.IP] = entry.Name()
+		}
+	}
+	return taken, saved, nil
+}
+
+func sameContainer(dir string, entry os.DirEntry, owner string) bool {
+	if entry.Name() == owner {
+		return true
+	}
+	if !strings.EqualFold(entry.Name(), owner) {
+		return false
+	}
+	// Container names follow the host filesystem's case sensitivity.
+	a, err := entry.Info()
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(filepath.Join(dir, owner))
+	return err == nil && os.SameFile(a, b)
+}
+
 type record struct {
 	Member
 	UDPPort uint16 `json:"port"`

@@ -20,7 +20,7 @@ func TestGuestALSAPlayback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	d := media.New(media.Config{Playback: true})
-	vm, err := podkit.Open(ctx, podkit.Config{RootFS: root, DataFile: disk, Devices: []podkit.Device{d}})
+	vm, err := podkit.Open(ctx, podkit.Config{Platform: podkit.LinuxARM64, RootFS: root, DataFile: disk, Devices: []podkit.Device{d}})
 	if err != nil {
 		t.Fatal(err)
 	}

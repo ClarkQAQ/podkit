@@ -12,9 +12,10 @@ import (
 	"github.com/ClarkQAQ/podkit/internal/vfs"
 )
 
-var procFiles = []string{"cmdline", "comm", "environ", "maps", "mounts", "smaps", "stat", "statm", "status"}
+var procFiles = []string{"cmdline", "comm", "environ", "limits", "maps", "mountinfo", "mounts", "smaps", "stat", "statm", "status"}
 
 type procEntry struct {
+	ns namespace
 	*task
 	name, leaf string
 	thread     bool
@@ -44,6 +45,10 @@ func (t *task) procTask(id string) *task {
 // Resolve names from the live task table. Only group leaders appear in
 // /proc, but a thread is addressable both by tid and under its group.
 func (t *task) lookupProc(name string) (procEntry, bool) {
+	return t.procEntry(t.fs().VirtualPath(name))
+}
+
+func (t *task) procEntry(name string) (procEntry, bool) {
 	var e procEntry
 	if !strings.HasPrefix(name, "/proc/") {
 		return e, false
@@ -77,8 +82,22 @@ func (t *task) lookupProc(name string) (procEntry, bool) {
 	switch {
 	case leaf == "" || leaf == "task" && !e.thread:
 		e.mode = vfs.Directory | 0555
+	case leaf == "ns":
+		e.mode = vfs.Directory | 0511
+	case strings.HasPrefix(leaf, "ns/"):
+		kind := leaf[3:]
+		e.ns = p.namespace(kind)
+		if e.ns.ID == 0 {
+			return e, false
+		}
+		e.link = e.ns.link(kind)
+		e.mode = vfs.Symlink | 0777
 	case leaf == "fd":
 		e.mode = vfs.Directory | 0500
+	case leaf == "net":
+		e.mode = vfs.Directory | 0555
+	case strings.HasPrefix(leaf, "net/") && slices.Contains(procNetFiles, leaf[4:]):
+		e.mode = vfs.Regular | 0444
 	case strings.HasPrefix(leaf, "fd/"):
 		n, err := strconv.Atoi(leaf[3:])
 		if err != nil || p.fds[n] == nil || strconv.Itoa(n) != leaf[3:] {
@@ -99,6 +118,9 @@ func (t *task) lookupProc(name string) (procEntry, bool) {
 			e.link = p.Dir
 		case "root":
 			e.link = "/"
+			if p.Root != "" {
+				e.link = p.Root
+			}
 		}
 	case slices.Contains(procFiles, leaf):
 		e.mode = vfs.Regular | 0444
@@ -126,28 +148,38 @@ func (t *task) procEntries(name string, entries []vfs.Entry) []vfs.Entry {
 	var ids []int
 	var names []string
 	if name == "/proc" {
-		names = []string{"cpuinfo", "uptime", "meminfo", "stat", "loadavg", "mounts", "filesystems", "self", "thread-self"}
+		names = []string{"version", "cpuinfo", "uptime", "meminfo", "stat", "loadavg", "mounts", "filesystems", "diskstats", "partitions", "self", "thread-self"}
 		entries = slices.DeleteFunc(entries, func(de vfs.Entry) bool { return slices.Contains(names, de.Name) })
 		for id, p := range t.tasks {
 			if p.tgid() == id {
 				ids = append(ids, id)
 			}
 		}
-	} else if e, ok := t.lookupProc(name); ok {
+	} else if name == "/proc/net" {
+		names = procNetFiles
+		entries = slices.DeleteFunc(entries, func(de vfs.Entry) bool { return slices.Contains(names, de.Name) })
+	} else if e, ok := t.procEntry(name); ok {
 		switch e.leaf {
+		case "net":
+			names = procNetFiles
 		case "task":
 			for id, p := range t.tasks {
 				if p.tgid() == e.tgid() {
 					ids = append(ids, id)
 				}
 			}
+		case "ns":
+			for kind := range nsKinds {
+				names = append(names, kind)
+			}
+			slices.Sort(names)
 		case "fd":
 			for fd := range e.fds {
 				ids = append(ids, fd)
 			}
 		case "":
 			names = append(names, procFiles...)
-			names = append(names, "exe", "cwd", "root", "fd")
+			names = append(names, "exe", "cwd", "root", "fd", "ns", "net")
 			if !e.thread {
 				names = append(names, "task")
 			}
@@ -159,9 +191,9 @@ func (t *task) procEntries(name string, entries []vfs.Entry) []vfs.Entry {
 	}
 	for _, child := range names {
 		p := name + "/" + child
-		if e, ok := t.lookupProc(p); ok {
+		if e, ok := t.procEntry(p); ok {
 			entries = append(entries, vfs.Entry{Name: child, Info: e.info(false)})
-		} else if name == "/proc" {
+		} else if name == "/proc" || name == "/proc/net" {
 			entries = append(entries, vfs.Entry{Name: child, Info: vfs.Info{Mode: vfs.Regular | 0444, Ino: 1, Nlink: 1}})
 		}
 	}
@@ -169,11 +201,16 @@ func (t *task) procEntries(name string, entries []vfs.Entry) []vfs.Entry {
 }
 
 func (e procEntry) data() []byte {
+	if strings.HasPrefix(e.leaf, "net/") {
+		return e.procNetwork(e.leaf[4:])
+	}
 	comm := strings.TrimRight(string(e.Comm[:]), "\x00")
 	if comm == "" && e.Exe != "" {
 		comm = path.Base(e.Exe)
 	}
 	switch e.leaf {
+	case "limits":
+		return e.procLimits()
 	case "comm":
 		return []byte(comm + "\n")
 	case "cmdline", "environ":
@@ -191,7 +228,9 @@ func (e procEntry) data() []byte {
 		}
 		return e.procMaps(e.leaf == "smaps")
 	case "mounts":
-		return e.virtual("/proc/mounts")
+		return e.procMounts(false)
+	case "mountinfo":
+		return e.procMounts(true)
 	case "stat", "statm", "status":
 		return e.stats(comm)
 	}
@@ -256,16 +295,50 @@ func (e procEntry) stats(comm string) []byte {
 	}
 	if e.leaf == "status" {
 		const kb = memory.PageSize / 1024
-		b := fmt.Appendf(nil, "Name:\t%s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n", comm, e.Umask, state, e.tgid(), e.ID, parent)
+		tracer := 0
+		if e.Ptrace != nil {
+			tracer = e.Ptrace.Tracer
+			if e.Ptrace.Stop != 0 && !e.Exited {
+				state = "t (tracing stop)"
+			}
+		}
+		b := fmt.Appendf(nil, "Name:\t%s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n", comm, e.Umask, state, e.tgid(), e.ID, parent, tracer)
 		b = fmt.Appendf(b, "Uid:\t%[1]d\t%[1]d\t%[1]d\t%[1]d\nGid:\t%[2]d\t%[2]d\t%[2]d\t%[2]d\n", e.UID, e.GID)
 		b = fmt.Appendf(b, "VmSize:\t%d kB\nVmRSS:\t%d kB\nVmData:\t%d kB\nVmExe:\t%d kB\nVmSwap:\t0 kB\n", size*kb, resident*kb, data*kb, text*kb)
-		return fmt.Appendf(b, "Threads:\t%d\nSigPnd:\t%016x\nSigBlk:\t%016x\n", threads, e.Pending, e.Mask)
+		if e.Space != nil {
+			b = fmt.Appendf(b, "VmLck:\t%d kB\n", len(e.Locked)*kb)
+		}
+		b = fmt.Appendf(b, "Threads:\t%d\nSigPnd:\t%016x\nSigBlk:\t%016x\n", threads, e.Pending, e.Mask)
+		var ignored, caught uint64
+		for sig := 1; sig <= 64; sig++ {
+			switch e.Actions[sig][0] {
+			case 0:
+			case 1:
+				ignored |= 1 << (sig - 1)
+			default:
+				caught |= 1 << (sig - 1)
+			}
+		}
+		b = fmt.Appendf(b, "SigIgn:\t%016x\nSigCgt:\t%016x\n", ignored, caught)
+		for _, set := range []string{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"} {
+			var value uint64
+			if set == "CapEff" {
+				value = guestEffectiveCaps
+			}
+			b = fmt.Appendf(b, "%s:\t%016x\n", set, value)
+		}
+		nnp := 0
+		if e.NoNewPrivs {
+			nnp = 1
+		}
+		b = fmt.Appendf(b, "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t%d\n", nnp, e.SeccompMode, len(e.SeccompFilters))
+		return e.appendCPUStatus(b)
 	}
 	// Indices match the Linux /proc/pid/stat ABI. The guest tracks a
 	// single runtime counter, so all measured ticks go into utime.
 	fields := [53]uint64{
-		4: uint64(parent), 5: uint64(e.tgid()), 6: uint64(e.tgid()),
-		14: uint64(cpu / clockTick), 18: uint64(20 + e.Nice), 19: uint64(e.Nice), 20: uint64(threads),
+		4: uint64(parent), 5: uint64(e.pgid()), 6: uint64(e.sid()),
+		14: uint64(cpu / clockTick), 16: uint64(e.Children.CPU / clockTick), 18: uint64(20 + e.Nice), 19: uint64(e.Nice), 20: uint64(threads),
 		22: e.StartedTicks, 23: size * memory.PageSize, 24: resident, 25: ^uint64(0),
 		31: e.Pending, 32: e.Mask, 39: uint64(e.processor()), 41: uint64(e.Policy),
 	}
@@ -286,4 +359,41 @@ func (e procEntry) stats(comm string) []byte {
 		}
 	}
 	return append(b, '\n')
+}
+
+func (t *task) appendCPUStatus(buf []byte) []byte {
+	buf = append(buf, "Cpus_allowed:\t"...)
+	for group := (t.CPUs - 1) / 32; group >= 0; group-- {
+		var mask uint32
+		for cpu := group * 32; cpu < min(t.CPUs, (group+1)*32); cpu++ {
+			if t.allowedCPU(cpu) {
+				mask |= 1 << (cpu % 32)
+			}
+		}
+		buf = fmt.Appendf(buf, "%08x", mask)
+		if group > 0 {
+			buf = append(buf, ',')
+		}
+	}
+	buf = append(buf, "\nCpus_allowed_list:\t"...)
+	comma := false
+	for cpu := 0; cpu < t.CPUs; cpu++ {
+		if !t.allowedCPU(cpu) {
+			continue
+		}
+		if comma {
+			buf = append(buf, ',')
+		}
+		comma = true
+		start := cpu
+		for cpu+1 < t.CPUs && t.allowedCPU(cpu+1) {
+			cpu++
+		}
+		buf = strconv.AppendInt(buf, int64(start), 10)
+		if start != cpu {
+			buf = append(buf, '-')
+			buf = strconv.AppendInt(buf, int64(cpu), 10)
+		}
+	}
+	return append(buf, '\n')
 }

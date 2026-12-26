@@ -96,7 +96,7 @@ func TestLegacyImageReferences(t *testing.T) {
 	checkPull(t, dir, r.ref, PullNever, d, "old")
 	check(r.ref.Name())
 	legacy()
-	if err := createContainer(home.Path("containers/app"), binding{Reference: r.ref.Name(), Digest: d.Digest.String()}); err != nil {
+	if err := createContainer(home.Path("containers/app"), binding{Version: bindingVersion, Platform: "linux/arm64", Reference: r.ref.Name(), Digest: d.Digest.String()}); err != nil {
 		t.Fatal(err)
 	}
 	check(r.ref.Name())

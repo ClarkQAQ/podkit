@@ -18,6 +18,7 @@ import (
 
 // ImageInfo describes one platform manifest in the local cache.
 type ImageInfo struct {
+	Platform   string    `json:"platform"`
 	Digest     string    `json:"digest"`
 	References []string  `json:"references"` // Canonical tags, excluding index digest aliases.
 	Size       int64     `json:"size"`       // Bytes used by the merged archive and configuration.
@@ -29,6 +30,7 @@ type imageRecord struct {
 	path    string
 	aliases []string // Includes index digests and legacy refs with unknown names.
 	usedBy  string
+	multi   bool // The requested alias identifies a multi-platform index.
 }
 
 func imageRecords(home storage.Home, hint name.Reference) (map[string]*imageRecord, error) {
@@ -57,15 +59,19 @@ func imageRecords(home storage.Home, hint name.Reference) (map[string]*imageReco
 		if err != nil {
 			return nil, err
 		}
-		cfg, err := os.Stat(filepath.Join(path, "config.json"))
+		raw, err := os.ReadFile(filepath.Join(path, "config.json"))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
+		cfg, err := parseConfig(raw)
+		if err != nil {
+			return nil, fmt.Errorf("image %s: %w", digest, err)
+		}
 		images[digest] = &imageRecord{path: path, ImageInfo: ImageInfo{
-			Digest: digest, References: []string{}, Size: root.Size() + cfg.Size(), Created: root.ModTime(),
+			Digest: digest, Platform: configPlatform(cfg), References: []string{}, Size: root.Size() + int64(len(raw)), Created: root.ModTime(),
 		}}
 	}
 	if len(images) == 0 {
@@ -82,7 +88,7 @@ func imageRecords(home storage.Home, hint name.Reference) (map[string]*imageReco
 	for _, c := range bindings {
 		if img := images[c.Digest]; img != nil {
 			img.usedBy = c.Name
-			known[[2]string{canonicalRefPath(dir, c.Reference), c.Digest}] = c.Reference
+			known[[2]string{platformRefPath(dir, c.Reference, c.Platform), c.Digest}] = c.Reference
 		}
 	}
 	refs, err := os.ReadDir(filepath.Join(dir, "refs"))
@@ -94,7 +100,7 @@ func imageRecords(home storage.Home, hint name.Reference) (map[string]*imageReco
 			continue
 		}
 		path := filepath.Join(dir, "refs", entry.Name())
-		digest, reference, err := readRef(path)
+		digest, reference, multi, err := readRef(path)
 		if err != nil {
 			return nil, err
 		}
@@ -103,12 +109,13 @@ func imageRecords(home storage.Home, hint name.Reference) (map[string]*imageReco
 			continue
 		}
 		img.aliases = append(img.aliases, path)
-		if reference == "" {
-			if hint != nil && path == refPath(dir, hint) {
+		if hint != nil && path == platformRefPath(dir, hint.Name(), img.Platform) {
+			img.multi = multi
+			if reference == "" {
 				reference = hint.Name()
-			} else {
-				reference = known[[2]string{path, digest}]
 			}
+		} else if reference == "" {
+			reference = known[[2]string{path, digest}]
 		}
 		if reference != "" && !strings.Contains(reference, "@") {
 			img.References = append(img.References, reference)
@@ -144,16 +151,23 @@ func ListImages(home storage.Home) ([]ImageInfo, error) {
 	return result, err
 }
 
-func findImage(home storage.Home, target string) (*imageRecord, string, error) {
+func findImage(home storage.Home, target, platform string) (*imageRecord, string, error) {
+	request, err := requestedPlatform(platform)
+	if err != nil {
+		return nil, "", err
+	}
 	ref, _ := name.ParseReference(target)
 	images, err := imageRecords(home, ref)
 	if err != nil {
 		return nil, "", err
 	}
 	if ref != nil {
-		path := refPath(home.Path("oci"), ref)
-		for _, img := range images {
-			if slices.Contains(img.aliases, path) {
+		for i, p := range lookupPlatforms(request) {
+			path := platformRefPath(home.Path("oci"), ref.Name(), p)
+			for _, img := range images {
+				if img.Platform != p || i != 0 && img.multi || !slices.Contains(img.aliases, path) {
+					continue
+				}
 				if _, ok := ref.(name.Tag); ok {
 					return img, ref.Name(), nil
 				}
@@ -168,7 +182,7 @@ func findImage(home storage.Home, target string) (*imageRecord, string, error) {
 	for digest, img := range images {
 		algo, id, _ := strings.Cut(digest, ":")
 		prefix := strings.TrimPrefix(target, algo+":")
-		if prefix == "" || !strings.HasPrefix(id, prefix) {
+		if prefix == "" || !strings.HasPrefix(id, prefix) || request != "" && img.Platform != request {
 			continue
 		}
 		if match != nil {
@@ -184,13 +198,18 @@ func findImage(home storage.Home, target string) (*imageRecord, string, error) {
 
 // InspectImage looks up a local reference, digest, or unique ID prefix.
 func InspectImage(home storage.Home, target string) (ImageInfo, error) {
+	return InspectImagePlatform(home, target, "")
+}
+
+// InspectImagePlatform selects a cached variant of a reference.
+func InspectImagePlatform(home storage.Home, target, platform string) (ImageInfo, error) {
 	home, err := home.Managed()
 	if err != nil {
 		return ImageInfo{}, err
 	}
 	var info ImageInfo
 	err = withStoreReadLock(home.Path("oci"), func() error {
-		img, _, err := findImage(home, target)
+		img, _, err := findImage(home, target, platform)
 		if err == nil {
 			info = img.ImageInfo
 		}
@@ -208,6 +227,11 @@ type ImageRemoval struct {
 // RemoveImage removes a tag, or the complete image when addressed by ID or
 // its last known tag. A named container keeps its platform digest pinned.
 func RemoveImage(home storage.Home, target string) (ImageRemoval, error) {
+	return RemoveImagePlatform(home, target, "")
+}
+
+// RemoveImagePlatform removes only the selected variant and its aliases.
+func RemoveImagePlatform(home storage.Home, target, platform string) (ImageRemoval, error) {
 	var result ImageRemoval
 	home, err := home.Managed()
 	if err != nil {
@@ -215,12 +239,12 @@ func RemoveImage(home storage.Home, target string) (ImageRemoval, error) {
 	}
 	dir := home.Path("oci")
 	err = withStoreLock(dir, func() error {
-		img, tag, err := findImage(home, target)
+		img, tag, err := findImage(home, target, platform)
 		if err != nil {
 			return err
 		}
 		if tag != "" && len(img.References) > 1 {
-			if err := os.Remove(canonicalRefPath(dir, tag)); err != nil {
+			if err := os.Remove(platformRefPath(dir, tag, img.Platform)); err != nil {
 				return err
 			}
 			result.Untagged = []string{tag}

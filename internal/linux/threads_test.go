@@ -14,9 +14,16 @@ import (
 )
 
 func TestGuestThreads(t *testing.T) {
+	for _, arch := range []string{"arm64", "amd64"} {
+		testGuestThreads(t, arch)
+	}
+}
+
+func testGuestThreads(t *testing.T, arch string) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "threads")
 	build := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-ldflags=-s -w", "-o", path, "testdata/threads.go")
-	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0")
+	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
 	if b, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build guest: %v %s", err, b)
 	}
@@ -25,14 +32,14 @@ func TestGuestThreads(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{"jit", "interpreter"} {
-		t.Run(mode, func(t *testing.T) {
+		t.Run(mode+"/"+arch, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			fs := vfs.New()
 			if err := fs.WriteFile("/threads", code, 0755); err != nil {
 				t.Fatal(err)
 			}
-			opts := Options{CPUs: 2, MemoryMiB: 128, Interpret: mode == "interpreter"}
+			opts := Options{Platform: "linux/" + arch, CPUs: 2, MemoryMiB: 128, Interpret: mode == "interpreter"}
 			if os.Getenv("TRACE") != "" {
 				opts.Trace = os.Stderr
 			}

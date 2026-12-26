@@ -44,6 +44,14 @@ func (c *CPU) control(op uint32, m Memory) error {
 	case op&0xfff00000 == 0xd5300000:
 		var v uint64
 		switch op & 0xffffffe0 {
+		case 0xd5380000: // MIDR_EL1, virtual ARMv8 processor
+			v = 0x000f0000
+		case 0xd53800a0: // MPIDR_EL1, sanitized affinity
+			v = 1 << 31
+		case 0xd53800c0: // REVIDR_EL1
+			v = 0
+		case 0xd5380400: // ID_AA64PFR0_EL1: AArch64, FP and AdvSIMD
+			v = 0x11
 		case 0xd53bd040:
 			v = c.TLS
 		case 0xd53bd060:
@@ -63,7 +71,11 @@ func (c *CPU) control(op uint32, m Memory) error {
 		case 0xd53be020, 0xd53be040:
 			v = uint64(time.Now().UnixNano())
 		default:
-			return ErrIllegal
+			// Linux exposes the remaining ID_AA64* registers in CRm 4..7.
+			// Do not inherit optional instruction sets from the host.
+			if op&0xfffffc00 != 0xd5380400 {
+				return ErrIllegal
+			}
 		}
 		c.put(op&31, v)
 	case op&0xfff00000 == 0xd5100000:

@@ -60,32 +60,42 @@ func members(dir string) ([]Member, error) {
 	return result, nil
 }
 
-func allocate(info Info, self Member) (netip.Addr, error) {
+func allocate(info Info, self Member, taken map[netip.Addr]string) (netip.Addr, error) {
 	names := make(map[string]bool)
-	var taken [256]bool
 	suffix := "." + strings.ToLower(info.Name)
 	for _, m := range info.Members {
-		taken[m.Address.As4()[3]] = true
+		taken[m.Address] = m.Name
 		for _, s := range m.hostnames() {
 			key := strings.ToLower(s)
 			names[key], names[key+suffix] = true, true
 		}
 	}
+	// A member may own both a short name and its network-qualified form.
+	declared := make(map[string]bool)
 	for _, s := range self.hostnames() {
 		if !validName.MatchString(s) {
 			return netip.Addr{}, fmt.Errorf("invalid local network hostname %q", s)
 		}
 		key := strings.ToLower(s)
-		if names[key] || names[key+suffix] {
+		if declared[key] || names[key] || names[key+suffix] {
 			return netip.Addr{}, fmt.Errorf("hostname %q is already in use on network %q", s, info.Name)
 		}
-		names[key], names[key+suffix] = true, true
+		declared[key] = true
 	}
-	for i := 2; i < 255; i++ {
-		if !taken[i] {
-			ip := info.Subnet.Addr().As4()
-			ip[3] = byte(i)
-			return netip.AddrFrom4(ip), nil
+	ip := info.Subnet.Addr().As4()
+	if addr := self.Address; addr.IsValid() {
+		if !addr.Is4() || !info.Subnet.Contains(addr) || addr.As4()[3] < 2 || addr.As4()[3] == 255 {
+			return netip.Addr{}, fmt.Errorf("IP %s is not a usable address on network %q (%s)", addr, info.Name, info.Subnet)
+		}
+		if owner, busy := taken[addr]; busy {
+			return netip.Addr{}, fmt.Errorf("IP %s is already assigned to %q on network %q", addr, owner, info.Name)
+		}
+		return addr, nil
+	}
+	for ip[3] = 2; ip[3] < 255; ip[3]++ {
+		addr := netip.AddrFrom4(ip)
+		if _, busy := taken[addr]; !busy {
+			return addr, nil
 		}
 	}
 	return netip.Addr{}, fmt.Errorf("no free addresses on network %q", info.Name)
@@ -113,12 +123,23 @@ type Endpoint struct {
 // Join allocates an address and DNS names until Close. An empty member
 // name requests a temporary name for an anonymous guest.
 func Join(home storage.Home, name, member string, aliases ...string) (*Endpoint, error) {
+	return join(home, name, Member{Name: member, Aliases: aliases}, "")
+}
+
+// JoinContainer uses the container's saved address on this network unless
+// ip is specified. The caller saves Address in launch.json after startup.
+// An empty container name gets a temporary lease.
+func JoinContainer(home storage.Home, name, container string, ip netip.Addr, aliases ...string) (*Endpoint, error) {
+	return join(home, name, Member{Name: container, Address: ip, Aliases: aliases}, container)
+}
+
+func join(home storage.Home, name string, member Member, owner string) (*Endpoint, error) {
 	dir, err := networkDir(home, name)
 	if err != nil {
 		return nil, err
 	}
-	if member == "" {
-		member = strings.ToLower(rand.Text()[:12])
+	if member.Name == "" {
+		member.Name = strings.ToLower(rand.Text()[:12])
 	}
 	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(loopback, 0)))
 	if err != nil {
@@ -126,25 +147,14 @@ func Join(home storage.Home, name, member string, aliases ...string) (*Endpoint,
 	}
 	var id [tokenSize / 2]byte
 	rand.Read(id[:])
+	member.Aliases = slices.Clone(member.Aliases)
+	member.port = conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+	member.token = hex.EncodeToString(id[:])
 	e := &Endpoint{
 		conn: conn, suffix: "." + strings.ToLower(name), done: make(chan struct{}),
-		self: Member{
-			Name: member, Aliases: slices.Clone(aliases),
-			port:  conn.LocalAddr().(*net.UDPAddr).AddrPort().Port(),
-			token: hex.EncodeToString(id[:]),
-		},
+		self: member,
 	}
-	err = onNetwork(dir, true, func(info Info) error {
-		addr, err := allocate(info, e.self)
-		if err != nil {
-			return err
-		}
-		e.subnet = info.Subnet
-		e.self.Address = addr
-		e.dir = filepath.Join(filepath.Dir(dir), info.Name)
-		e.lease, err = writeLease(e.dir, e.self)
-		return err
-	})
+	err = e.claim(dir, owner)
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -153,7 +163,7 @@ func Join(home storage.Home, name, member string, aliases ...string) (*Endpoint,
 	return e, nil
 }
 
-// Close stops delivery and releases the address and names.
+// Close stops delivery and releases the live lease. Saved container addresses remain reserved.
 func (e *Endpoint) Close() error {
 	e.once.Do(func() {
 		e.err = e.conn.Close()

@@ -1,4 +1,4 @@
-// Package oci pulls, stores and runs linux/arm64 images in PodKit.
+// Package oci pulls, stores and runs Linux images in PodKit.
 package oci
 
 import (
@@ -38,6 +38,7 @@ func (p PullPolicy) Validate() error {
 }
 
 type Options struct {
+	Platform string         // linux/arm64 or linux/amd64. Single-platform images and existing containers supply their own platform.
 	Home     storage.Home   // Defaults to ~/.podkit for managed images and containers.
 	Name     string         // Reuse the named container's image digest and writable disk.
 	Pull     PullPolicy     // Zero means PullMissing.
@@ -76,6 +77,11 @@ func Open(ctx context.Context, ref string, opts Options, cfg podkit.Config) (*po
 	if err := opts.Pull.Validate(); err != nil {
 		return nil, cmd, err
 	}
+	var err error
+	opts.Platform, err = requestedPlatform(opts.Platform, cfg.Platform)
+	if err != nil {
+		return nil, cmd, err
+	}
 	home, err := opts.Home.Managed()
 	if err != nil {
 		return nil, cmd, err
@@ -112,6 +118,7 @@ func Open(ctx context.Context, ref string, opts Options, cfg podkit.Config) (*po
 		return nil, cmd, err
 	}
 	defer root.Close()
+	cfg.Platform = img.platform
 	cfg.Image = root
 	if opts.Name == "" {
 		vm, err := podkit.Open(ctx, cfg)
@@ -125,7 +132,7 @@ func Open(ctx context.Context, ref string, opts Options, cfg podkit.Config) (*po
 		if err != nil {
 			return err
 		}
-		if b.Digest != img.digest {
+		if b.Digest != img.digest || b.Platform != img.platform {
 			return errors.New("image binding changed during open")
 		}
 		vm, err = podkit.Open(ctx, cfg)
@@ -153,7 +160,11 @@ func command(cfg v1.Config, args []string) podkit.Command {
 	return cmd
 }
 
+const bindingVersion = 1
+
 type binding struct {
+	Version   int    `json:"version"`
+	Platform  string `json:"platform"`
 	Reference string `json:"reference"`
 	Digest    string `json:"digest"`
 }
@@ -169,7 +180,7 @@ func namedImage(ctx context.Context, cache, dir string, ref name.Reference, opts
 			if _, err := cachedImage(cache, img.digest); err != nil {
 				return err
 			}
-			return createContainer(dir, binding{Reference: ref.Name(), Digest: img.digest})
+			return createContainer(dir, binding{Version: bindingVersion, Reference: ref.Name(), Digest: img.digest, Platform: img.platform})
 		})
 		if err == nil {
 			return img, nil
@@ -191,6 +202,10 @@ func namedImage(ctx context.Context, cache, dir string, ref name.Reference, opts
 	if ref != nil && ref.Name() != b.Reference && ref.Name() != pinned.Name() {
 		return nil, fmt.Errorf("container %q uses %s (%s). Choose a new name for %s", filepath.Base(dir), b.Reference, b.Digest, ref.Name())
 	}
+	if err := matchPlatform(opts.Platform, b.Platform); err != nil {
+		return nil, fmt.Errorf("container %q: %w", filepath.Base(dir), err)
+	}
+	opts.Platform = b.Platform
 	return resolve(ctx, cache, pinned, opts)
 }
 

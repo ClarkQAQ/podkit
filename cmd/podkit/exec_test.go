@@ -66,7 +66,7 @@ func TestExecCommand(t *testing.T) {
 }
 
 func TestExecPTY(t *testing.T) {
-	vm, err := podkit.Open(t.Context(), podkit.Config{RootFS: testguest.Open(t)})
+	vm, err := podkit.Open(t.Context(), podkit.Config{Platform: podkit.LinuxARM64, RootFS: testguest.Open(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

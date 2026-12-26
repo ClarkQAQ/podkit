@@ -4,13 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
-// Save explicit CLI overrides. The image's own defaults come from its
-// pinned manifest on every launch, including containers created by older CLIs.
+// Save CLI overrides and the assigned local address. Image defaults come
+// from the pinned manifest on every launch.
 type launchConfig struct {
 	Detached       bool              `json:"detached,omitempty"`
 	Interactive    bool              `json:"interactive,omitempty"`
@@ -22,11 +24,28 @@ type launchConfig struct {
 	User           string            `json:"user,omitempty"`
 	Dir            string            `json:"dir,omitempty"`
 	Network        string            `json:"network,omitempty"`
+	IPAddress      netip.Addr        `json:"ip_address,omitzero"`
 	NetworkAliases []string          `json:"network_aliases,omitempty"`
 	MemoryMiB      int               `json:"memory_mib,omitempty"`
 	CPUs           int               `json:"cpus,omitempty"`
 	Interpret      bool              `json:"interpreter,omitempty"`
 	TTY            *bool             `json:"tty,omitempty"`
+}
+
+// Register the hostname for this lease without saving it as a user-supplied alias.
+func (cfg launchConfig) dnsAliases(name string) []string {
+	host := strings.TrimSuffix(cfg.Hostname, ".")
+	if host == "" {
+		return cfg.NetworkAliases
+	}
+	matchesHost := func(alias string) bool { return strings.EqualFold(host, alias) }
+	if matchesHost(name) {
+		return slices.DeleteFunc(slices.Clone(cfg.NetworkAliases), matchesHost)
+	}
+	if slices.ContainsFunc(cfg.NetworkAliases, matchesHost) {
+		return cfg.NetworkAliases
+	}
+	return append(slices.Clip(cfg.NetworkAliases), host)
 }
 
 func readLaunch(dir string) (launchConfig, error) {
@@ -39,6 +58,23 @@ func readLaunch(dir string) (launchConfig, error) {
 		err = json.Unmarshal(data, &cfg)
 	}
 	return cfg, err
+}
+
+// Older workers only recorded their IP in running.json. Preserve it
+// before the worker releases the lease on stop or restart.
+func saveLegacyIP(dir, address string) error {
+	if address == "" {
+		return nil
+	}
+	cfg, err := readLaunch(dir)
+	if err != nil || cfg.IPAddress.IsValid() || cfg.Network == "" || cfg.Network == "direct" || strings.Contains(cfg.Network, "://") {
+		return nil
+	}
+	cfg.IPAddress, err = netip.ParseAddr(address)
+	if err != nil {
+		return err
+	}
+	return writeJSON(filepath.Join(dir, "launch.json"), cfg)
 }
 
 func writeJSON(path string, value any) error {

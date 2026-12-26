@@ -1,0 +1,41 @@
+{
+  "jobs": [
+    {
+      "name": "fork",
+      "script": "i=0; while [ $i -lt 128 ]; do /bin/true || exit; i=$((i+1)); done; echo $i",
+      "want": "128"
+    },
+    {
+      "name": "sort",
+      "script": "seq 30000 | sort -nr | head -1",
+      "want": "30000"
+    },
+    {
+      "name": "gzip",
+      "script": "seq 30000 | gzip | gunzip | tail -1",
+      "want": "30000"
+    },
+    {
+      "name": "apk",
+      "script": "apk info -e busybox >/dev/null && echo installed",
+      "want": "installed"
+    }
+  ],
+  "checks": [
+    {
+      "name": "binary files",
+      "script": "sha256sum /bin/busybox /sbin/apk",
+      "want": "97d52efa149563c8d886e3670e2496d4140d3c54138017afd3a105e0397fae2e  /bin/busybox\nb73e829e29dea36a4ee916c053ce39182fe76f345ab9a8abff0ab9a1ee422f65  /sbin/apk"
+    },
+    {
+      "name": "sort",
+      "script": "seq 30000 | sort -nr | sha256sum",
+      "want": "a728bddcf078077cc134b2a62135a761e29803bb5b25c2e9bfa1357725d89bd9  -"
+    },
+    {
+      "name": "gzip",
+      "script": "seq 30000 | gzip | gunzip | sha256sum",
+      "want": "5bc81dbc42fe0b86fd1c103f37dfa3de5bd7e8a1767fd1bd4a2471aa8be7a06e  -"
+    }
+  ]
+}

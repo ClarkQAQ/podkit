@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ClarkQAQ/podkit"
 	"github.com/ClarkQAQ/podkit/internal/vfs"
 	"github.com/ClarkQAQ/podkit/storage"
 
@@ -17,6 +18,7 @@ import (
 
 // ContainerInfo describes a named container and its persistent writable layer.
 type ContainerInfo struct {
+	Platform  string    `json:"platform"`
 	Name      string    `json:"name"`
 	Reference string    `json:"reference"`
 	Digest    string    `json:"digest"`
@@ -34,6 +36,12 @@ func readBinding(dir string) (binding, name.Digest, error) {
 	}
 	if err := json.Unmarshal(data, &b); err != nil {
 		return b, name.Digest{}, fmt.Errorf("container %s: %w", dir, err)
+	}
+	if b.Version != bindingVersion {
+		return b, name.Digest{}, fmt.Errorf("container %s: unsupported image binding version %d", dir, b.Version)
+	}
+	if b.Platform != podkit.LinuxARM64 && b.Platform != podkit.LinuxAMD64 {
+		return b, name.Digest{}, fmt.Errorf("container %s: invalid platform %q", dir, b.Platform)
 	}
 	ref, err := name.ParseReference(b.Reference)
 	if err != nil {
@@ -139,7 +147,7 @@ func containerBinding(home storage.Home, name string) (ContainerInfo, error) {
 	if err != nil {
 		return c, err
 	}
-	return ContainerInfo{Name: name, Reference: b.Reference, Digest: b.Digest, Dir: dir, Created: meta.ModTime()}, nil
+	return ContainerInfo{Name: name, Platform: b.Platform, Reference: b.Reference, Digest: b.Digest, Dir: dir, Created: meta.ModTime()}, nil
 }
 
 func (c *ContainerInfo) readDisk() error {

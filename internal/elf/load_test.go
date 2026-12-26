@@ -32,7 +32,7 @@ func TestInterpreterAlignment(t *testing.T) {
 	}
 	check := func(image []byte, want uint64) {
 		t.Helper()
-		seg, err := mapELF(memory.New(64), image, interpreterBase, false)
+		seg, err := mapELF(memory.New(64), image, interpreterBase, false, elf.EM_AARCH64)
 		if err != nil || seg.base != want {
 			t.Fatalf("interpreter base %#x, want %#x, err %v", seg.base, want, err)
 		}
@@ -92,7 +92,7 @@ func TestDynamicImage(t *testing.T) {
 	}
 	base := aux[9] - f.Entry
 	if aux[3] != base+binary.LittleEndian.Uint64(data[32:]) || aux[4] != 56 || aux[5] != uint64(len(f.Progs)) || aux[6] != memory.PageSize ||
-		aux[11] != 1000 || aux[12] != 1000 || aux[13] != 1001 || aux[14] != 1001 || str(aux[15]) != "aarch64" || str(aux[31]) != cfg.Path {
+		aux[11] != 1000 || aux[12] != 1000 || aux[13] != 1001 || aux[14] != 1001 || str(aux[15]) != "aarch64" || aux[27] != 28 || aux[28] != 32 || str(aux[31]) != cfg.Path {
 		t.Fatalf("auxiliary vector: %v", aux)
 	}
 	var random [16]byte
@@ -168,7 +168,7 @@ func TestInvalidImages(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := bytes.Clone(data)
 			tc.modify(b)
-			if _, err := mapELF(memory.New(64), b, 0x40000000, false); !errors.Is(err, syscall.ENOEXEC) {
+			if _, err := mapELF(memory.New(64), b, 0x40000000, false, elf.EM_AARCH64); !errors.Is(err, syscall.ENOEXEC) {
 				t.Fatalf("expected ENOEXEC, got %v", err)
 			}
 		})
@@ -324,5 +324,45 @@ func TestInitialStackAcrossPages(t *testing.T) {
 			t.Fatal("missing auxiliary vector")
 		}
 		m.Release()
+	}
+}
+
+func TestX86DynamicImage(t *testing.T) {
+	disk, err := vfs.Load(testguest.RootFSFor(t, "amd64"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	cfg := Config{AMD64: true, File: disk.ReadFile, Path: "/bin/busybox", Args: []string{"busybox"}, MemoryMiB: 32}
+	img, err := Load(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Space.Release()
+	if img.SP&15 != 0 {
+		t.Fatalf("stack %#x", img.SP)
+	}
+	var platform string
+	for a := img.SP + 32; ; a += 16 {
+		key, val := img.Space.Uint64(a), img.Space.Uint64(a+8)
+		if key == 0 {
+			break
+		}
+		if key == 15 {
+			platform, _ = img.Space.String(val)
+		}
+	}
+	if platform != "x86_64" {
+		t.Fatalf("AT_PLATFORM %q", platform)
+	}
+	arm := loadAlpine(t)
+	cfg.File = func(name string) ([]byte, error) {
+		if name != "/bin/busybox" {
+			return arm.ReadFile("/lib/ld-musl-aarch64.so.1")
+		}
+		return disk.ReadFile(name)
+	}
+	if _, err := Load(cfg); !errors.Is(err, syscall.ENOEXEC) {
+		t.Fatalf("accepted ARM interpreter: %v", err)
 	}
 }

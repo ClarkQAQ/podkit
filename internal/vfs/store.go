@@ -16,6 +16,7 @@ import (
 )
 
 type identity struct {
+	Platform   string
 	Base       [32]byte
 	ID         [16]byte
 	Generation uint64
@@ -29,7 +30,9 @@ type store struct {
 }
 
 type fileRecord struct {
+	Attrs FileAttrs
 	Info
+	Xattrs   map[string][]byte
 	Original bool
 	BaseSize int64
 	Data     []byte
@@ -37,18 +40,31 @@ type fileRecord struct {
 	Extents  [][32]byte
 }
 type image struct {
-	Disk  identity
-	Next  uint64
-	Files map[string]uint64
-	Nodes map[uint64]fileRecord
+	Views   map[uint64][]*GuestMount
+	Guests  []*GuestMount
+	MountID uint64
+	Disk    identity
+	Next    uint64
+	Files   map[string]uint64
+	Nodes   map[uint64]fileRecord
 }
 
-const signature = "UGFS\x01"
+const signature = "UGFS\x02"
 
 func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
-	i := image{disk, f.next, map[string]uint64{}, map[uint64]fileRecord{}}
+	i := image{Disk: disk, Next: f.next, Files: map[string]uint64{}, Nodes: map[uint64]fileRecord{}}
+	if snapshot {
+		i.Guests, i.MountID = f.guests, f.mountID
+		i.Views = map[uint64][]*GuestMount{}
+		for id, v := range f.views {
+			if id != 0 {
+				i.Views[id] = v.guests
+			}
+		}
+	}
 	save := func(n *inode) {
 		rec := fileRecord{Info: n.Info, Original: n.original, BaseSize: int64(len(n.data)), Data: n.data, Pages: n.pages}
+		rec.Xattrs, rec.Attrs = n.xattrs, n.attrs
 		if !snapshot {
 			if n.original {
 				rec.Data = nil
@@ -75,7 +91,7 @@ func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
 		i.Nodes[n.Ino] = rec
 	}
 	for path, n := range f.files {
-		if !snapshot && (strings.HasPrefix(path, "/dev/shm/") || n.Mode&TypeMask == 0020000 && !n.original) {
+		if !snapshot && (strings.HasPrefix(path, tempRoot) || strings.HasPrefix(path, "/dev/shm/") || n.Mode&TypeMask == 0020000 && !n.original) {
 			continue
 		}
 		i.Files[path] = n.Ino
@@ -141,7 +157,7 @@ func (f *FS) apply(img *image, snapshot bool) error {
 				return errors.New("invalid guest page")
 			}
 		}
-		nodes[id] = &inode{r.Info, r.Data, r.Pages, r.Original}
+		nodes[id] = &inode{Info: r.Info, xattrs: r.Xattrs, attrs: r.Attrs, data: r.Data, pages: r.Pages, original: r.Original}
 	}
 	for name, id := range img.Files {
 		if nodes[id] == nil || !path.IsAbs(name) || path.Clean(name) != name {
@@ -159,6 +175,12 @@ func (f *FS) apply(img *image, snapshot bool) error {
 		}
 	}
 	f.files, f.next = files, img.Next
+	f.guests, f.mountID = img.Guests, img.MountID
+	for id, mounts := range img.Views {
+		if id != 0 {
+			f.views[id] = &FS{volume: f.volume, namespace: id, guests: mounts}
+		}
+	}
 	if snapshot {
 		for _, n := range files {
 			delete(nodes, n.Ino)
@@ -182,9 +204,17 @@ func DiskInUse(file string) (bool, error) {
 	return busy, err
 }
 
-func (f *FS) Persist(file, dir string) (err error) {
+func (f *FS) Persist(file, dir string) error {
+	return f.PersistPlatform(file, dir, "")
+}
+
+func (f *FS) PersistPlatform(file, dir, platform string) (err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.disk.Platform != "" && f.disk.Platform != platform {
+		return errors.New("guest disk platform mismatch")
+	}
+	f.disk.Platform = platform
 	if file != "" && dir != "" {
 		return syscall.EINVAL
 	}
@@ -236,6 +266,9 @@ func (f *FS) Persist(file, dir string) (err error) {
 	img, err := decode(r)
 	if err != nil {
 		return err
+	}
+	if img.Disk.Platform != platform {
+		return errors.New("guest disk platform mismatch")
 	}
 	if err = f.disk.loadExtents(img); err != nil {
 		return err
@@ -347,7 +380,9 @@ func (f *FS) Reopen(name string, ino uint64, flags int) (*Node, error) {
 	defer f.mu.Unlock()
 	flags &^= oCreate | oExcl | oTrunc
 	if ino>>63 == 0 {
-		i := f.files[name]
+		guest := f.guestAt(name)
+		backing := guest.backing(name)
+		i := f.files[backing]
 		if i == nil || i.Ino != ino {
 			i = f.orphans[ino]
 			if i == nil {
@@ -362,7 +397,10 @@ func (f *FS) Reopen(name string, ino uint64, flags int) (*Node, error) {
 		if i == nil {
 			return nil, syscall.ESTALE
 		}
-		n := &Node{fs: f, name: name, inode: i, flags: flags}
+		n := &Node{fs: f, name: backing, inode: i, flags: flags, guest: guest}
+		if guest != nil {
+			n.alias = name
+		}
 		f.opened[n] = true
 		return n, nil
 	}

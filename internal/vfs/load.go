@@ -3,6 +3,7 @@ package vfs
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"fmt"
@@ -12,7 +13,8 @@ import (
 )
 
 type unpackedTar struct {
-	io.Reader
+	*bytes.Reader
+	data   []byte
 	digest <-chan [sha256.Size]byte
 }
 
@@ -26,7 +28,11 @@ func Load(r io.Reader) (*FS, error) {
 		if archive := unpackArchive(r); archive != nil {
 			f, err := loadTar(archive)
 			if err == nil {
-				f.disk.Base = <-archive.digest
+				sum, ok := <-archive.digest
+				if !ok {
+					sum = sha256.Sum256(archive.data)
+				}
+				f.disk.Base = sum
 			}
 			return f, err
 		}
@@ -56,6 +62,7 @@ func Load(r io.Reader) (*FS, error) {
 func loadTar(body io.Reader) (*FS, error) {
 	f := New()
 	t := tar.NewReader(body)
+	owned, _ := body.(*unpackedTar)
 	links := map[string]string{}
 	dirtimes := map[*inode]int64{}
 	for {
@@ -67,11 +74,14 @@ func loadTar(body io.Reader) (*FS, error) {
 			return nil, err
 		}
 		name := path.Join("/", h.Name)
-		if err = f.MkdirAll(path.Dir(name), 0755); err != nil {
-			return nil, err
-		}
-		if name != "/" {
-			parent, err := f.resolve(path.Dir(name), true)
+		// Only canonical paths are inserted in this private, mount-free tree.
+		// Symlink parents and missing directories still require resolution.
+		dir := path.Dir(name)
+		if node := f.files[dir]; node == nil || node.Mode&TypeMask != Directory {
+			if err = f.MkdirAll(dir, 0755); err != nil {
+				return nil, err
+			}
+			parent, err := f.resolve(dir, true)
 			if err != nil {
 				return nil, err
 			}
@@ -82,7 +92,13 @@ func loadTar(body io.Reader) (*FS, error) {
 		switch h.Typeflag {
 		case tar.TypeReg:
 			mode |= Regular
-			if h.Size >= 0 && h.Size <= 16<<20 {
+			// Borrow only our own decompression buffer. Next skips the unread
+			// body. Let archive/tar expand sparse files described by PAX.
+			if owned != nil && h.PAXRecords == nil && h.Size > 0 && h.Size <= int64(owned.Len()) {
+				start := len(owned.data) - owned.Len()
+				end := start + int(h.Size)
+				b = owned.data[start:end:end]
+			} else if h.Size >= 0 && h.Size <= 16<<20 {
 				b = make([]byte, h.Size)
 				_, err = io.ReadFull(t, b)
 			} else {

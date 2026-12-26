@@ -108,7 +108,7 @@ func (c *Cache) restoreProfile(raw []byte) bool {
 			return false
 		}
 		c.pageCount++
-		page := &codePage{pageID: uint16(c.pageCount)}
+		page := &codePage{pageID: uint16(c.pageCount), offsets: new(blockOffsets)}
 		copy(page.data[:], raw[8:])
 		v := new([pageSize / 4]uint8)
 		copy(v[:], raw[8+pageSize:])
@@ -129,6 +129,11 @@ func (c *Cache) restoreProfile(raw []byte) bool {
 			return false
 		}
 		p.plan[r.pc] = r
+		// The plan already knows its forward entries. Keep short blocks
+		// compact on a translating host, but allow hot traces to inline.
+		if appendOnly && r.tier != 2 {
+			r.page.offsets[r.pc%pageSize/4] = ^uint32(0)
+		}
 	}
 	start := time.Now()
 	for _, r := range p.blocks {
@@ -148,6 +153,15 @@ func (c *Cache) restoreProfile(raw []byte) bool {
 	}
 	for _, page := range c.pages {
 		page.visits = nil
+		if appendOnly {
+			// Retain branch feedback for the next rebuild. A separate,
+			// capped copy lets frequently interpreted paths start warmer
+			// while requiring fresh observations before compilation.
+			page.visits = new([pageSize / 4]uint8)
+			for i, v := range p.visits[page] {
+				page.visits[i] = min(v, c.threshold-c.threshold/3)
+			}
+		}
 	}
 	// Finish every forward reference before publishing any block to
 	// Rosetta. It may retain translated instructions across alias writes.

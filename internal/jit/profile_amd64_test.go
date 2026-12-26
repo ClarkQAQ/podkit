@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/ClarkQAQ/podkit/internal/arm64"
@@ -40,6 +41,11 @@ func reloadProgram(t *testing.T, dir string) *Cache {
 func TestProfileCrossPage(t *testing.T) {
 	m := mappedProgram(t, 0xd2800140) // B to the next page, MOV X0, #10
 	cache := reloadProgram(t, recordProgram(t, m, 0))
+	a, b := cache.pages[0], cache.pages[pageSize]
+	if a.offsets[pageSize/4-1] == 0 || b.offsets[0] == 0 || a.offsets[0] != 0 || b.offsets[pageSize/4-1] != 0 || a.offsets == b.offsets {
+		t.Fatal("profile restore did not rebuild independent per-page offsets")
+	}
+	runtime.GC()
 	e := sharedEngine(t, cache)
 	if len(e.dispatch.pages) != 0 || e.table.valid != [maxCodePages / 64]uint64{} {
 		t.Fatal("restored pages were trusted before guest memory was checked")
@@ -302,4 +308,89 @@ func TestProfileInterruptedSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkProgram(t, sharedEngine(t, reloadProgram(t, dir)), m, 10, 0)
+}
+
+func TestProfileTranslatedWarmup(t *testing.T) {
+	old := appendOnly
+	appendOnly = true
+	defer func() { appendOnly = old }()
+	const pc = pageSize
+	m := mappedProgram(t, 0xb4000040) // CBZ X0, +8
+	defer m.Release()
+	if !m.Put32(pc+4, 0xd2800140) || !m.Put32(pc+8, 0xd4000001) || !m.Put32(pc+12, 0xd2800180) || !m.Put32(pc+16, 0xd4000001) {
+		t.Fatal("write MOV, SVC")
+	}
+	dir := t.TempDir()
+	cache := PrepareCache(dir)()
+	e := sharedEngine(t, &cache)
+	if e.lookup(pc, m) == 0 || e.lookup(pc+4, m) == 0 {
+		t.Fatal("compile forward entry")
+	}
+	page := cache.pages[pc]
+	page.visits = new([pageSize / 4]uint8)
+	page.visits[3], page.visits[4] = cache.threshold, 7
+	e.Close()
+	cache.Close()
+	loaded := PrepareCache(dir)()
+	t.Cleanup(loaded.Close)
+	e = sharedEngine(t, &loaded)
+	page = loaded.pages[pc]
+	if page == nil || page.visits == nil || page.visits[3] != loaded.threshold-loaded.threshold/3 || page.visits[4] != 7 {
+		t.Fatal("missing or uncapped profile counters")
+	}
+	c := arm64.CPU{PC: pc}
+	c.X[0] = 1
+	if n := e.RunBudget(&c, m, 1); n != 1 || c.PC != pc+4 || c.X[0] != 1 {
+		t.Fatalf("forward entry swallowed by prior block: n=%d pc=%x x0=%d", n, c.PC, c.X[0])
+	}
+	if n := e.Run(&c, m); n != 1 || c.PC != pc+8 || c.X[0] != 10 || e.compiled != 0 {
+		t.Fatalf("forward entry: n=%d pc=%x x0=%d compiled=%d", n, c.PC, c.X[0], e.compiled)
+	}
+	loaded.eagerLimit = 0
+	for range loaded.threshold - page.visits[3] {
+		if e.lookup(pc+12, m) != 0 || e.cold == nil {
+			t.Fatal("promoted without fresh visits")
+		}
+	}
+	if e.lookup(pc+12, m) == 0 || e.compiled != 1 || page.visits == loaded.profile.visits[page] || loaded.profile.visits[page][3] != loaded.threshold {
+		t.Fatal("promotion lost feedback for the next rebuild")
+	}
+}
+
+func TestProfileIndexedHints(t *testing.T) {
+	old := appendOnly
+	appendOnly = true
+	defer func() { appendOnly = old }()
+	const pc, data = pageSize, 2 * pageSize
+	m := mappedProgram(t, 0x38626820) // LDRB W0,[X1,X2]
+	defer m.Release()
+	if !m.Map(data, pageSize, memory.Read|memory.Write, false) || !m.Put32(data, 0x2a00) {
+		t.Fatal("map data")
+	}
+	dir := t.TempDir()
+	cache := PrepareCache(dir)()
+	e := sharedEngine(t, &cache)
+	cache.eagerLimit, cache.threshold = 0, 1
+	if e.lookup(pc, m) != 0 || e.lookup(pc, m) == 0 {
+		t.Fatal("compile promoted load")
+	}
+	e.Close()
+	cache.Close()
+
+	loaded := PrepareCache(dir)()
+	t.Cleanup(loaded.Close)
+	e = sharedEngine(t, &loaded)
+	c := arm64.CPU{PC: pc}
+	c.X[1], c.X[2] = data, 1
+	if n := e.Run(&c, m); n != 1 || c.X[0] != 42 || !e.table.hintsUsed || e.compiled != 0 {
+		t.Fatalf("restored indexed load n=%d x0=%d hints=%v compiled=%d", n, c.X[0], e.table.hintsUsed, e.compiled)
+	}
+	if !m.Protect(data, pageSize, 0) {
+		t.Fatal("protect data")
+	}
+	e.InvalidateMemory()
+	c.PC, c.X[0] = pc, 0
+	if n := e.Run(&c, m); n != 0 || c.X[0] != 0 || e.table.hintsUsed {
+		t.Fatalf("stale hint n=%d x0=%d", n, c.X[0])
+	}
 }

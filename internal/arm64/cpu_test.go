@@ -234,3 +234,23 @@ func TestStoreUpperDoubleword(t *testing.T) {
 		t.Fatal(m[24:32])
 	}
 }
+
+func TestLinuxFeatureRegisters(t *testing.T) {
+	c := new(CPU)
+	for _, test := range []struct {
+		op   uint32
+		want uint64
+	}{
+		{0xd5380000, 0xf0000}, {0xd53800a0, 1 << 31}, {0xd53800c0, 0},
+		{0xd5380400, 0x11}, {0xd5380480, 0}, {0xd5380600, 0}, {0xd5380620, 0},
+	} {
+		c.X[3] = ^uint64(0)
+		pc := c.PC
+		if err := c.Step(test.op|3, new(testMemory)); err != nil || c.X[3] != test.want || c.PC != pc+4 {
+			t.Fatalf("MRS %#x returned %#x, %v", test.op, c.X[3], err)
+		}
+	}
+	if err := c.Step(0xd5381000, new(testMemory)); err != ErrIllegal {
+		t.Fatalf("privileged register read: %v", err)
+	}
+}

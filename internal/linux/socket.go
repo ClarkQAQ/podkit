@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"strconv"
@@ -27,6 +28,7 @@ import (
 )
 
 type sockets struct {
+	socketID   uint64
 	netstack   *network.Guest
 	publishing sync.WaitGroup
 	unix       map[string]*socket
@@ -48,16 +50,22 @@ const (
 	nonblock      = 0x800
 	cloexec       = 0x80000
 	msgPeek       = 2
+	msgTrunc      = 32
 	msgDontwait   = 64
 )
 
 type message struct {
-	data   []byte
-	from   []byte
-	rights []*file
+	data        []byte
+	from        []byte
+	rights      []*file
+	hopLimit    uint8
+	hasHopLimit bool
+	truncated   bool
 }
 
 type socket struct {
+	landlock                               landlockDomain
+	inode                                  uint64
 	family, kind, protocol                 int
 	ep                                     tcpip.Endpoint
 	listening, closed, shutRead, shutWrite bool
@@ -148,7 +156,7 @@ func (k *Kernel) HTTPTransport() *http.Transport {
 // netFile exposes the same logical address space as the guest sockets.
 func (t *task) netFile(name string) []byte {
 	if name == "/etc/hosts" {
-		data, err := t.FS.ReadFile(name)
+		data, err := t.fs().ReadFile(name)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
@@ -164,8 +172,8 @@ func (t *task) netFile(name string) []byte {
 				ip = addr.Address.String()
 			}
 		}
-		data = fmt.Appendf(data, "%s\t%s", ip, t.Hostname)
-		if short, _, ok := strings.Cut(t.Hostname, "."); ok {
+		data = fmt.Appendf(data, "%s\t%s", ip, t.hostName())
+		if short, _, ok := strings.Cut(t.hostName(), "."); ok {
 			data = append(data, " "+short...)
 		}
 		return append(data, '\n')
@@ -176,40 +184,7 @@ func (t *task) netFile(name string) []byte {
 		}
 		return []byte("nameserver 10.0.2.3\n")
 	}
-	data := []byte("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
-	protocol := int(udp.ProtocolNumber)
-	if name == "/proc/net/tcp" {
-		protocol = int(tcp.ProtocolNumber)
-	}
-	seen := make(map[*socket]bool)
-	for _, p := range t.tasks {
-		for _, f := range p.fds {
-			s := f.sock
-			if s == nil || seen[s] || s.family != afInet || s.protocol != protocol {
-				continue
-			}
-			local, _ := s.ep.GetLocalAddress()
-			if local.Port == 0 {
-				continue
-			}
-			peer, _ := s.ep.GetRemoteAddress()
-			state := 1
-			if s.listening {
-				state = 10
-			} else if s.kind == sockDgram && peer.Port == 0 {
-				state = 7
-			}
-			data = fmt.Appendf(data, "%4d: %08X:%04X %08X:%04X %02X 00000000:00000000 00:00000000 00000000 %d 0 %d\n", len(seen), ipWord(local), local.Port, ipWord(peer), peer.Port, state, s.uid, len(seen)+1)
-			seen[s] = true
-		}
-	}
-	return data
-}
-func ipWord(a tcpip.FullAddress) uint32 {
-	if a.Addr.Len() == 4 {
-		return le.Uint32(a.Addr.AsSlice())
-	}
-	return 0
+	return t.procNetwork(strings.TrimPrefix(name, "/proc/net/"))
 }
 
 func socketError(e tcpip.Error) int64 {
@@ -263,12 +238,15 @@ func socketError(e tcpip.Error) int64 {
 
 func (t *task) newSocket(family, kind, proto int) (*socket, int64) {
 	s := &socket{family: family, kind: kind & 15, protocol: proto, pid: t.ID, uid: t.UID, gid: t.GID}
+	s.landlock = t.Landlock
 	switch family {
 	case afInet, afInet6:
 		var transport tcpip.TransportProtocolNumber
 		switch {
 		case family == afInet && proto == int(icmp.ProtocolNumber4) && (s.kind == sockRaw || s.kind == sockDgram):
 			transport = icmp.ProtocolNumber4
+		case family == afInet6 && proto == int(icmp.ProtocolNumber6) && (s.kind == sockRaw || s.kind == sockDgram):
+			transport = icmp.ProtocolNumber6
 		case s.kind == sockDgram:
 			transport = udp.ProtocolNumber
 		case s.kind == sockStream:
@@ -319,7 +297,13 @@ func (t *task) newSocket(family, kind, proto int) (*socket, int64) {
 }
 
 func (t *task) sockFD(s *socket, flags int) int64 {
-	return t.addfd(&file{name: "socket", sock: s, flags: 2 | flags&nonblock}, 0, flags&cloexec != 0)
+	t.socketID++
+	s.inode = t.socketID
+	fd := t.addfd(&file{name: fmt.Sprintf("socket:[%d]", s.inode), sock: s, flags: 2 | flags&nonblock}, 0, flags&cloexec != 0)
+	if fd < 0 {
+		s.close()
+	}
+	return fd
 }
 
 func (s *socket) close() {
@@ -352,6 +336,18 @@ func releaseRights(rights []*file) {
 	for _, f := range rights {
 		f.refs--
 		if f.refs == 0 {
+			f.releaseResources()
+			f.detachWatches()
+			if f.perf != nil {
+				f.perf.close()
+			}
+			if f.notify != nil {
+				f.closeNotify()
+			}
+			if f.ring != nil {
+				f.closeRing()
+			}
+			named := f.closeFIFO()
 			if f.sock != nil {
 				f.sock.close()
 			}
@@ -361,7 +357,10 @@ func releaseRights(rights []*file) {
 			if f.dev != nil {
 				f.dev.Close()
 			}
-			if f.output != nil {
+			if !named && f.input != nil && f.input.pipe {
+				f.input.Close()
+			}
+			if !named && f.output != nil {
 				f.output.Close()
 			}
 		}
@@ -529,6 +528,9 @@ func (t *task) bindSocket(s *socket, b []byte) int64 {
 		return -22
 	}
 	if s.ep != nil {
+		if err := t.landlockInet(s, b, true); err != 0 {
+			return err
+		}
 		return socketError(s.ep.Bind(inetAddr(b)))
 	}
 	if len(s.local) != 0 {
@@ -549,10 +551,13 @@ func (t *task) bindSocket(s *socket, b []byte) int64 {
 			return -98
 		}
 		if name[0] != 0 {
-			if _, e := t.FS.Lookup(name, false); e == nil {
+			if _, e := t.fs().Lookup(name, false); e == nil {
 				return -98
 			}
-			if e := t.FS.Mknod(name, 0140777&^t.Umask); e != nil {
+			if err := t.landlockParent(name, llMakeSock); err != 0 {
+				return err
+			}
+			if e := t.fs().Mknod(name, 0140777&^t.Umask); e != nil {
 				return errno(e)
 			}
 		}
@@ -584,10 +589,17 @@ func (t *task) connectSocket(f *file, b []byte) int64 {
 		if le.Uint16(b) == 0 {
 			return socketError(s.ep.Disconnect())
 		}
+		if err := t.landlockInet(s, b, false); err != 0 {
+			return err
+		}
 		e := socketError(s.ep.Connect(inetAddr(b)))
 		if (e == -115 || e == -114) && f.flags&nonblock == 0 {
+			if d := s.timeout[1]; d != 0 && t.timeout(d) {
+				return -115
+			}
 			return t.block()
 		}
+		t.Until = time.Time{}
 		return e
 	}
 	if s.peer != nil || s.rx != nil {
@@ -600,6 +612,9 @@ func (t *task) connectSocket(f *file, b []byte) int64 {
 			return -22
 		}
 		listener = t.unix[name]
+		if err := t.landlockUnix(listener, name); err != 0 {
+			return err
+		}
 		if listener == nil && name[0] != 0 {
 			return -2
 		}
@@ -640,6 +655,38 @@ func (t *task) connectSocket(f *file, b []byte) int64 {
 	return 0
 }
 
+func (t *task) finishSocketIO(f *file) {
+	if !t.waiting {
+		t.Until = time.Time{}
+	}
+	t.updateEdges(f)
+}
+
+// A partially completed batch returns its count on interruption. Socket calls
+// with a timeout are never restarted, even for handlers using SA_RESTART.
+func (t *task) interruptSocket() (uint64, bool) {
+	if batch := t.mmsg; batch != nil {
+		t.mmsg = nil
+		if batch.count != 0 {
+			return batch.count, true
+		}
+		if !batch.until.IsZero() {
+			return ^uint64(3), true
+		}
+	}
+	f := t.fds[int(t.X[0])]
+	if f == nil || f.sock == nil {
+		return 0, false
+	}
+	switch t.X[8] {
+	case 63, 65, 202, 207, 212, 242, 243:
+		return ^uint64(3), f.sock.timeout[0] != 0
+	case 64, 66, 203, 206, 211, 269:
+		return ^uint64(3), f.sock.timeout[1] != 0
+	}
+	return 0, false
+}
+
 func (t *task) sockWait(f *file, flags uint64, write bool) int64 {
 	if f.flags&nonblock != 0 || flags&msgDontwait != 0 {
 		return -11
@@ -648,13 +695,17 @@ func (t *task) sockWait(f *file, flags uint64, write bool) int64 {
 	if write {
 		i = 1
 	}
-	if d := f.sock.timeout[i]; d > 0 && t.timeout(d) {
+	if d := f.sock.timeout[i]; d != 0 && t.timeout(d) {
 		return -11
 	}
 	return t.block()
 }
 
 func (t *task) acceptSocket(f *file, addr, size, flags uint64) int64 {
+	if flags & ^uint64(nonblock|cloexec) != 0 {
+		return -22
+	}
+	defer t.finishSocketIO(f)
 	s := f.sock
 	if !s.listening {
 		return -22
@@ -668,14 +719,13 @@ func (t *task) acceptSocket(f *file, addr, size, flags uint64) int64 {
 			}
 			return socketError(err)
 		}
-		conn = &socket{family: s.family, kind: s.kind, protocol: s.protocol, ep: ep}
+		conn = &socket{family: s.family, kind: s.kind, protocol: s.protocol, ep: ep, timeout: s.timeout, options: maps.Clone(s.options), uid: t.UID, gid: t.GID, pid: t.ID}
 	} else {
 		if len(s.pending) == 0 {
 			return t.sockWait(f, 0, false)
 		}
 		conn, s.pending = s.pending[0], s.pending[1:]
 	}
-	t.Until = time.Time{}
 	b, _ := conn.address(true)
 	if e := t.putSockAddr(addr, size, b); e != 0 {
 		conn.close()
@@ -695,12 +745,16 @@ func (t *task) socketcall(num uint64, args [6]uint64) int64 {
 			return err
 		}
 		fd := t.sockFD(s, int(b))
-		if num == 198 {
+		if num == 198 || fd < 0 {
 			return fd
 		}
 		other, _ := t.newSocket(int(a), int(b), int(c))
 		s.peer, other.peer = other, s
 		fd2 := t.sockFD(other, int(b))
+		if fd2 < 0 {
+			t.closefd(int(fd))
+			return fd2
+		}
 		if !t.Put64(d, uint64(fd)|uint64(fd2)<<32) {
 			t.closefd(int(fd))
 			t.closefd(int(fd2))
@@ -776,22 +830,66 @@ func (t *task) socketcall(num uint64, args [6]uint64) int64 {
 	case 211, 212:
 		return t.socketMessage(f, b, c, num == 211)
 	case 243, 269:
-		for i := uint64(0); i < c; i++ {
-			n := t.socketMessage(f, b+64*i, d, num == 269)
-			if n < 0 || t.waiting {
-				if i == 0 {
-					return n
-				}
-				t.waiting = false
-				return int64(i)
-			}
-			if !t.Put32(b+64*i+56, uint32(n)) {
-				return -14
-			}
-		}
-		return int64(c)
+		return t.socketMessages(f, b, c, d, e, num == 269)
 	}
 	return -38
+}
+
+type messageBatch struct {
+	count uint64
+	until time.Time
+}
+
+func (t *task) socketMessages(f *file, ptr, count, flags, timeout uint64, write bool) int64 {
+	batch := t.mmsg
+	t.mmsg = nil
+	if batch == nil {
+		batch = new(messageBatch)
+		if !write && timeout != 0 {
+			d, err := t.readTimespec(timeout)
+			if err != 0 {
+				return err
+			}
+			batch.until = time.Now().Add(d)
+		}
+	}
+	const msgWaitForOne = 0x10000
+	for batch.count < min(count, 1024) {
+		if batch.count > 0 && !write && flags&msgWaitForOne != 0 {
+			flags |= msgDontwait
+		}
+		h := ptr + 64*batch.count
+		n := t.socketMessage(f, h, flags, write)
+		if t.waiting {
+			if batch.until.IsZero() || time.Now().Before(batch.until) {
+				t.mmsg = batch
+				return 0
+			}
+			t.waiting = false
+			t.Until = time.Time{}
+			break
+		}
+		if n < 0 || !t.Put32(h+56, uint32(n)) {
+			if batch.count == 0 {
+				if n < 0 {
+					return n
+				}
+				return -14
+			}
+			break
+		}
+		batch.count++
+		if !batch.until.IsZero() && !time.Now().Before(batch.until) {
+			break
+		}
+	}
+	if !batch.until.IsZero() {
+		left := max(time.Until(batch.until), 0)
+		if t.words(timeout, uint64(left/time.Second), uint64(left%time.Second)) != 0 {
+			return -14
+		}
+	}
+	return int64(batch.count)
 }
 
 func (t *task) socketIO(f *file, addr, size uint64, write bool) int64 {
@@ -832,6 +930,7 @@ func (t *task) socketBuffer(f *file, addr, size, flags, ptr, length uint64, writ
 }
 
 func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64 {
+	defer t.finishSocketIO(f)
 	s := f.sock
 	if s.shutWrite {
 		return -32
@@ -840,6 +939,11 @@ func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64
 		return t.sendNetlink(s, msg.data, dest)
 	}
 	if s.ep != nil {
+		if s.protocol == 17 || flags&0x20000000 != 0 && dest != nil {
+			if err := t.landlockInet(s, dest, false); err != 0 {
+				return err
+			}
+		}
 		opts := tcpip.WriteOptions{More: flags&0x8000 != 0}
 		if dest != nil {
 			if len(dest) < 4 {
@@ -855,7 +959,6 @@ func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64
 			}
 			return socketError(err)
 		}
-		t.Until = time.Time{}
 		return n
 	}
 	if s.tx != nil {
@@ -865,7 +968,13 @@ func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64
 	} else {
 		peer := s.peer
 		if len(dest) > 0 && s.family == afUnix && s.kind == sockDgram {
-			peer = t.unix[unixPath(dest)]
+			name := unixPath(dest)
+			peer = t.unix[name]
+			if peer != s.peer {
+				if err := t.landlockUnix(peer, name); err != 0 {
+					return err
+				}
+			}
 		}
 		if peer == nil {
 			return -107
@@ -883,6 +992,7 @@ func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64
 }
 
 func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
+	defer t.finishSocketIO(f)
 	s := f.sock
 	peek := flags&msgPeek != 0
 	var msg message
@@ -892,6 +1002,11 @@ func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
 	switch {
 	case s.ep != nil:
 		dst := tcpip.SliceWriter(b)
+		if len(b) == 0 && s.kind == sockDgram {
+			// A zero-length UDP receive still returns the peer. gVisor needs
+			// room for one byte to distinguish truncation from a bad buffer.
+			dst = make(tcpip.SliceWriter, 1)
+		}
 		res, e := s.ep.Read(&dst, tcpip.ReadOptions{Peek: peek, NeedRemoteAddr: true})
 		if e != nil {
 			if socketError(e) == -11 {
@@ -902,9 +1017,11 @@ func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
 		if !peek {
 			s.ep.ModerateRecvBuf(res.Count)
 		}
-		msg.data = b[:res.Count]
+		msg.data = b[:min(res.Count, len(b))]
+		msg.truncated = s.kind == sockDgram && res.Total > len(msg.data)
 		msg.from = inetBytes(s.family, res.RemoteAddr)
-		if flags&32 != 0 && res.Total > res.Count {
+		msg.hopLimit, msg.hasHopLimit = res.ControlMessages.HopLimit, res.ControlMessages.HasHopLimit
+		if flags&msgTrunc != 0 && msg.truncated {
 			return msg, int64(res.Total)
 		}
 	case s.rx != nil:
@@ -923,7 +1040,9 @@ func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
 	case len(s.messages) > 0:
 		front := &s.messages[0]
 		msg = *front
+		total := len(msg.data)
 		n := copy(b, msg.data)
+		msg.truncated = s.kind != sockStream && n < total
 		msg.data = b[:n]
 		if peek {
 			for _, r := range msg.rights {
@@ -936,6 +1055,9 @@ func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
 			*front = message{}
 			s.messages = s.messages[1:]
 		}
+		if flags&msgTrunc != 0 && msg.truncated {
+			return msg, int64(total)
+		}
 	case s.peer != nil && (s.peer.closed || s.peer.shutWrite):
 		return msg, 0
 	case s.peer == nil && s.kind != sockDgram && s.family != afNetlink:
@@ -943,7 +1065,6 @@ func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
 	default:
 		return msg, t.sockWait(f, flags, false)
 	}
-	t.Until = time.Time{}
 	return msg, int64(len(msg.data))
 }
 
@@ -1040,21 +1161,30 @@ func (t *task) socketMessage(f *file, h, flags uint64, write bool) int64 {
 	}
 	var written uint64
 	var outFlags uint32
+	if msg.truncated {
+		outFlags |= msgTrunc
+	}
 	if len(msg.rights) != 0 {
 		num := 0
 		if length >= 20 && control != 0 {
 			num = min(int((length-16)/4), len(msg.rights))
-			used := uint64(16 + 4*num)
-			written = min(length, (used+7)&^7)
-			buf := make([]byte, written)
-			le.PutUint64(buf, used)
-			le.PutUint32(buf[8:], 1)
-			le.PutUint32(buf[12:], 1)
+			buf := make([]byte, 16+8*((num+1)/2))
 			for j, r := range msg.rights[:num] {
 				fd := t.addfd(r, 0, flags&0x40000000 != 0)
+				if fd < 0 {
+					num = j
+					break
+				}
 				le.PutUint32(buf[16+j*4:], uint32(fd))
 			}
-			if !t.Write(control, buf) {
+			if num != 0 {
+				used := uint64(16 + 4*num)
+				written = min(length, (used+7)&^7)
+				le.PutUint64(buf, used)
+				le.PutUint32(buf[8:], 1)
+				le.PutUint32(buf[12:], 1)
+			}
+			if written > 0 && !t.Write(control, buf[:written]) {
 				for j := range num {
 					t.closefd(int(le.Uint32(buf[16+j*4:])))
 				}
@@ -1065,6 +1195,25 @@ func (t *task) socketMessage(f *file, h, flags uint64, write bool) int64 {
 			outFlags |= 8
 		}
 	}
+	if msg.hasHopLimit {
+		if control == 0 || length < 20 {
+			outFlags |= 8
+		} else {
+			var buf [24]byte
+			le.PutUint64(buf[:], 20)
+			le.PutUint32(buf[8:], 41) // IPPROTO_IPV6
+			if f.sock.options[[2]uint64{41, 8}] != 0 {
+				le.PutUint32(buf[12:], 8) // IPV6_2292HOPLIMIT
+			} else {
+				le.PutUint32(buf[12:], 52) // IPV6_HOPLIMIT
+			}
+			le.PutUint32(buf[16:], uint32(msg.hopLimit))
+			written = min(length, 24)
+			if !t.Write(control, buf[:written]) {
+				return -14
+			}
+		}
+	}
 	if !t.Put64(h+40, written) || !t.Put32(h+48, outFlags) {
 		return -14
 	}
@@ -1072,6 +1221,29 @@ func (t *task) socketMessage(f *file, h, flags uint64, write bool) int64 {
 }
 
 func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write bool) int64 {
+	if level == 1 && (key == 66 || key == 67) { // *_TIMEO_NEW and *_TIMEO_OLD share the arm64 timeval layout.
+		key -= 46
+	}
+	if level == 58 && key == 1 && s.ep != nil { // ICMP6_FILTER
+		var filter tcpip.ICMPv6Filter
+		var data [32]byte
+		if write {
+			if !t.Read(ptr, data[:min(length, 32)]) {
+				return -14
+			}
+			for i := range filter.DenyType {
+				filter.DenyType[i] = le.Uint32(data[4*i:])
+			}
+			return socketError(s.ep.SetSockOpt(&filter))
+		}
+		if err := s.ep.GetSockOpt(&filter); err != nil {
+			return socketError(err)
+		}
+		for i, v := range filter.DenyType {
+			le.PutUint32(data[4*i:], v)
+		}
+		return t.putSockAddr(ptr, length, data[:])
+	}
 	id := [2]uint64{level, key}
 	var b [16]byte
 	if write {
@@ -1089,7 +1261,15 @@ func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write boo
 			if length < 16 {
 				return -22
 			}
-			s.timeout[key-20] = time.Duration(le.Uint64(b[:]))*time.Second + time.Duration(le.Uint64(b[8:]))*time.Microsecond
+			if le.Uint64(b[8:]) >= 1e6 {
+				return -33
+			}
+			duration, valid := timerDuration(b[:], time.Microsecond)
+			if !valid {
+				duration = -1 // Negative seconds select an immediate timeout.
+			}
+			s.timeout[key-20] = duration
+			return 0
 		}
 		if s.ep != nil {
 			opts := s.ep.SocketOptions()
@@ -1106,6 +1286,8 @@ func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write boo
 				opts.SetDelayOption(val == 0)
 			case [2]uint64{41, 26}:
 				opts.SetV6Only(val != 0)
+			case [2]uint64{41, 8}, [2]uint64{41, 51}:
+				opts.SetReceiveHopLimit(val != 0)
 			}
 		}
 		s.options[id] = val

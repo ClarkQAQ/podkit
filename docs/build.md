@@ -10,7 +10,7 @@ go vet ./...
 go run ./tools/check
 ```
 
-The [check tool](../tools/check/README.md) builds all six host targets, compiles the SDK examples as independent modules, exercises the CLI offline and runs the test suite on the current host. Once the Go modules and the test archive are cached, you can repeat the checks with `GOPROXY=off`.
+The [check tool](../tools/check/README.md) builds macOS, Linux and Windows binaries for arm64 and amd64. On the current host, it compiles the SDK examples as independent modules, runs the examples and offline CLI checks with both Linux guest architectures, and runs the Go tests. Once the Go modules and both test archives are cached, you can repeat the checks with `GOPROXY=off`.
 
 For a separate run with Go's race detector, enable cgo on the host.
 
@@ -20,16 +20,17 @@ CGO_ENABLED=1 go test -race ./...
 
 ## Test fixture
 
-PodKit ships without a Linux distribution. Tests and development tools use the [Alpine 3.24.4 aarch64 minirootfs](third-party.md#alpine-linux). On first use, the [fixture loader](../internal/testguest/alpine.go) downloads the archive, verifies its SHA-256 digest and caches it under `podkit/tests/` in the directory returned by `os.UserCacheDir()`.
+PodKit ships without a Linux distribution. Tests and development tools use [Alpine 3.24.4 aarch64 and x86_64 minirootfs archives](third-party.md#alpine-linux). On first use, the [fixture loader](../internal/testguest/alpine.go) downloads the archive, verifies its SHA-256 digest and caches it under `podkit/tests/` in the directory returned by `os.UserCacheDir()`.
 
-For offline testing, point `PODKIT_TEST_ROOTFS` at a local copy of the original compressed archive.
+For offline testing, provide both original compressed archives.
 
 ```sh
+export PODKIT_TEST_ROOTFS_AMD64="$PWD/alpine-minirootfs-3.24.4-x86_64.tar.gz"
 export PODKIT_TEST_ROOTFS="$PWD/alpine-minirootfs-3.24.4-aarch64.tar.gz"
 go test -count=1 ./internal/testguest ./internal/elf ./internal/linux
 ```
 
-[Static tests](../internal/linux/static_test.go) generate ELF64 files directly. Dynamic tests use Alpine's BusyBox and musl. Tests for threading, USB and ALSA cross-compile Go clients for Linux arm64 and run them through the same execution engine.
+[Static tests](../internal/linux/static_test.go) generate ELF64 files directly. Dynamic tests use Alpine's BusyBox and musl. Tests for threading, USB and ALSA cross-compile Go clients for Linux arm64 and amd64 and run them through the same execution engine.
 
 ## Images, networking and persistence
 
@@ -39,7 +40,7 @@ With the fixture available, the following tests run offline. They use an in-proc
 go test -count=1 ./oci ./cmd/podkit ./internal/linux .
 ```
 
-For a live check against Docker Hub, create a temporary PodKit home. The first command in the container saves its architecture to a file. The second reads it back with image pulls and guest networking disabled. Expect `aarch64`.
+For a live check against Docker Hub, create a temporary PodKit home. The first command in the container saves its architecture to a file. The second reads it back with image pulls and guest networking disabled. Expect `aarch64` for a Linux arm64 guest or `x86_64` for a Linux amd64 guest.
 
 ```sh
 state=$(mktemp -d)
@@ -75,31 +76,27 @@ go run ./tools/apk tree-2.3.2-r0.apk
 To install other packages, set [`PODKIT_TEST_ROOTFS`](#test-fixture) and put the aarch64 APKs and their dependencies in `./packages/`.
 
 ```sh
-dist/podkit --rootfs "$PODKIT_TEST_ROOTFS" --network off --memory 1024 \
+dist/podkit --platform linux/arm64 --rootfs "$PODKIT_TEST_ROOTFS" --network off --memory 1024 \
   --data packages.ugfs --mount "$PWD/packages:/pkg:ro" -- \
   sh -c 'apk add --no-network --force-non-repository /pkg/*.apk'
 ```
 
-## Benchmarks
+## ABI and performance checks
 
 ```sh
-go run ./tools/perf -pairs 16 > perf.json
+go run ./tools/abi/coverage -strict -out /tmp/podkit-syscalls.csv
+go run ./tools/perf -guest arm64 -pairs 16 > /tmp/perf-arm64.json
+go run ./tools/perf -guest amd64 -pairs 16 > /tmp/perf-amd64.json
 ```
 
-The [benchmark guide](../tools/perf/README.md) explains the workloads, statistical methods and recorded results for sorting, gzip, short-lived processes, package queries and peak memory.
+The [ABI guide](../tools/abi/README.md) explains how to audit syscall dispatch and compare guest behavior with native Linux. The [benchmark guide](../tools/perf/README.md) covers JIT and interpreter timings, shell workloads, peak memory and multicore scaling.
 
-## Host coverage
+## Device tests
 
-| Host | Build with cgo disabled | Offline startup, interpreter and JIT | Networking, storage and snapshots |
-| --- | --- | --- | --- |
-| macOS arm64 | Passed | Passed natively | Passed natively |
-| macOS amd64 | Passed | Passed under Rosetta | Passed under Rosetta |
-| Linux arm64 / amd64 | Passed | Untested | Untested |
-| Windows arm64 / amd64 | Passed | Untested | Untested |
+```sh
+go test -v -count=1 ./device/usb -run '^TestAlpineUSB$'
+go test -v -count=1 ./device/media -run '^TestALSAFromGuest$'
+go test -v -count=1 ./device/video -run '^TestNativeReadback$'
+```
 
-The macOS runs exercised Alpine 3.22.8 and Redis 7.4.12. The Redis check used the image entrypoint, an ephemeral host port and a SIGTERM shutdown. After an offline restart, the same named container returned the saved value. Measuring native amd64 performance requires an x86-64 host.
-
-## Device coverage
-
-- On macOS arm64, VideoToolbox decoded H.264 in hardware and returned the pixels. Run `go test -v -count=1 ./device/video -run TestNativeReadback` to see the selected backend. The test skips hosts without a decoder.
-- Linux arm64 guests exchanged data with emulated USB and ALSA devices. Audio tests cover playback, capture, cancellation and close. Physical USB, Bluetooth, serial, audio and camera devices remain untested.
+The USB and ALSA tests run guest clients on both architectures with emulated devices. The video test logs the host's H.264 decoder and skips the check if no decoder is available.

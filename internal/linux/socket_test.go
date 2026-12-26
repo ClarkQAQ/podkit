@@ -27,9 +27,11 @@ func socketTask(t *testing.T, cfg *network.Config) *task {
 		t.Fatal("map")
 	}
 	t.Cleanup(func() {
+		k.mu.Lock()
 		for fd := range p.fds {
 			p.closefd(fd)
 		}
+		k.mu.Unlock()
 		k.Close()
 	})
 	return p
@@ -198,6 +200,20 @@ func TestGuestUDP(t *testing.T) {
 	}
 	if _, err = udp.WriteToUDP([]byte("reply"), peer); err != nil {
 		t.Fatal(err)
+	}
+	for _, flags := range []uint64{msgPeek, msgPeek | msgTrunc} {
+		p.words(0x1700, 0x1500, 16, 0, 0, 0, 0, 0)
+		want := uint64(0)
+		if flags&msgTrunc != 0 {
+			want = 5
+		}
+		if got := socketOp(t, p, 212, fd, 0x1700, flags); got != want || p.Uint64(0x1730) != msgTrunc {
+			t.Fatalf("zero UDP peek: %d flags %#x", got, p.Uint64(0x1730))
+		}
+		var source [16]byte
+		if !p.Read(0x1500, source[:]) || source != [16]byte(addr) {
+			t.Fatalf("peek address %x", source)
+		}
 	}
 	p.Put32(0x1600, 16)
 	if socketOp(t, p, 207, fd, 0x1300, 8, 0, 0x1500, 0x1600) != 5 {

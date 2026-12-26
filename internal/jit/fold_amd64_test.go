@@ -42,7 +42,7 @@ func TestAMD64FoldedArithmetic(t *testing.T) {
 		for i, op := range m.code {
 			binary.LittleEndian.PutUint32(m.page[4*i:], op)
 		}
-		probe := compiler{page: &codePage{data: m.page}}
+		probe := compiler{page: &codePage{offsets: &emptyOffsets, data: m.page}}
 		if probe.fold() {
 			accelerated++
 		}
@@ -86,7 +86,7 @@ func TestAMD64Trace(t *testing.T) {
 	for i, op := range m.code {
 		binary.LittleEndian.PutUint32(m.page[4*i:], op)
 	}
-	page := &codePage{data: m.page, visits: new([pageSize / 4]uint8)}
+	page := &codePage{offsets: &emptyOffsets, data: m.page, visits: new([pageSize / 4]uint8)}
 	page.visits[0], page.visits[4] = 10, 10
 	e.dispatch.pages[0] = page
 	if entry := e.lookup(0, m); entry == 0 || len(page.links[4]) != 0 {

@@ -14,15 +14,27 @@ const maxRun = 1 << 15
 func flushCode(start, end uintptr)    {}
 func flushAlias(rw, rx, size uintptr) {}
 
+const (
+	hintBits  = 8
+	hintSlots = 1 << hintBits
+)
+
 // Keep separate last-page hints for hot loads and stores. A write may
 // detach a private copy, invalidating all cached aliases of the old page.
 type archTLB struct {
-	hints   [128]struct{ negBase, ptr uint64 }
-	version uint64
-	targets *[profileLimit]uint64
+	hints     [2 * hintSlots]struct{ negBase, ptr uint64 }
+	version   uint64
+	targets   *[profileLimit]uint64
+	hintsUsed bool
 }
 
-func (t *archTLB) invalidateHints() { clear(t.hints[:]) }
+func (t *archTLB) invalidateHints() {
+	if t.hintsUsed {
+		clear(t.hints[:])
+		t.hintsUsed = false
+	}
+	t.version = 0
+}
 
 // Each slot has independent read/write tags. Within the slot the bias is
 // constant, so translation is injective modulo 2^64. The biased page number
@@ -59,7 +71,7 @@ type memoryWindow struct {
 type archCompiler struct {
 	profile                      *profile
 	flagX, resultLive            bool
-	hot                          bool
+	hot, indexedHints            bool
 	foldUntil                    uint64
 	visited                      [pageSize / 4 / 64]uint64
 	win                          memoryWindow
@@ -81,7 +93,10 @@ func (b *compiler) begin(e *Engine) {
 	// Short runs seldom amortize the larger memory instruction sequences.
 	b.hot = blocks >= 1<<20 && b.page != nil && b.page.visits != nil
 	if p := b.profile; p != nil && p.plan != nil {
-		b.hot = p.plan[b.pc].tier == 2
+		tier := p.plan[b.pc].tier
+		b.hot = tier == 2
+		// Repeated array accesses reuse a page even in shorter traces.
+		b.indexedHints = appendOnly && tier == 1
 	}
 }
 
@@ -1007,7 +1022,7 @@ func (b *compiler) memory(a access) {
 	if b.bias != 0 {
 		b.ins(0x48, 0x83, 0xe8, b.bias)
 	}
-	if b.hot {
+	if b.hot || b.indexedHints && a.indexed {
 		b.hintedAddress(a, span)
 	} else {
 		b.translate(a, span, 0)
@@ -1024,10 +1039,10 @@ func (b *compiler) memory(a access) {
 }
 
 func (b *compiler) hintedAddress(a access, span uint32) {
-	// Multiplicative hashing spreads neighbouring instructions over 64 slots.
-	index := (b.pc >> 2) * 0x9e3779b97f4a7c15 >> 58
+	// Multiplicative hashing spreads neighbouring instructions over the hint slots.
+	index := (b.pc >> 2) * 0x9e3779b97f4a7c15 >> (64 - hintBits)
 	if a.kind == 0 {
-		index += 64
+		index += hintSlots
 	}
 	slot := uint32(unsafe.Offsetof(tlb{}.archTLB)) + uint32(index)*16
 	b.ins(0x4c, 0x8b, 0x8e)
@@ -1041,6 +1056,10 @@ func (b *compiler) hintedAddress(a access, span uint32) {
 	hit := b.jump8(0x76)
 	b.bind8(miss)
 	b.translate(a, span, slot)
+	// Skip clearing the table in engines that never populated a hint.
+	b.ins(0xc6, 0x86)
+	b.word(uint32(unsafe.Offsetof(tlb{}.hintsUsed)))
+	b.ins(1)
 	b.bind8(hit)
 	b.ins(0x4c, 0x03, 0x8e)
 	b.word(slot + 8)

@@ -119,9 +119,16 @@ func (e *Engine) Run(c *arm64.CPU, m Memory) int {
 // RunBudget stops at a block boundary. The last block can straddle the
 // scheduling quantum, but the native instruction counter must not overflow.
 func (e *Engine) RunBudget(c *arm64.CPU, m Memory, budget int) int {
+	n, _ := e.RunUntilFallback(c, m, budget)
+	return n
+}
+
+// RunUntilFallback also reports whether the next instruction needs the
+// interpreter. A fault after a native prefix need not re-enter the same block.
+func (e *Engine) RunUntilFallback(c *arm64.CPU, m Memory, budget int) (int, bool) {
 	e.cold = nil
 	if e.dispatch == nil || len(e.arena) == 0 || budget <= 0 {
-		return 0
+		return 0, budget > 0
 	}
 	if e.epoch != e.generation || e.stale {
 		e.validate(m)
@@ -157,7 +164,7 @@ func (e *Engine) RunBudget(c *arm64.CPU, m Memory, budget int) int {
 		}
 	}
 	runtime.KeepAlive(m)
-	return n
+	return n, n <= limit
 }
 
 func (e *Engine) fill(m Memory) bool {

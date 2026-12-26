@@ -8,6 +8,7 @@ import (
 
 type intervalTimer struct {
 	Clock              int32
+	Owner              int
 	Absolute           bool
 	Interval, Deadline time.Duration
 }
@@ -30,8 +31,18 @@ func (t *task) timerfdCreate(clock, flags uint64) int64 {
 // Relative timers and absolute monotonic timers use the guest uptime, which
 // resumes with the snapshot. Absolute realtime deadlines track the wall clock.
 func (f *intervalTimer) now(k *Kernel) time.Duration {
-	if f.Absolute && (f.Clock == 0 || f.Clock == 8) {
-		return time.Duration(time.Now().UnixNano())
+	if f.Clock == 2 || f.Clock == 3 {
+		owner := k.tasks[f.Owner]
+		if owner == nil {
+			return 0
+		}
+		if f.Clock == 3 {
+			return owner.CPUTime
+		}
+		return owner.processCPU()
+	}
+	if f.Absolute && (f.Clock == 0 || f.Clock == 8 || f.Clock == 11) {
+		return k.wallClock(f.Clock)
 	}
 	return time.Since(k.started)
 }
@@ -112,20 +123,25 @@ func (t *task) timerfdSettime(f *file, flags, ptr, old uint64) int64 {
 	return 0
 }
 
-// ITIMER_REAL is shared by all threads, including those created before it was armed.
-func (t *task) realTimer() *intervalTimer {
-	if t.RealTimer == nil {
-		t.RealTimer = new(intervalTimer)
+type processTimers struct {
+	Interval [3]intervalTimer
+	POSIX    map[int32]*posixTimer
+	Next     int32
+}
+
+func (t *task) processTimers() *processTimers {
+	if t.Timers == nil {
+		t.Timers = new(processTimers)
 		for _, thread := range t.tasks {
 			if thread.Group == t.Group {
-				thread.RealTimer = t.RealTimer
+				thread.Timers = t.Timers
 			}
 		}
 	}
-	return t.RealTimer
+	return t.Timers
 }
 
-func (t *task) setitimer(ptr, old uint64) int64 {
+func (t *task) setitimer(timer *intervalTimer, which uint32, ptr, old uint64) int64 {
 	var next intervalTimer
 	if ptr != 0 {
 		interval, value, err := t.readTimerSpec(ptr, time.Microsecond)
@@ -133,11 +149,13 @@ func (t *task) setitimer(ptr, old uint64) int64 {
 			return err
 		}
 		if value != 0 {
+			if which != 0 {
+				next.Clock, next.Owner = 2, t.Group
+			}
 			next.Interval = interval
-			next.Deadline = addDuration(time.Since(t.started), value)
+			next.Deadline = addDuration(next.now(t.Kernel), value)
 		}
 	}
-	timer := t.realTimer()
 	previous := *timer
 	*timer = next
 	if old != 0 {
@@ -146,27 +164,142 @@ func (t *task) setitimer(ptr, old uint64) int64 {
 	return 0
 }
 
-func (t *task) checkAlarm() {
-	ticks, next, _ := t.RealTimer.state(t.Kernel)
-	if ticks == 0 {
-		return
+type posixTimer struct {
+	Timer          intervalTimer
+	Signal, Thread int
+	Value          uint64
+	Overrun        int32
+}
+
+func (t *task) createTimer(clock int32, event, idptr uint64) int64 {
+	switch clock {
+	case 0, 1, 2, 3, 7, 8, 9, 11:
+	default:
+		return -22
 	}
-	t.RealTimer.Deadline = next
-	const sigALRM = 14
-	const mask = 1 << (sigALRM - 1)
-	target := t.tasks[t.Group]
-	if target == nil || target.Exited || target.suspended() {
-		target = t
+	timers := t.processTimers()
+	id := timers.Next
+	for timers.POSIX[id] != nil {
+		id = (id + 1) & math.MaxInt32
 	}
-	if target.Mask&mask != 0 {
-		for _, thread := range t.tasks {
-			if thread.Group == t.Group && !thread.Exited && !thread.suspended() && thread.Mask&mask == 0 {
-				target = thread
-				break
+	p := &posixTimer{Signal: 14, Value: uint64(id)}
+	p.Timer.Clock = clock
+	if clock == 3 {
+		p.Timer.Owner = t.ID
+	} else if clock == 2 {
+		p.Timer.Owner = t.Group
+	}
+	if event != 0 {
+		var data [64]byte
+		if !t.Read(event, data[:]) {
+			return -14
+		}
+		p.Value = le.Uint64(data[:])
+		p.Signal = int(le.Uint32(data[8:]))
+		switch le.Uint32(data[12:]) {
+		case 1: // SIGEV_NONE
+			p.Signal = 0
+		case 4: // SIGEV_THREAD_ID
+			p.Thread = int(le.Uint32(data[16:]))
+			thread := t.tasks[p.Thread]
+			if thread == nil || thread.Group != t.Group || thread.Exited {
+				return -22
 			}
+			fallthrough
+		case 0: // SIGEV_SIGNAL
+			if p.Signal == 0 || p.Signal > 64 {
+				return -22
+			}
+		default:
+			return -22
 		}
 	}
-	target.queueSignal(sigALRM, signalInfo{Code: 128}) // SI_KERNEL
+	if !t.Put32(idptr, uint32(id)) {
+		return -14
+	}
+	if timers.POSIX == nil {
+		timers.POSIX = make(map[int32]*posixTimer)
+	}
+	timers.POSIX[id] = p
+	timers.Next = (id + 1) & math.MaxInt32
+	return 0
+}
+
+func (t *task) posixTimer(num uint64, id int32, a, b, c uint64) int64 {
+	if num == 107 {
+		return t.createTimer(id, a, b)
+	}
+	if t.Timers == nil || t.Timers.POSIX[id] == nil {
+		return -22
+	}
+	p := t.Timers.POSIX[id]
+	switch num {
+	case 108:
+		return t.getTimer(&p.Timer, a, time.Nanosecond)
+	case 109:
+		return int64(p.Overrun)
+	case 110:
+		if a&^1 != 0 {
+			return -22
+		}
+		interval, value, err := t.readTimerSpec(b, time.Nanosecond)
+		if err != 0 {
+			return err
+		}
+		previous := p.Timer
+		p.Timer.Absolute = a&1 != 0
+		if !p.Timer.Absolute && value != 0 {
+			value = addDuration(p.Timer.now(t.Kernel), value)
+		}
+		p.Timer.Interval, p.Timer.Deadline = interval, value
+		p.Overrun = 0
+		if c != 0 {
+			return t.getTimer(&previous, c, time.Nanosecond)
+		}
+	case 111:
+		delete(t.Timers.POSIX, id)
+	}
+	return 0
+}
+
+func (t *task) checkTimers() {
+	for which, sig := range [...]int{14, 26, 27} {
+		timer := &t.Timers.Interval[which]
+		if ticks, next, _ := timer.state(t.Kernel); ticks != 0 {
+			timer.Deadline = next
+			t.signalTarget(sig).queueSignal(sig, signalInfo{Code: 128})
+		}
+	}
+	for id, p := range t.Timers.POSIX {
+		ticks, next, _ := p.Timer.state(t.Kernel)
+		if ticks == 0 {
+			continue
+		}
+		p.Timer.Deadline = next
+		if p.Signal == 0 {
+			continue
+		}
+		target := t.signalTarget(p.Signal)
+		if p.Thread != 0 {
+			target = t.tasks[p.Thread]
+			if target == nil || target.Exited {
+				continue
+			}
+		}
+		target.queueTimer(id, p, ticks)
+	}
+}
+
+// At most one signal per POSIX timer can be pending, including real-time signals.
+func (t *task) queueTimer(id int32, p *posixTimer, ticks uint64) {
+	q := t.SignalQueue[p.Signal]
+	for i := range q {
+		if q[i].Code == -2 && q[i].TimerID == id {
+			q[i].Overrun = int32(min(uint64(q[i].Overrun)+ticks, math.MaxInt32))
+			return
+		}
+	}
+	t.queueSignal(p.Signal, signalInfo{Code: -2, TimerID: id, Value: p.Value, Overrun: int32(min(ticks-1, math.MaxInt32))})
 }
 
 func (t *task) signalfd(fd, ptr, size, flags uint64) int64 {
@@ -177,9 +310,9 @@ func (t *task) signalfd(fd, ptr, size, flags uint64) int64 {
 	if !t.Read(ptr, buf[:]) {
 		return -14
 	}
-	mask := le.Uint64(buf[:]) &^ (1<<8 | 1<<18) // SIGKILL and SIGSTOP
+	mask := le.Uint64(buf[:]) &^ unmaskable
 	if int32(fd) == -1 {
-		f := &file{name: "anon_inode:[signalfd]", flags: int(flags) & nonblock, signals: &signalFD{Mask: mask}}
+		f := &file{name: "anon_inode:[signalfd]", flags: int(flags)&nonblock | 2, signals: &signalFD{Mask: mask}}
 		return t.addfd(f, 0, flags&cloexec != 0)
 	}
 	f := t.fds[int(fd)]
@@ -204,22 +337,14 @@ func (t *task) notificationReady(f *file) bool {
 // An edge-triggered watch must observe the drain even if the next event
 // arrives before the next epoll_wait.
 func (t *task) resetEdge(f *file) {
-	for _, ep := range t.fds {
-		for fd, w := range ep.watches {
-			if t.fds[fd] == f && w.Last != 0 {
-				w.Last = 0
-				ep.watches[fd] = w
-			}
-		}
+	for _, w := range f.watchers {
+		w.Last = 0
 	}
 }
 
 func (t *task) notificationIO(f *file, addr, size uint64, write bool) int64 {
 	if write {
-		if f.timer != nil {
-			return -22
-		}
-		return -9
+		return -22
 	}
 	if f.timer != nil {
 		if size < 8 {
@@ -244,10 +369,16 @@ func (t *task) notificationIO(f *file, addr, size uint64, write bool) int64 {
 			info := t.dequeueSignal(sig)
 			var record [128]byte
 			le.PutUint32(record[:], uint32(sig))
+			le.PutUint32(record[4:], uint32(info.Errno))
 			le.PutUint32(record[8:], uint32(info.Code))
 			le.PutUint32(record[12:], info.PID)
 			le.PutUint32(record[16:], info.UID)
+			le.PutUint32(record[24:], uint32(info.TimerID))
+			le.PutUint32(record[32:], uint32(info.Overrun))
 			le.PutUint32(record[40:], info.Status)
+			le.PutUint32(record[44:], uint32(info.Value))
+			le.PutUint64(record[48:], info.Value)
+			le.PutUint64(record[56:], info.Utime)
 			if !t.Write(addr+n, record[:]) {
 				if n == 0 {
 					return -14

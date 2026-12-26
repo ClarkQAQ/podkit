@@ -142,16 +142,18 @@ func New(cfg Config, notify func()) (*Gateway, error) {
 	return g, nil
 }
 
-// The Ethernet interface and DHCP must advertise the same address.
-func (g *Gateway) guestAddress() [4]byte {
-	if g.cfg.Tunnel != nil {
-		return g.cfg.Tunnel.Address().As4()
+// GuestAddress is the IPv4 address assigned to the guest's Ethernet interface.
+func (cfg Config) GuestAddress() netip.Addr {
+	if cfg.Tunnel != nil {
+		return cfg.Tunnel.Address()
 	}
-	if g.proxy != nil || g.cfg.Transport != nil {
-		return proxyGuestIP
+	if cfg.Mode == SOCKS5 || cfg.Transport != nil {
+		return netip.AddrFrom4(proxyGuestIP)
 	}
-	return guestIP
+	return netip.AddrFrom4(guestIP)
 }
+
+func (g *Gateway) guestAddress() [4]byte { return g.cfg.GuestAddress().As4() }
 
 func (g *Gateway) MAC() [6]byte { return guestMAC }
 func (g *Gateway) run(fn func()) bool {

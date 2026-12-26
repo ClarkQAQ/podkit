@@ -1,5 +1,12 @@
 package linux
 
+// Guest credentials have no effective capabilities, including for UID 0.
+const guestEffectiveCaps uint64 = 0
+
+func (t *task) hasCapability(capability int) bool {
+	return guestEffectiveCaps&(uint64(1)<<uint(capability)) != 0
+}
+
 // The guest exposes no Linux capability sets. capget still supports version
 // negotiation and capset can drop an already empty set.
 func (t *task) capabilities(num, header, data uint64) int64 {
@@ -32,7 +39,10 @@ func (t *task) capabilities(num, header, data uint64) int64 {
 		if pid != 0 && pid != t.ID && t.tasks[pid] == nil {
 			return -3
 		}
-		return t.copyout(data, make([]byte, size))
+		var sets [24]byte
+		le.PutUint32(sets[:], uint32(guestEffectiveCaps&0xffffffff))
+		le.PutUint32(sets[12:], uint32(guestEffectiveCaps>>32))
+		return t.copyout(data, sets[:size])
 	}
 	if pid != 0 && pid != t.ID {
 		return -1
@@ -68,6 +78,7 @@ func (t *task) scheduler(num, pid, arg, ptr uint64) int64 {
 			return -22
 		}
 		target.Policy = uint32(arg)
+		t.updatePI()
 		return 0
 	case 120:
 		return int64(target.Policy)

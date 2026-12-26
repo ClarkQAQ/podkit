@@ -21,6 +21,8 @@ The examples below use `podkit` on your `PATH`. To install from this checkout, r
 
 ```sh
 podkit run alpine:3.22 uname -sm
+podkit run --platform linux/amd64 alpine:3.22 uname -m
+podkit run --platform linux/arm64 alpine:3.22 uname -m
 podkit run --hostname builder alpine:3.22 hostname
 podkit run -e MSG=hello --user nobody --dir /tmp alpine:3.22 sh -c 'id; pwd; echo "$MSG"'
 podkit run --mount "$PWD:/work:ro" alpine:3.22 ls /work
@@ -32,13 +34,15 @@ Place PodKit flags before the image. Arguments after the image replace its `Cmd`
 | --- | --- |
 | `-e KEY=VALUE` | Set an environment variable. Repeat for additional variables. |
 | `--hostname NAME` | Set the guest hostname (up to 64 bytes). The default is the container name, or `podkit` for an unnamed foreground run. |
+| `--ip ADDRESS` | Choose an [IPv4 address](#assign-an-ip-address) on the built-in or a custom local network. |
 | `--user USER[:GROUP]` | Override the image user and optional group by name or numeric ID. |
 | `--dir PATH` | Choose a working directory inside the guest. |
 | `--mount HOST:/GUEST[:ro]` | Mount a host directory. Append `:ro` for read-only access. Repeat for multiple mounts. |
+| `--platform PLATFORM` | Select `linux/arm64` or `linux/amd64`. The short forms `arm64` and `amd64` also work. |
 | `--memory MIB` | Set the guest address-space budget in MiB. The default is 256. |
-| `--cpus N` | Set the guest-visible CPU count. The default is one. See [CPU scheduling](runtime.md#cpu-memory-and-code-reuse). |
-| `--tty` | Attach a guest terminal. Use `--tty=false` for separate output streams in a terminal. |
-| `--trace`, `--stats` | Write a system call trace or execution counters to standard error. |
+| `--cpus N` | Set the guest CPU count. New VMs default to Go's available parallelism (`GOMAXPROCS`). See [CPU scheduling](runtime.md#cpu-memory-and-code-reuse). |
+| `--tty` | Attach a guest terminal. Foreground runs do this automatically when standard input is a terminal. Use `--tty=false` to keep stdout and stderr separate. |
+| `--trace`, `--stats` | Write a system call trace or execution counters to standard error in the foreground or to the container log when detached. |
 | `--interpreter` | Use the reference interpreter instead of the JIT. |
 
 For an interactive shell, run `podkit run -it --name tools alpine:3.22 sh`. PodKit supplies `LANG=C.UTF-8` unless the image or command sets it. You can install terminal tools such as `btop`, `htop` and `nano` with `apk add --no-cache btop htop nano`. Monitoring tools see guest processes and network counters. CPU time is an estimate based on scheduled guest work.
@@ -65,8 +69,8 @@ Use `podkit exec -it dev sh` to open another shell. Exiting that shell leaves th
 
 | Command | Effect |
 | --- | --- |
-| `podkit ps [-a]` | List running named containers and their published ports. Include stopped containers with `-a`. |
-| `podkit inspect NAME` | Show JSON details including the image digest, launch settings and active network address. |
+| `podkit ps [-a]` | List running containers with their networks, IP addresses and published ports. Add `-a` to include stopped containers and their reserved IPs. |
+| `podkit inspect NAME` | Show JSON details including the image digest, launch settings and assigned IP, even when stopped. |
 | `podkit exec [-it] NAME PROGRAM [ARG...]` | Start a process in a running foreground or background container. |
 | `podkit logs [-f] NAME` | Read the background process's output. Use `-f` to follow it until the container stops. |
 | `podkit stop [-t SECONDS] NAME...` | Send TERM, then KILL after 10 seconds. Set `-t 0` to kill immediately. |
@@ -87,9 +91,9 @@ podkit stop dev
 podkit rm dev
 ```
 
-A foreground `run` without a name or persistent disk discards its writes at exit. With `-d`, PodKit generates a name if you omit one. Naming a container pins its original platform manifest digest and gives it a persistent writable layer.
+A foreground `run` without a name or persistent disk discards its writes at exit. With `-d`, PodKit generates a name if you omit one. Naming a container pins its platform and manifest digest and gives it a persistent writable layer. `start`, `restart`, `rename` and `exec` preserve the platform. An explicit conflicting platform fails before a restart stops the container. Use another name to run the other architecture alongside it.
 
-The default hostname follows the container name after a rename and fits within Linux's 64-byte limit. An explicit `--hostname` survives renames and restarts. Inside the container, the hostname resolves to its current IPv4 address, or to loopback with `--network off`. Other containers still reach the service by container name or `--network-alias`.
+The default hostname follows the container name after a rename and fits within Linux's 64-byte limit. An explicit `--hostname` survives renames and restarts. Inside the container, the hostname resolves to its current IPv4 address, or to loopback with `--network off`.
 
 Running `podkit run --name NAME` again with the same image uses the new command-line settings. A successful launch saves them for `start` and `restart`. Even `--pull always` checks the pinned digest for an existing container. To try an updated tag, choose a new container name.
 
@@ -99,17 +103,21 @@ Containers in the same home join the built-in `podkit` network by default. To gi
 
 ```sh
 podkit network create app
-podkit run -d --name web --network app --network-alias api alpine:3.22 \
+podkit run -d --name web --hostname origin --network app --network-alias api alpine:3.22 \
   nc -lk -s 0.0.0.0 -p 8080 -e /bin/echo hello
 podkit network inspect app
-podkit run --network app alpine:3.22 nc api 8080
+podkit run --network app alpine:3.22 nc web 8080
+# hello
+podkit run --network app alpine:3.22 nc origin 8080
 # hello
 podkit stop web
 podkit rm web
 podkit network rm app
 ```
 
-A service listening on `0.0.0.0` or the assigned address is reachable by container name, alias, network-qualified name such as `web.app`, or IPv4 address. Use `--network-alias` more than once for additional names. Peers can use TCP, UDP and IPv4 ping. Different networks have separate names and private routes.
+On the same local network, the container name (`web`), explicit hostname (`origin`) and network alias (`api`) all resolve to the same IPv4 address. Each also works with the network suffix, such as `origin.app`. Repeat `--network-alias` for additional names. Names are case-insensitive and stay reserved until the container stops.
+
+Bind the service to `0.0.0.0` or the assigned address so peers can reach it. Peers can use TCP, UDP and IPv4 ping. Different networks have separate names and private routes.
 
 | `--network` | Guest connectivity |
 | --- | --- |
@@ -119,9 +127,24 @@ A service listening on `0.0.0.0` or the assigned address is reachable by contain
 | `off` | Loopback only. Image pulls still run on the host. |
 | `socks5://…`, `ws://…`, `wss://…` | SOCKS5 or Wisp transport with `10.0.2.16` on `eth0`. |
 
-`podkit network ls` shows subnets and active member counts. Add `-q` for names only. Each local network gets a `/24` from `10.89.0.0/16`. A fresh home uses `10.89.0.0/24` for `podkit`. The assigned IPv4 address is the only address on `eth0` and may change after a restart.
+### Assign an IP address
 
-Stop all members before removing a custom network. Recreate it under the same name before restarting a container that used it. The built-in network is permanent.
+Named containers keep their IPv4 address across stops, restarts and renames, even when PodKit chose the address automatically. An unnamed foreground run releases its address on exit.
+
+Use `podkit network ls` to check the subnet. Each local network gets a `/24` from `10.89.0.0/16`. Choose an unused address ending in `.2` through `.254`. A fresh home uses `10.89.0.0/24` for `podkit`.
+
+```sh
+podkit run --name worker --ip 10.89.0.42 alpine:3.22 hostname -i
+# 10.89.0.42
+podkit start worker
+# 10.89.0.42
+podkit inspect worker
+podkit rm worker
+```
+
+`podkit inspect NAME` shows the reserved `ip_address`. Only running containers appear in network membership and DNS. To change the address, run the stopped container again with the same name and image and a new `--ip`. Deleting the container, changing its IP or switching networks releases the old address.
+
+Stop all members before removing a custom network. If you recreate it with a different subnet, run the container again with an address in the new subnet. The built-in network is permanent.
 
 ### Publish ports to the host
 
@@ -136,16 +159,19 @@ Use `-p [HOST:]HOSTPORT:PORT[/tcp|/udp]` for each mapping. The host address defa
 
 ## Manage images
 
-PodKit selects a `linux/arm64` image from a public registry. Use a Docker Hub short name, fully qualified reference, tag, digest or unique local image ID.
+Use a Docker Hub short name, fully qualified reference, tag, digest or unique local image ID. A single-platform image, manifest digest or local ID supplies its own platform. A multi-platform index defaults to the host architecture. On Apple Silicon this is `linux/arm64` even when the CLI runs under Rosetta.
+
+Tags and index digests have separate cache entries for each platform. Use `--platform` with `pull`, `run`, `save`, `inspect` and `rmi` to select a variant. If only the other variant of a multi-platform index is cached, `--pull never` reports a cache miss. `images` and `ps` list the platform and accept `--platform` as a filter.
 
 ```sh
-podkit pull alpine:3.22
+podkit pull --platform linux/arm64 alpine:3.22
+podkit pull --platform linux/amd64 alpine:3.22
 podkit images
 podkit image inspect alpine:3.22
 podkit run --pull never --network off alpine:3.22 cat /etc/alpine-release
 ```
 
-`pull`, `run` and `save` accept `--pull missing` (cache first), `--pull always` (refresh the manifest) and `--pull never` (cache only). A cache hit is silent. Downloads report layer progress and merging on standard error. Redirected logs record completed stages.
+`pull`, `run` and `save` accept `--pull missing` (cache first), `--pull always` (refresh the manifest) and `--pull never` (cache only). `podkit pull` prints the digest to stdout even on a cache hit. Downloads report layer progress and merging on standard error. Redirected logs record completed stages.
 
 `podkit images -q` prints one ID per digest. Use `--no-trunc` for the full digest. If a name matches both a container and an image, `inspect` selects the container. Use `image inspect` or `container inspect` to select explicitly.
 
@@ -160,9 +186,9 @@ podkit --home ./offline run --pull never alpine:3.22 uname -m
 podkit --home ./offline import alpine.tar local/alpine:dev
 ```
 
-- `save` writes a single-layer OCI layout tar with a Docker archive manifest. It includes the merged base filesystem, image configuration and source digest. Container writes and live processes stay out of the archive.
+- `save` writes a single-layer OCI layout tar with a Docker archive manifest. It includes the merged base filesystem, image configuration, platform and source digest. Container writes and live processes stay out of the archive.
 - `load` keeps the archived tags. Use standard streams to transfer an image directly with `podkit save alpine:3.22 | podkit --home ./offline load`.
-- `import FILE|- [REPOSITORY[:TAG]]` accepts PodKit, Docker save, OCI layout and plain arm64 root filesystem tars, including gzip-compressed input. Supply a tag to replace the archived names. For an untagged archive, PodKit uses `local/import` with the first 12 hex digits of the digest as its tag. A plain root filesystem starts with `/bin/sh`.
+- `import FILE|- [REPOSITORY[:TAG]]` accepts PodKit, Docker save, OCI layout and plain root filesystem tars, including gzip-compressed input. Supply a tag to replace the archived names. For an untagged archive, PodKit uses `local/import` with the first 12 hex digits of the digest as its tag. A plain root filesystem starts with `/bin/sh`. For `load` and `import`, a single-platform archive keeps its architecture. A multi-platform archive or plain filesystem defaults to the host architecture. Use `--platform` to select another architecture.
 
 ## Choose where data lives
 
@@ -171,16 +197,16 @@ Use `--home DIR` before or after the subcommand, before positional arguments. Us
 | Path under the home directory | Contents |
 | --- | --- |
 | `oci/` | Image archives, configuration, tags and download staging files. |
-| `containers/<name>/` | Image binding, launch settings, writable disk, lock, extents and background log. |
-| `networks/` | Network subnets and address leases. |
+| `containers/<name>/` | Image binding, launch settings including the reserved IP, writable disk, lock, extents and background log. |
+| `networks/` | Network subnets and live address leases. |
 
 Without `--home`, PodKit manages these directories under `~/.podkit` and resolves explicit relative file paths from the working directory. With an explicit home, relative `--data`, `--data-dir`, `--save` and `--restore` paths resolve under it. Mount sources, archive imports and exports, `--image` and `--rootfs` still use host paths.
 
-Choose one of `--name`, `--data FILE` and `--data-dir DIR`. A named container stores its image reference in `image.json` and the most recent launch settings in `launch.json`. A background process appends to `output.log`. The CLI communicates with it through `control.sock` on macOS and Linux or a loopback TCP port on Windows. Output from `exec` goes directly to the caller.
+Use at most one of `--name`, `--data FILE` and `--data-dir DIR`. Detached runs always have a container name, so `--data` and `--data-dir` require a foreground run. A named container stores its image reference, digest and platform in `image.json` and the most recent launch settings in `launch.json`. A background process appends to `output.log`. The CLI communicates with it through `control.sock` on macOS and Linux or a loopback TCP port on Windows. Output from `exec` goes directly to the caller.
 
 ## Run from a file
 
-Use `--image` to open an archive produced by `podkit save` without importing it. Use `--rootfs` for an arm64 filesystem tar or tar.gz. To manage a named container or publish ports, import the archive and use `run`.
+Use `--image` to open an archive produced by `podkit save` without importing it. Use `--rootfs` for a filesystem tar or tar.gz. Specify `--platform` when the filesystem targets a different architecture from the host. A saved image or snapshot supplies its own platform and rejects a conflicting `--platform`. To manage a named container or publish ports, import the archive and use `run`.
 
 ```sh
 podkit --image alpine.tar --data work.ugfs -- sh -c 'echo persisted > /etc/marker'
@@ -189,15 +215,15 @@ podkit --image alpine.tar --save task.snap -- sh -c 'echo saved > /tmp/marker'
 podkit --restore task.snap -- cat /tmp/marker
 ```
 
-File launches use `direct` networking by default. `--save` captures a VM snapshot after the command exits. Use `--restore` to run another command or `--attach ID` to reconnect to a saved terminal session. See [snapshot compatibility](runtime.md#files-and-snapshots).
+File launches use `direct` networking by default. `--save` captures a VM snapshot after the command exits. Use `--restore FILE` to run another command or `--restore FILE --attach ID` to reconnect to a saved terminal session. Restore reuses the saved CPU count and memory budget. Explicit `--cpus` and `--memory` values must match the snapshot. See [snapshot compatibility](runtime.md#files-and-snapshots).
 
 ## Use an existing store
 
-PodKit leaves earlier data directories in place. To reuse a Linlet store, pass its path to each command.
+Use the same `--home` path to list and reopen containers created with the current format. Each `image.json` records a binding version, a Linux platform and the pinned image digest. PodKit rejects bindings without the current version or a supported platform. If an older store contains such containers, choose a fresh home and create new containers there.
 
 ```sh
-podkit --home "$HOME/.linlet" images
-podkit --home "$HOME/.linlet" ps -a
+podkit --home ./state images
+podkit --home ./state ps -a
 ```
 
-Existing containers keep their saved network name on `start`. For example, a container saved on `linlet` still joins that network. Use `--network linlet` on a new peer in the same home to reach it. New containers otherwise join `podkit`. Older saved images retain their original digest when read or imported.
+Containers keep their saved network name on `start`. Use `--network NAME` on a new peer in the same home to join that network.

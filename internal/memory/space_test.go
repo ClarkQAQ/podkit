@@ -2,6 +2,33 @@ package memory
 
 import "testing"
 
+func TestSecretUserCopyScope(t *testing.T) {
+	s := New(1)
+	defer s.Release()
+	f := NewSecret(new(uint64))
+	defer f.Close()
+	f.Size = PageSize
+	if !s.MapSecret(f, PageSize, PageSize, 0, Read|Write) {
+		t.Fatal("secret mapping")
+	}
+	end := s.BeginUserCopy(PageSize)
+	if !s.Put64(PageSize, 42) || s.Uint64(PageSize) != 42 {
+		t.Fatal("user copy failed")
+	}
+	if s.Pointer(PageSize, 8, false) != 0 || s.Load(PageSize, []byte{1}) || s.Populate(PageSize) {
+		t.Fatal("user copy allowed direct access")
+	}
+	child := s.Fork()
+	defer child.Release()
+	if child.Put64(PageSize, 1) {
+		t.Fatal("fork inherited caller's user copy scope")
+	}
+	end()
+	if s.Put64(PageSize, 1) || s.Read(PageSize, make([]byte, 1)) {
+		t.Fatal("user copy remained active")
+	}
+}
+
 func TestMappedPageBudget(t *testing.T) {
 	s := New(1)
 	s.MaxPages = 2

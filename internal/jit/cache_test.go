@@ -1,6 +1,7 @@
 package jit
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/ClarkQAQ/podkit/internal/arm64"
@@ -84,6 +85,64 @@ func TestColdPromotion(t *testing.T) {
 	}
 	if cache.pageCount != 1 || e.compiled != 1 {
 		t.Fatal(cache.pageCount, e.compiled)
+	}
+}
+
+func TestLazyOffsetTables(t *testing.T) {
+	var cache Cache
+	t.Cleanup(cache.Close)
+	e := sharedEngine(t, &cache)
+	cache.eagerLimit, cache.threshold = 0, 1
+	s := mappedProgram(t, 0xd2800140)
+	defer s.Release()
+	const branch, target = pageSize - 4, pageSize
+	for _, pc := range []uint64{branch, target} {
+		if e.lookup(pc, s) != 0 || e.cold == nil || e.cold.offsets != &emptyOffsets || e.cold.offsets[pc%pageSize/4] != 0 {
+			t.Fatalf("cold lookup at %#x allocated an offset table", pc)
+		}
+	}
+	a, b := cache.pages[0], cache.pages[target]
+	if e.lookup(branch, s) == 0 || a.offsets[branch/4] == 0 || b.offsets != &emptyOffsets {
+		t.Fatal("compiling one page must leave its cold target unallocated")
+	}
+	if e.lookup(target, s) == 0 || b.offsets[0] == 0 || a.offsets == b.offsets {
+		t.Fatal("compiled pages need independent offsets")
+	}
+	e.Close()
+	runtime.GC()
+	reused := sharedEngine(t, &cache)
+	checkProgram(t, reused, s, 10, 0)
+
+	// A private executable write must not reuse the original page's table.
+	child := s.Fork()
+	defer child.Release()
+	if !child.Put32(target, 0xd2800180) {
+		t.Fatal("rewrite child code")
+	}
+	reused.Invalidate()
+	if reused.Run(&arm64.CPU{PC: target}, child) != 0 || reused.cold == nil || reused.cold.offsets != &emptyOffsets {
+		t.Fatal("new page version inherited compiled entries")
+	}
+	checkProgram(t, reused, child, 12, 1)
+	if cache.pages[target].offsets == b.offsets {
+		t.Fatal("different code at the same address shared offsets")
+	}
+	reused.Invalidate()
+	checkProgram(t, reused, s, 10, 1)
+}
+
+func TestFailedTranslationOffset(t *testing.T) {
+	e := newEngine(t)
+	s := mappedProgram(t, 0xd4000001) // SVC requires the interpreter.
+	defer s.Release()
+	if e.lookup(pageSize, s) != 0 || e.Cache.pages[pageSize].offsets[0] != ^uint32(0) {
+		t.Fatal("failed translation did not record the fallback entry")
+	}
+	if emptyOffsets != (blockOffsets{}) {
+		t.Fatal("a translation modified the shared zero table")
+	}
+	if e.lookup(pageSize, s) != 0 || e.compiled != 0 {
+		t.Fatal("fallback entry resolved to executable code")
 	}
 }
 

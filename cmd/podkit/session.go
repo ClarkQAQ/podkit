@@ -48,7 +48,11 @@ func containerNetwork(c oci.ContainerInfo, cfg launchConfig) networkInfo {
 			return s.networkInfo
 		}
 	}
-	return networkInfo{Ports: cfg.Ports}
+	info := networkInfo{Ports: cfg.Ports}
+	if cfg.IPAddress.IsValid() {
+		info.IPAddress = cfg.IPAddress.String()
+	}
+	return info
 }
 
 // On Unix a socket pathname must fit in sockaddr_un. A temporary alias

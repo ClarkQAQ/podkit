@@ -8,12 +8,16 @@ type event struct {
 }
 
 func (t *task) eventIO(f *file, addr, n uint64, write bool) int64 {
-	if n < 8 {
+	if n < 8 || write && n != 8 {
 		return -22
 	}
 	ev := f.event
 	if write {
-		v := t.Uint64(addr)
+		var data [8]byte
+		if !t.Read(addr, data[:]) {
+			return -14
+		}
+		v := le.Uint64(data[:])
 		if v == ^uint64(0) {
 			return -22
 		}
@@ -26,10 +30,10 @@ func (t *task) eventIO(f *file, addr, n uint64, write bool) int64 {
 		if ev.Semaphore {
 			v = 1
 		}
+		ev.Value -= v
 		if !t.Put64(addr, v) {
 			return -14
 		}
-		ev.Value -= v
 		return 8
 	}
 	if f.flags&2048 != 0 {
@@ -38,9 +42,70 @@ func (t *task) eventIO(f *file, addr, n uint64, write bool) int64 {
 	return t.block()
 }
 
+// Linux keys registrations by both the fd number and the open file description.
+type watchKey struct {
+	fd int
+	f  *file
+}
+
 type watch struct {
 	Events, Last uint32
 	Data         uint64
+	Disabled     bool
+}
+
+func (ep *file) setWatch(fd int, f *file, w *watch) {
+	if f.watchers == nil {
+		f.watchers = make(map[watchKey]*watch)
+	}
+	ep.watches[watchKey{fd, f}] = w
+	f.watchers[watchKey{fd, ep}] = w
+}
+
+func (f *file) detachWatches() {
+	for key := range f.watchers {
+		delete(key.f.watches, watchKey{key.fd, f})
+	}
+	for key := range f.watches {
+		delete(key.f.watchers, watchKey{key.fd, f})
+	}
+	f.watchers, f.watches = nil, nil
+}
+
+func (ep *file) watchLoop(f *file, depth int) bool {
+	if f.watches == nil {
+		return false
+	}
+	if f == ep || depth > 4 {
+		return true
+	}
+	for key := range f.watches {
+		if ep.watchLoop(key.f, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// Sample the deassertion before another producer can refill a drained fd.
+func (t *task) updateEdges(f *file) {
+	for key, w := range f.watchers {
+		if w.Last != 0 {
+			w.Last &= uint32(t.readyFile(f, uint16(w.Last)))
+		}
+		if len(key.f.watchers) > 0 {
+			t.updateEdges(key.f)
+		}
+	}
+}
+
+func (t *task) epollReady(ep *file) bool {
+	for key, w := range ep.watches {
+		if !w.Disabled && uint32(t.readyFile(key.f, uint16(w.Events)))&^w.Last != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *task) epoll(num uint64, ep *file, b, c, d, e uint64) int64 {
@@ -50,28 +115,39 @@ func (t *task) epoll(num uint64, ep *file, b, c, d, e uint64) int64 {
 	if ep.watches == nil {
 		return -22
 	}
+	size := uint64(16)
+	if t.isX86() {
+		size = 12
+	}
 	if num == 21 {
 		fd := int(c)
-		if t.fds[fd] == nil {
+		f := t.fds[fd]
+		if f == nil {
 			return -9
 		}
-		if t.fds[fd] == ep {
+		if f == ep {
 			return -22
 		}
-		if f := t.fds[fd]; f.node != nil && f.dev == nil && !f.tty {
+		if f.node != nil && f.dev == nil && f.ring == nil && !f.tty && f.input == nil && f.output == nil {
 			return -1
 		}
-		_, exists := ep.watches[fd]
+		key := watchKey{fd, f}
+		_, exists := ep.watches[key]
 		switch b {
 		case 1:
 			if exists {
 				return -17
 			}
+			if ep.watchLoop(f, 1) {
+				return -40
+			}
 		case 2:
 			if !exists {
 				return -2
 			}
-			delete(ep.watches, fd)
+			delete(ep.watches, key)
+			delete(f.watchers, watchKey{fd, ep})
+			t.updateEdges(ep)
 			return 0
 		case 3:
 			if !exists {
@@ -81,116 +157,58 @@ func (t *task) epoll(num uint64, ep *file, b, c, d, e uint64) int64 {
 			return -22
 		}
 		var ev [16]byte
-		if !t.Read(d, ev[:]) {
+		if !t.Read(d, ev[:size]) {
 			return -14
 		}
-		ep.watches[fd] = watch{Events: le.Uint32(ev[:]), Data: le.Uint64(ev[8:])}
+		ep.setWatch(fd, f, &watch{Events: le.Uint32(ev[:]), Data: le.Uint64(ev[size-8:])})
+		t.updateEdges(ep)
 		return 0
 	}
 	if int32(c) <= 0 {
 		return -22
 	}
+	wait := time.Duration(int32(d)) * time.Millisecond
+	if num == 441 {
+		wait = -1
+		if d != 0 {
+			var err int64
+			if wait, err = t.readTimespec(d); err != 0 {
+				return err
+			}
+		}
+	}
 	var n int64
-	for fd, w := range ep.watches {
-		if t.fds[fd] == nil {
-			delete(ep.watches, fd)
+	for key, w := range ep.watches {
+		if w.Disabled {
 			continue
 		}
-		active := uint32(t.ready(fd, uint16(w.Events)))
-		ready := active
-		if w.Events&(1<<31) != 0 {
-			ready &^= w.Last
-		}
-		w.Last = active
-		ep.watches[fd] = w
-		if ready == 0 {
+		active := uint32(t.readyFile(key.f, uint16(w.Events)))
+		w.Last &= active
+		if active == w.Last {
 			continue
 		}
-		if t.words(b+uint64(n)*16, uint64(ready), w.Data) != 0 {
+		var ev [16]byte
+		le.PutUint32(ev[:], active)
+		le.PutUint64(ev[size-8:], w.Data)
+		if !t.Write(b+uint64(n)*size, ev[:size]) {
 			return -14
 		}
-		if w.Events&(1<<30) != 0 {
-			w.Events = 0
-			ep.watches[fd] = w
+		if w.Events&(1<<31) != 0 {
+			w.Last = active
 		}
+		w.Disabled = w.Events&(1<<30) != 0
 		n++
 		if uint64(n) == c {
 			break
 		}
 	}
 	if n > 0 {
+		t.updateEdges(ep)
 		t.Until = time.Time{}
 		return n
 	}
-	if num == 441 {
-		if d != 0 && t.timeout(t.duration(d)) {
-			return 0
-		}
-	} else if int32(d) >= 0 && t.timeout(time.Duration(int32(d))*time.Millisecond) {
+	if wait >= 0 && t.timeout(wait) {
 		return 0
 	}
 	return t.block()
-}
-func (t *task) futex(a, b, c, d, mask uint64) int64 {
-	op := b & 127
-	switch op {
-	case 0, 9:
-		if t.Woken {
-			t.Woken = false
-			t.Futex = 0
-			t.Until = time.Time{}
-			return 0
-		}
-		if t.Futex == 0 {
-			var buf [4]byte
-			if !t.Read(a, buf[:]) {
-				return -14
-			}
-			if le.Uint32(buf[:]) != uint32(c) {
-				return -11
-			}
-			if op == 0 {
-				mask = 0xffffffff
-			}
-			if mask == 0 {
-				return -22
-			}
-			t.Futex = a
-			t.FutexMask = uint32(mask)
-		}
-		if d != 0 {
-			delay := t.duration(d)
-			if op == 9 {
-				if b&256 != 0 {
-					delay -= time.Duration(time.Now().UnixNano())
-				} else {
-					delay -= time.Since(t.started)
-				}
-			}
-			if t.timeout(delay) {
-				t.Futex = 0
-				return -110
-			}
-		}
-		return t.block()
-	case 1, 10:
-		if op == 1 {
-			mask = 0xffffffff
-		}
-		if mask == 0 {
-			return -22
-		}
-		var n uint64
-		for _, other := range t.tasks {
-			if n >= c {
-				break
-			}
-			if other.Space == t.Space && other.Futex == a && !other.Woken && other.FutexMask&uint32(mask) != 0 {
-				other.Woken = true
-				n++
-			}
-		}
-		return int64(n)
-	}
-	return -38
 }

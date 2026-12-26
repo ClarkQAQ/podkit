@@ -14,7 +14,7 @@
   <a href="README.md">English</a>
 </p>
 
-PodKit 是用 Go 编写的无守护进程容器运行时。它能在 Go 进程内执行 Linux arm64 程序，宿主机也可以是 amd64。你可以从命令行启动数据库，也可以给每个 Go 测试创建独立的 Linux 环境，无需安装 Docker 或启动 Linux 内核。
+PodKit 是用 Go 编写的无守护进程容器运行时。它能在同一个 Go 进程内同时运行 Linux arm64 和 amd64 容器。你可以从命令行启动数据库，也可以给每个 Go 测试创建独立的 Linux 环境，无需安装 Docker 或启动 Linux 内核。
 
 命令行和 SDK 共用镜像缓存。每个容器都有独立的可写文件系统、进程表和网络栈。
 
@@ -31,7 +31,7 @@ CGO_ENABLED=0 go build -o podkit ./cmd/podkit
 
 ```sh
 ./podkit run --pull never alpine:3.22 uname -sm
-# Linux aarch64
+# Linux aarch64 / Linux x86_64
 ```
 
 镜像、容器和网络默认保存在 `~/.podkit`。在子命令前加上 [`--home ./state`](docs/cli.md#choose-where-data-lives)，就能把它们统一放在项目目录下。
@@ -119,13 +119,13 @@ func run(ctx context.Context) error {
 
 ```sh
 CGO_ENABLED=0 go run ./demo
-# Linux aarch64
+# Linux aarch64 / Linux x86_64
 # meow
 ```
 
 ## 兼容性
 
-PodKit 可为 macOS、Linux 和 Windows 的 arm64 与 amd64 架构构建，在所有宿主机上均使用 **`linux/arm64`** 镜像。运行时实现了部分 Linux 系统调用和 AArch64 指令。依赖 Linux 命名空间或其他尚未实现的内核功能的程序可能无法运行。详见[运行原理](docs/runtime.md)和[平台测试范围](docs/build.md)。
+PodKit 可为 macOS、Linux 和 Windows 的 arm64 与 amd64 架构构建。多平台镜像默认跟随宿主架构，也可以对每个容器指定 `--platform linux/arm64` 或 `--platform linux/amd64`。两种客体均支持原生 JIT 和多核并行，可用 `--cpus 1` 限定为单核。运行时实现了部分 Linux 用户态 ABI。依赖 Linux 命名空间或其他尚未实现的内核功能的程序可能无法运行。详见[运行原理](docs/runtime.md)和[双架构测试方法](docs/build.md)。
 
 ## 文档
 

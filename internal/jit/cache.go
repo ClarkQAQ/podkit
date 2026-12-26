@@ -38,12 +38,18 @@ func (c *Cache) Prepared() (uint64, uint64) {
 	return c.prepared, c.prepareNanos
 }
 
+// Cold pages share a read-only zero table. Only Go code reads it, and
+// compilation allocates a private table before publishing an entry.
+type blockOffsets [pageSize / 4]uint32
+
+var emptyOffsets blockOffsets
+
 // Bound each translation to a single code page. Its complete identity is the
 // guest virtual page number and the original bytes, including PC-relative data.
 type codePage struct {
 	pageID  uint16
 	data    [pageSize]byte
-	offsets [pageSize / 4]uint32
+	offsets *blockOffsets
 	visits  *[pageSize / 4]uint8
 	next    *codePage
 	links   map[uint16][]int
@@ -79,7 +85,7 @@ func (c *Cache) Engine() (*Engine, error) {
 		c.eagerLimit = eagerBytes
 		if appendOnly {
 			c.threshold = 144
-			c.eagerLimit = 432 << 10
+			c.eagerLimit = 64 << 10
 		}
 		if err := c.allocate(arenaSize); err != nil {
 			return nil, err
@@ -165,13 +171,13 @@ func (e *Engine) resolvePage(pc uint64, m Memory) *codePage {
 			}
 		}
 		if page == nil {
-			page = &codePage{data: *data, next: e.Cache.pages[base]}
+			page = &codePage{data: *data, offsets: &emptyOffsets, next: e.Cache.pages[base]}
 			e.Cache.pages[base] = page
 			e.pageCount++
 			page.pageID = uint16(e.pageCount)
 		}
 	} else {
-		page = &codePage{}
+		page = &codePage{offsets: &emptyOffsets}
 		e.unverified = true
 	}
 	e.dispatch.pages[base] = page
@@ -195,6 +201,9 @@ func (e *Engine) entry(pc uint64, m Memory, page *codePage) uintptr {
 				return 0
 			}
 		}
+		if page.offsets == &emptyOffsets {
+			page.offsets = new(blockOffsets)
+		}
 		start := time.Now()
 		entry := e.compile(pc, m, page)
 		if entry != 0 {
@@ -215,6 +224,7 @@ func (e *Engine) entry(pc uint64, m Memory, page *codePage) uintptr {
 func (d *dispatch) clear(epoch uint64) {
 	d.identity = 0
 	clear(d.table.valid[:])
+	d.table.invalidateHints()
 	clear(d.recent[:])
 	clear(d.pages)
 	clear(d.fast[:])

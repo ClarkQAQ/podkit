@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ClarkQAQ/podkit"
+
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
@@ -23,48 +25,73 @@ func canonicalRefPath(dir, reference string) string {
 	return filepath.Join(dir, "refs", fmt.Sprintf("%x", sha256.Sum256([]byte(reference))))
 }
 
-func readRef(path string) (digest, reference string, err error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", "", err
+// ARM64 keeps the original key so an existing cache works offline.
+func platformRefPath(dir, reference, platform string) string {
+	if platform != podkit.LinuxARM64 {
+		reference = platform + "\x00" + reference
 	}
-	digest, reference, _ = strings.Cut(strings.TrimSpace(string(b)), "\n")
-	return digest, reference, nil
+	return canonicalRefPath(dir, reference)
 }
 
-func cachedRef(dir string, ref name.Reference) (*image, error) {
+func readRef(path string) (digest, reference string, multi bool, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", false, err
+	}
+	digest, rest, _ := strings.Cut(strings.TrimSpace(string(b)), "\n")
+	reference, kind, _ := strings.Cut(rest, "\n")
+	return digest, reference, kind == "index", nil
+}
+
+func cachedRef(dir string, ref name.Reference, request string) (*image, error) {
 	if _, ok := ref.(name.Digest); ok {
 		img, err := cachedImage(dir, ref.Identifier())
+		if err == nil {
+			if err := matchPlatform(request, img.platform); err != nil {
+				return nil, err
+			}
+			return img, nil
+		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return img, err
+			return nil, err
 		}
 	}
-	path := refPath(dir, ref)
-	digest, reference, err := readRef(path)
-	if err != nil {
-		return nil, err
+	for i, platform := range lookupPlatforms(request) {
+		digest, reference, multi, err := readRef(platformRefPath(dir, ref.Name(), platform))
+		if errors.Is(err, os.ErrNotExist) || multi && i != 0 {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		img, err := cachedImage(dir, digest)
+		if err != nil {
+			return nil, err
+		}
+		if err := matchPlatform(platform, img.platform); err != nil {
+			return nil, err
+		}
+		if reference == "" {
+			// Upgrade old digest-only refs without undoing a concurrent retag.
+			_ = withStoreLock(dir, func() error {
+				return rememberRef(dir, ref, digest)
+			})
+		}
+		return img, nil
 	}
-	img, err := cachedImage(dir, digest)
-	if err == nil && reference == "" {
-		// Older refs stored only the digest. Upgrade on a known lookup,
-		// without requiring write access or undoing a concurrent retag.
-		_ = withStoreLock(dir, func() error {
-			return rememberRef(dir, ref, digest)
-		})
-	}
-	return img, err
+	return nil, os.ErrNotExist
 }
 
 func rememberRef(dir string, ref name.Reference, digest string) error {
-	d, r, err := readRef(refPath(dir, ref))
+	d, r, _, err := readRef(refPath(dir, ref))
 	if err != nil || d != digest || r != "" {
 		return err
 	}
-	return recordRef(dir, ref, digest)
+	return recordRef(dir, ref, digest, podkit.LinuxARM64, false)
 }
 
-func recordRef(dir string, ref name.Reference, digest string) error {
-	path := refPath(dir, ref)
+func recordRef(dir string, ref name.Reference, digest, platform string, multi bool) error {
+	path := platformRefPath(dir, ref.Name(), platform)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -73,22 +100,26 @@ func recordRef(dir string, ref name.Reference, digest string) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.WriteString(digest + "\n" + ref.Name() + "\n")
+	record := digest + "\n" + ref.Name() + "\n"
+	if multi {
+		// A partial cache of a multi-platform tag or index must never
+		// silently choose a different guest on a host-platform miss.
+		record += "index\n"
+	}
+	_, err = f.WriteString(record)
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), path)
 }
 
-func parseConfig(raw []byte) (v1.Config, error) {
+func parseConfig(raw []byte) (v1.ConfigFile, error) {
 	var c v1.ConfigFile
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return v1.Config{}, err
+		return c, err
 	}
-	if c.OS != "linux" || c.Architecture != "arm64" {
-		return v1.Config{}, fmt.Errorf("expected linux/arm64 image, got %s/%s", c.OS, c.Architecture)
-	}
-	return c.Config, nil
+	_, err := podkit.ResolvePlatform(configPlatform(c))
+	return c, err
 }
 
 func cachedImage(dir, digest string) (*image, error) {
@@ -109,7 +140,7 @@ func cachedImage(dir, digest string) (*image, error) {
 	if _, err := os.Stat(rootfs); err != nil {
 		return nil, err
 	}
-	return &image{digest: digest, rootfs: rootfs, config: config}, nil
+	return &image{digest: digest, rootfs: rootfs, config: config.Config, platform: configPlatform(config)}, nil
 }
 
 type archiveSource struct {
@@ -118,8 +149,12 @@ type archiveSource struct {
 	merged io.Reader
 }
 
-func stageImage(ctx context.Context, stage string, src archiveSource, report func(Progress)) error {
-	if _, err := parseConfig(src.config); err != nil {
+func stageImage(ctx context.Context, stage string, src archiveSource, platform string, report func(Progress)) error {
+	c, err := parseConfig(src.config)
+	if err != nil {
+		return err
+	}
+	if err := matchPlatform(platform, configPlatform(c)); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(stage, "config.json"), src.config, 0o644); err != nil {
@@ -160,7 +195,7 @@ func publishImage(dir, stage string, digest v1.Hash) error {
 	return nil
 }
 
-func cacheImage(ctx context.Context, dir string, digest v1.Hash, refs []name.Reference, report func(Progress), load func() (archiveSource, error)) (*image, error) {
+func cacheImage(ctx context.Context, dir string, digest v1.Hash, refs []name.Reference, platform string, multi bool, report func(Progress), load func() (archiveSource, error)) (*image, error) {
 	var stage string
 	if _, err := cachedImage(dir, digest.String()); errors.Is(err, os.ErrNotExist) {
 		tmp := filepath.Join(dir, "tmp")
@@ -176,7 +211,7 @@ func cacheImage(ctx context.Context, dir string, digest v1.Hash, refs []name.Ref
 		if err != nil {
 			return nil, err
 		}
-		if err := stageImage(ctx, stage, src, report); err != nil {
+		if err := stageImage(ctx, stage, src, platform, report); err != nil {
 			return nil, err
 		}
 	} else if err != nil {
@@ -198,8 +233,11 @@ func cacheImage(ctx context.Context, dir string, digest v1.Hash, refs []name.Ref
 		if err != nil {
 			return err
 		}
+		if err := matchPlatform(platform, img.platform); err != nil {
+			return err
+		}
 		for _, ref := range refs {
-			if err := recordRef(dir, ref, img.digest); err != nil {
+			if err := recordRef(dir, ref, img.digest, img.platform, multi); err != nil {
 				return err
 			}
 		}

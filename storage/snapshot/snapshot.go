@@ -7,7 +7,7 @@ import (
 	"io"
 )
 
-const magic = "UNKGOSNP\x01"
+const magic = "PODKITSN\x02"
 
 type Image struct{ body []byte }
 

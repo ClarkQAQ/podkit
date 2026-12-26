@@ -119,7 +119,7 @@ func TestPublishClose(t *testing.T) {
 func TestPublishCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	vm, err := podkit.Open(ctx, podkit.Config{RootFS: testguest.Open(t)})
+	vm, err := podkit.Open(ctx, podkit.Config{Platform: podkit.LinuxARM64, RootFS: testguest.Open(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -74,11 +74,31 @@ func (t *task) timeout(d time.Duration) bool {
 	return true
 }
 func (t *task) ioctl(f *file, req, ptr uint64) int64 {
-	if f == nil {
+	if f == nil || f.flags&0x200000 != 0 {
 		return -9
 	}
-	if req == 0x8942 && f.sock != nil { // SIOCGIFTXQLEN
-		return t.getTxQueueLen(ptr)
+	if !f.landlockIoctl(req) {
+		return -13
+	}
+	if f.perf != nil {
+		return t.perfIOCTL(f.perf, req, ptr)
+	}
+	if f.hungup {
+		return -5
+	}
+	if f.ns.ID != 0 {
+		switch req {
+		case 0xb703:
+			return int64(f.ns.Type)
+		case 0x8008b70d:
+			return t.words(ptr, f.ns.ID)
+		}
+	}
+	if req == 0x80086601 || req == 0x40086602 {
+		return t.fileFlags(f, req == 0x40086602, ptr)
+	}
+	if f.sock != nil && req >= 0x8910 && req <= 0x8970 {
+		return t.interfaceIoctl(req, ptr)
 	}
 	if req == 0x5421 { // FIONBIO changes the shared open file description.
 		var value [4]byte
@@ -90,6 +110,14 @@ func (t *task) ioctl(f *file, req, ptr uint64) int64 {
 			f.flags |= nonblock
 		}
 		return 0
+	}
+	if f.listener != 0 {
+		defer t.updateEdges(f)
+		return t.listenerIOCTL(f.listener, req, ptr)
+	}
+	if f.uffd != nil {
+		defer t.updateEdges(f)
+		return t.faultIOCTL(f.uffd, req, ptr)
 	}
 	if f.dev != nil {
 		v, err := f.dev.Ioctl(t.ctx, t, req, ptr)
@@ -117,6 +145,9 @@ func (t *task) ioctl(f *file, req, ptr uint64) int64 {
 	}
 	if req == 0x541b {
 		n := int(f.info().Size - f.offset)
+		if f.notify != nil {
+			n = f.notify.Bytes
+		}
 		if f.sock != nil {
 			n = f.sock.available()
 		}
@@ -153,7 +184,7 @@ func (t *task) ioctl(f *file, req, ptr uint64) int64 {
 		return 0
 	case 0x540e:
 		t.Terminal = term
-		term.Foreground = t.Group
+		term.Foreground = t.pgid()
 		t.Cmd.PTY = true
 		return 0
 	case 0x5401:
@@ -184,9 +215,7 @@ func (t *task) ioctl(f *file, req, ptr uint64) int64 {
 		if f.pt != nil {
 			term.Rows = uint16(v)
 			term.Cols = uint16(v >> 16)
-			if fg := t.tasks[term.Foreground]; fg != nil {
-				fg.signal(28)
-			}
+			t.signalForeground(term, 28)
 		} else {
 			t.resize(uint16(v>>16), uint16(v))
 		}
@@ -195,9 +224,64 @@ func (t *task) ioctl(f *file, req, ptr uint64) int64 {
 	return -25
 }
 func (t *task) ready(fd int, events uint16) uint16 {
-	f := t.fds[fd]
+	return t.readyFile(t.fds[fd], events)
+}
+
+func (t *task) readyFile(f *file, events uint16) uint16 {
 	if f == nil {
 		return 32
+	}
+	if f.listener != 0 {
+		return t.listenerReady(f.listener, events)
+	}
+	if u := f.uffd; u != nil {
+		if !u.initialized || f.flags&nonblock == 0 {
+			return 8
+		}
+		if u.pending() {
+			return events & 1
+		}
+		return 0
+	}
+	if f.bpf != nil {
+		return 8
+	}
+	if e := f.perf; e != nil {
+		if p := t.tasks[e.PID]; e.PID != -1 && (p == nil || p.Exited) && len(e.Children) == 0 {
+			return 16
+		}
+		return 0
+	}
+	if f.hungup {
+		return events&5 | 24
+	}
+	if f.ring != nil {
+		return f.ringReady(events)
+	}
+	if f.pidfd != 0 {
+		p := t.tasks[f.pidfd]
+		if p == nil {
+			return events&1 | 16
+		}
+		if p.Exited {
+			return events & 1
+		}
+		return 0
+	}
+	if f.mq != nil {
+		return f.mq.ready(events)
+	}
+	if f.notify != nil {
+		if f.notify.Bytes > 0 {
+			return events & 1
+		}
+		return 0
+	}
+	if f.watches != nil {
+		if t.epollReady(f) {
+			return events & 1
+		}
+		return 0
 	}
 	if f.sock != nil {
 		return f.sock.poll(events)
@@ -206,16 +290,23 @@ func (t *task) ready(fd int, events uint16) uint16 {
 		return f.dev.Poll() & (events | 24)
 	}
 	if f.event != nil {
-		if f.event.Value == 0 {
-			return events & 4
+		var active uint16
+		if f.event.Value > 0 {
+			active |= 1
 		}
-		return events & 5
+		if f.event.Value < ^uint64(1) {
+			active |= 4
+		}
+		return events & active
 	}
 	if f.timer != nil || f.signals != nil {
 		if t.notificationReady(f) {
 			return events & 1
 		}
 		return 0
+	}
+	if s := f.namedPipe(); s != nil {
+		return f.pollFIFO(s, events)
 	}
 	r := events & 4
 	if f.output != nil && f.output.pipe {
@@ -224,7 +315,7 @@ func (t *task) ready(fd int, events uint16) uint16 {
 		if f.output.closed {
 			return 8
 		}
-		if pipeSize-f.output.buf.Len() < 4096 {
+		if f.output.capacity-f.output.buf.Len() < 4096 {
 			return 0
 		}
 		return r
@@ -243,10 +334,19 @@ func (t *task) ready(fd int, events uint16) uint16 {
 	return r
 }
 func (t *task) poll(num, a, b, c, d, e uint64) int64 {
-	var count int64
-	var timeout uint64
+	timeout := e
 	if num == 73 {
 		timeout = c
+	}
+	var delay time.Duration
+	if timeout != 0 {
+		delay = t.duration(timeout)
+	}
+	return t.pollReady(num == 73, a, b, c, d, timeout != 0, delay)
+}
+func (t *task) pollReady(poll bool, a, b, c, d uint64, timed bool, delay time.Duration) int64 {
+	var count int64
+	if poll {
 		for i := range b {
 			p := a + i*8
 			var x [8]byte
@@ -264,7 +364,6 @@ func (t *task) poll(num, a, b, c, d, e uint64) int64 {
 			t.Write(p, x[:])
 		}
 	} else {
-		timeout = e
 		var sets [3][]byte
 		for i, ptr := range []uint64{b, c, d} {
 			if ptr == 0 {
@@ -294,7 +393,7 @@ func (t *task) poll(num, a, b, c, d, e uint64) int64 {
 				}
 			}
 		}
-		if count > 0 || timeout != 0 && t.timeout(t.duration(timeout)) {
+		if count > 0 || timed && t.timeout(delay) {
 			for i, ptr := range []uint64{b, c, d} {
 				if ptr != 0 {
 					t.Write(ptr, sets[i])
@@ -305,34 +404,87 @@ func (t *task) poll(num, a, b, c, d, e uint64) int64 {
 		}
 		return t.block()
 	}
-	if count == 0 && (timeout == 0 || !t.timeout(t.duration(timeout))) {
+	if count == 0 && (!timed || !t.timeout(delay)) {
 		return t.block()
 	}
 	t.Until = time.Time{}
 	return count
 }
 func (t *task) mmap(addr, n, prot, flags, fd, off uint64) int64 {
+	if flags&16 != 0 && t.sealed(addr, n) {
+		return -1
+	}
+	result := t.mapMemory(addr, n, prot, flags, fd, off)
+	if result < 0 {
+		return result
+	}
+	start := uint64(result)
+	if flags&16 != 0 {
+		t.unmapSegments(start, n)
+		t.ClearPolicy(start, n)
+	}
+	if (t.LockFuture != 0 || flags&0x2000 != 0) && prot != 0 {
+		if err := t.lockRange(start, n, true, t.LockFuture&4 != 0 && flags&0x2000 == 0); err != 0 {
+			t.Unmap(start, n)
+			return err
+		}
+	}
+	return result
+}
+
+func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 	if n == 0 || n >= memory.Limit || off&memory.Mask != 0 {
 		return -22
 	}
-	fixed := flags&16 != 0
+	fixed := flags&(16|0x100000) != 0
+	if fixed && addr&memory.Mask != 0 {
+		return -22
+	}
 	if flags&0x100000 != 0 {
 		if !t.Free(addr, n) {
 			return -17
 		}
-		fixed = true
 	}
-	if !fixed && (addr == 0 || !t.Free(memory.Down(addr), n)) {
-		addr = t.Alloc(n)
-	} else if !fixed {
+	if !fixed {
 		addr = memory.Down(addr)
-	}
-	if addr&memory.Mask != 0 {
-		return -22
+		if flags&0x40 != 0 && t.isX86() {
+			// x86-64 MAP_32BIT uses a separate search window for small-model code.
+			const low, high = 1 << 30, 1 << 31
+			if addr == 0 || addr >= high || n > high-addr || !t.Free(addr, n) {
+				addr = t.FindFree(low, high, n)
+			}
+		} else if addr == 0 || !t.Free(addr, n) {
+			addr = t.Alloc(n)
+		}
 	}
 	f := t.fds[int(fd)]
-	if flags&32 == 0 && (f == nil || f.node == nil) {
+	if flags&32 == 0 && f != nil && f.bpf != nil {
+		if f.bpf.Kind == bpfArray {
+			return -22
+		}
+		return -524
+	}
+	if flags&32 == 0 && f != nil && f.secret != nil {
+		if flags&1 == 0 || off+n < off || int64(off+n) < 0 {
+			return -22
+		}
+		if addr == 0 || !t.MapSecret(f.secret, addr, n, off, uint8(prot)) {
+			return -12
+		}
+		return int64(addr)
+	}
+	if flags&32 == 0 && f != nil && f.ring != nil {
+		var err int64
+		off, err = f.ring.mapOffset(off, n, flags)
+		if err != 0 {
+			return err
+		}
+	}
+	if flags&32 == 0 && (f == nil || f.node == nil || f.flags&0x200000 != 0) {
 		return -9
+	}
+	if flags&32 == 0 && f.flags&3 == 1 {
+		return -13
 	}
 	if flags&32 == 0 && flags&1 != 0 && prot&2 != 0 {
 		if f.flags&3 == 0 {
@@ -392,11 +544,17 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 	}
 	b = memory.Up(b)
 	c = memory.Up(c)
+	if t.sealed(a, b) || d&2 != 0 && t.sealed(e, c) {
+		return -1
+	}
 	prot, shared, ok := t.Mapping(a)
 	if !ok {
 		return -14
 	}
-	mapRange := func(addr, n uint64) bool {
+	mapRange := func(addr, n, offset uint64) bool {
+		if f, off := t.SecretAt(a); f != nil {
+			return t.MapSecret(f, addr, n, off+offset, prot)
+		}
 		if p := t.PageAt(a); p == nil || p.Anonymous() {
 			return t.MapAnonymous(addr, n, prot)
 		}
@@ -407,7 +565,7 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 			t.Unmap(a+c, b-c)
 			return int64(a)
 		}
-		if t.Free(a+b, c-b) && mapRange(a+b, c-b) {
+		if t.Free(a+b, c-b) && mapRange(a+b, c-b, b) {
 			return int64(a)
 		}
 		if d&1 == 0 {
@@ -418,59 +576,67 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 	if e < a+b && a < e+c {
 		return -22
 	}
-	if e == 0 || !mapRange(e, c) {
+	if e == 0 || !mapRange(e, c, 0) {
 		return -12
 	}
 	t.Move(a, min(b, c), e)
 	t.Unmap(a, b)
 	return int64(e)
 }
-func (t *task) wait(pid int32, status, flags uint64) int64 {
-	found := false
-	for id, c := range t.tasks {
-		if c.Parent != t.ID || c.Group != id || pid > 0 && id != int(pid) {
-			continue
-		}
-		found = true
-		if !c.Exited {
-			continue
-		}
-		v := c.ExitCode << 8
-		if c.Signal != 0 {
-			v = c.Signal
-		}
-		if status != 0 && !t.Put32(status, uint32(v)) {
-			return -14
-		}
-		delete(t.tasks, id)
-		return int64(id)
-	}
-	if !found {
-		return -10
-	}
-	if flags&1 != 0 {
-		return 0
-	}
-	return t.block()
-}
 func (t *task) syscall(num uint64, args [6]uint64) int64 {
+	if t.Space != nil && t.HasSecrets() {
+		defer t.BeginUserCopy(t.limit(8)[0])()
+	}
 	a, b, c, d, e, g := args[0], args[1], args[2], args[3], args[4], args[5]
 	fd := int(a)
 	f := t.fds[fd]
 	switch num {
+	case 0, 1, 2, 3, 4, 292:
+		return t.aioCall(num, a, b, c, d, e, g)
+	case 425:
+		return t.setupRing(a, b)
+	case 426, 427:
+		if f == nil {
+			return -9
+		}
+		if f.ring == nil {
+			return -95
+		}
+		if num == 426 {
+			return t.enterRing(f, b, c, d, e, g)
+		}
+		return t.registerRing(f, b, c, d)
+	case 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 463, 464, 465, 466:
+		return t.xattr(num, args)
 	case 17:
-		if b <= uint64(len(t.Dir)) {
+		dir := t.getcwd()
+		if b <= uint64(len(dir)) {
 			return -34
 		}
-		if !t.Write(a, []byte(t.Dir+"\x00")) {
+		if !t.Write(a, []byte(dir+"\x00")) {
 			return -14
 		}
-		return int64(len(t.Dir) + 1)
+		return int64(len(dir) + 1)
 	case 19:
-		return t.addfd(&file{flags: int(b) | 2, event: &event{Value: uint64(uint32(a)), Semaphore: b&1 != 0}}, 0, b&0x80000 != 0)
+		if b & ^uint64(1|nonblock|cloexec) != 0 {
+			return -22
+		}
+		return t.addfd(&file{name: "anon_inode:[eventfd]", flags: int(b)&nonblock | 2, event: &event{Value: uint64(uint32(a)), Semaphore: b&1 != 0}}, 0, b&cloexec != 0)
 	case 20:
-		return t.addfd(&file{watches: map[int]watch{}}, 0, a&0x80000 != 0)
+		if a & ^uint64(cloexec) != 0 {
+			return -22
+		}
+		return t.addfd(&file{watches: map[watchKey]*watch{}, name: "anon_inode:[eventpoll]", flags: 2}, 0, a&cloexec != 0)
 	case 21, 22, 441:
+		if num != 21 && e != 0 {
+			if g != 8 {
+				return -22
+			}
+			var mask [8]byte
+			if !t.Read(e, mask[:]) {
+				return -14
+			}
+		}
 		return t.epoll(num, f, b, c, d, e)
 	case 23, 24, 25:
 		if f == nil {
@@ -480,6 +646,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return t.addfd(f, 0, false)
 		}
 		if num == 24 {
+			if b >= t.limit(7)[0] {
+				return -9
+			}
 			if a == b || int32(b) < 0 {
 				return -22
 			}
@@ -487,6 +656,8 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return t.addfd(f, int(b), c&0x80000 != 0)
 		}
 		switch b {
+		case 1031, 1032:
+			return f.pipeCapacity(b == 1031, uint32(c))
 		case 1033:
 			if !f.memoryFile || c&^15 != 0 {
 				return -22
@@ -502,6 +673,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			}
 			return int64(f.seals)
 		case 0, 1030:
+			if c >= t.limit(7)[0] {
+				return -22
+			}
 			return t.addfd(f, int(c), b == 1030)
 		case 1:
 			if t.clo[fd] {
@@ -514,92 +688,192 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		case 3:
 			return int64(f.flags &^ 0x80000)
 		case 4:
-			f.flags = f.flags&3 | int(c)&^3
-			return 0
-		case 5:
-			if !t.Write(c, []byte{2, 0}) {
-				return -14
+			if f.flags&0x200000 != 0 {
+				return -9
 			}
+			const mutable = 0x400 | nonblock | 0x10000 | 0x40000 // APPEND, NONBLOCK, DIRECT, NOATIME
+			f.flags = f.flags&^mutable | int(c)&mutable
 			return 0
-		case 6, 7:
-			return 0
+		case 5, 6, 7, 36, 37, 38:
+			return t.recordLock(f, b, c)
 		}
 		return -22
+	case 262:
+		return t.fanInit(a, b)
+	case 263:
+		return t.fanMark(f, b, c, d, e)
+	case 26, 27, 28:
+		return t.inotifyCall(num, a, b, c)
 	case 29:
 		return t.ioctl(f, b, c)
+	case 30, 31:
+		return t.ioprio(num == 30, a, b, c)
 	case 32:
-		if f == nil || f.node == nil {
-			return -9
+		return t.flock(f, b)
+	case 33, 34, 35:
+		name, code := t.resolvePath(a, b, false)
+		if code != 0 {
+			return code
 		}
-		if b == 8 {
-			f.lock = 0
-			return 0
-		}
-		if b&3 != 1 && b&3 != 2 {
-			return -22
-		}
-		for _, task := range t.tasks {
-			for _, other := range task.fds {
-				if other != f && other.lock != 0 && (b&2 != 0 || other.lock == 2) && other.node.Stat().Ino == f.node.Stat().Ino {
-					if b&4 != 0 {
-						return -11
-					}
-					return t.block()
-				}
+		if len(t.Landlock) != 0 {
+			right := landlockMake(uint32(c), uint32(d) == 0)
+			if num == 34 {
+				right = llMakeDir
+			} else if num == 35 {
+				right = landlockRemove(c&512 != 0)
+			}
+			if err := t.landlockParent(name, right); err != 0 {
+				return err
 			}
 		}
-		f.lock = b & 3
-		return 0
-	case 34:
-		return errno(t.FS.Mkdir(t.at(a, b), uint32(c)&^t.Umask))
-	case 35:
-		return errno(t.FS.Remove(t.at(a, b), c&512 != 0))
+		if num == 33 {
+			return t.mknodat(name, uint32(c), uint32(d))
+		}
+		if num == 34 {
+			return t.pathResult(name, inCreate|inDir, t.fs().Mkdir(name, uint32(c)&^t.Umask))
+		}
+		mask := uint32(inDelete)
+		if c&512 != 0 {
+			mask |= inDir
+		}
+		var node *vfs.Node
+		if len(t.notifiers) > 0 {
+			node, _ = t.fs().Lookup(name, false)
+		}
+		err := t.fs().Remove(name, c&512 != 0)
+		if err == nil && node != nil {
+			t.inodeEvent(node, node.Path(), mask, 0)
+		}
+		return errno(err)
 	case 36:
 		s, ok := t.String(a)
 		if !ok {
 			return -14
 		}
-		return errno(t.FS.Symlink(s, t.at(b, c)))
-	case 37:
-		return errno(t.FS.Link(t.at(a, b), t.at(c, d)))
-	case 38, 276:
-		return errno(t.FS.Rename(t.at(a, b), t.at(c, d)))
+		name, code := t.resolvePath(b, c, false)
+		if code != 0 {
+			return code
+		}
+		if err := t.landlockParent(name, llMakeSym); err != 0 {
+			return err
+		}
+		return t.pathResult(name, inCreate, t.fs().Symlink(s, name))
+	case 37, 38, 276:
+		old, code := t.resolvePath(a, b, num == 37 && e&0x400 != 0)
+		if code != 0 {
+			return code
+		}
+		name, code := t.resolvePath(c, d, false)
+		if code != 0 {
+			return code
+		}
+		if len(t.Landlock) != 0 {
+			src, err := t.fs().Lookup(old, num == 37 && e&0x400 != 0)
+			if err != nil {
+				return errno(err)
+			}
+			old = src.Path()
+			if err := t.landlockRefer(src, name, num, args); err != 0 {
+				return err
+			}
+		}
+		if num == 37 {
+			return t.pathResult(name, inCreate, t.fs().Link(old, name))
+		}
+		if num == 38 {
+			e = 0
+		}
+		return t.rename(old, name, e)
+	case 39, 40, 41, 60, 428, 429, 430, 431, 432, 433, 442, 443, 457, 458, 467:
+		if !t.landlockMount(num, b) {
+			return -1
+		}
+		return t.mountCall(num, args)
 	case 43, 44:
+		var name string
+		if num == 43 {
+			var code int64
+			name, code = t.resolvePath(atCWD, a, true)
+			if code != 0 {
+				return code
+			}
+			if _, err := t.fs().Lookup(name, true); err != nil && t.virtual(name) == nil {
+				return errno(err)
+			}
+		} else {
+			if f == nil {
+				return -9
+			}
+			name = f.name
+		}
+		m := mountFor(t.mountTable(), name)
 		v := make([]byte, 120)
-		for i, x := range []uint64{0x01021994, 4096, t.MaxPages, t.MaxPages - t.CommittedPages(), t.MaxPages - t.CommittedPages(), 1 << 20, 1 << 19, 1, 255, 4096} {
+		total, free := t.mountBlocks(m)
+		for i, x := range []uint64{mountMagic(m), 4096, total, free, free, 1 << 20, freeInodes, 1, 255, 4096, m.Flags & 15} {
 			le.PutUint64(v[i*8:], x)
 		}
 		return t.copyout(b, v)
 	case 47:
 		return f.allocate(b, c, d)
-	case 45, 46, 48, 49, 50, 52, 53, 54, 55, 88, 439:
+	case 48, 439:
+		if num == 48 {
+			d = 0
+		}
+		return t.accessAt(a, b, uint32(c), uint32(d))
+	case 53, 452:
+		if num == 53 {
+			d = 0
+		}
+		if uint32(d)&^(atNoFollow|atEmptyPath) != 0 {
+			return -22
+		}
+		if b == 0 {
+			return -14
+		}
+		n, code := t.attributeNode(a, b, uint64(uint32(d)), true)
+		if code != 0 {
+			return code
+		}
+		if n.Stat().Mode&vfs.TypeMask == vfs.Symlink {
+			return -95
+		}
+		return t.pathResult(n.Path(), inAttrib, n.Chmod(uint32(c)))
+	case 45, 46, 49, 52, 54, 55, 88:
+		if num == 46 && f != nil && f.secret != nil {
+			if int64(b) < 0 || f.secret.Size != 0 {
+				return -22
+			}
+			if b > t.limit(1)[0] {
+				t.signal(25)
+				return -27
+			}
+			f.secret.Size = b
+			return 0
+		}
 		var n *vfs.Node
 		var err error
 		switch num {
-		case 46, 50, 52, 55:
+		case 46, 52, 55:
 			if f == nil || f.node == nil {
 				return -9
 			}
 			n = f.node
 		case 45, 49:
-			n, err = t.FS.Lookup(t.at(0xffffff9c, a), true)
+			name, code := t.resolvePath(atCWD, a, true)
+			if code != 0 {
+				return code
+			}
+			n, err = t.fs().Lookup(name, true)
 		default:
 			if b == 0 && f != nil {
 				n = f.node
 			} else {
-				name := t.at(a, b)
-				if num == 48 || num == 439 {
-					if entry, ok := t.lookupProc(name); ok {
-						if c&1 != 0 && entry.mode&0111 == 0 {
-							return -13
-						}
-						return 0
-					}
-					if t.virtual(name) != nil {
-						return 0
-					}
+				follow := !(num == 54 && e&256 != 0 || num == 88 && d&256 != 0)
+				name, code := t.resolvePath(a, b, follow)
+				if code != 0 {
+					return code
 				}
-				n, err = t.FS.Lookup(name, !(num == 54 && e&256 != 0 || num == 88 && d&256 != 0))
+				n, err = t.fs().Lookup(name, follow)
 			}
 		}
 		if err != nil {
@@ -609,29 +883,37 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return -9
 		}
 		switch num {
-		case 46:
-			return f.resize(int64(b))
-		case 45:
-			return errno(n.Truncate(int64(b)))
-		case 48, 439:
-			if c&1 != 0 && n.Stat().Mode&0111 == 0 {
+		case 45, 46:
+			if int64(b) < 0 {
+				return -22
+			}
+			if num == 46 && f.denied&llTruncate != 0 || num == 45 && len(t.Landlock) != 0 && t.landlockPath(n.Path()).mask()&llTruncate != 0 {
 				return -13
 			}
-			return 0
-		case 49, 50:
+			if b > t.limit(1)[0] && int64(b) > n.Stat().Size {
+				t.signal(25)
+				return -27
+			}
+			if num == 46 {
+				res := f.resize(int64(b))
+				if res == 0 {
+					t.pathEvent(n.Path(), inModify, 0)
+				}
+				return res
+			}
+			return t.pathResult(n.Path(), inModify, n.Truncate(int64(b)))
+		case 49:
 			if !n.IsDir() {
 				return -20
 			}
-			t.Dir = n.Path()
+			t.setDirectory(n.Path())
 			return 0
 		case 52:
-			return errno(n.Chmod(uint32(b)))
-		case 53:
-			return errno(n.Chmod(uint32(c)))
+			return t.pathResult(n.Path(), inAttrib, n.Chmod(uint32(b)))
 		case 54:
-			return errno(n.Chown(int(int32(c)), int(int32(d))))
+			return t.pathResult(n.Path(), inAttrib, n.Chown(int(int32(c)), int(int32(d))))
 		case 55:
-			return errno(n.Chown(int(int32(b)), int(int32(c))))
+			return t.pathResult(n.Path(), inAttrib, n.Chown(int(int32(b)), int(int32(c))))
 		case 88:
 			now := time.Now().UnixNano()
 			times := [2]int64{now, now}
@@ -647,17 +929,50 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 					}
 				}
 			}
-			return errno(n.Chtimes(times[0], times[1]))
+			return t.pathResult(n.Path(), inAttrib, n.Chtimes(times[0], times[1]))
 		}
+	case 50:
+		name, code := t.directoryFD(int32(a))
+		if code != 0 {
+			return code
+		}
+		t.setDirectory(name)
+		return 0
+	case 51:
+		return t.changeRoot(a)
+	case 472:
+		return t.fchroot(int32(a), uint32(b))
 	case 56:
-		return t.open(t.at(a, b), int(c), uint32(d))
+		return t.openAt(a, b, c, d, 0)
+	case 264:
+		return t.nameHandle(a, b, c, d, e)
+	case 265:
+		return t.openHandle(f, b, c)
+	case 451:
+		return t.cacheStat(f, b, c, d)
+	case 468, 469:
+		return t.fileAttrs(num == 469, a, b, c, d, e)
+	case 437:
+		return t.openat2(a, b, c, d)
 	case 57:
 		return t.closefd(fd)
+	case 58:
+		return t.vhangup()
 	case 59:
+		if uint32(b)&^(cloexec|nonblock|0x10000|0x80) != 0 {
+			return -22
+		}
 		s := newStream()
 		s.pipe = true
-		r := t.addfd(&file{input: s, flags: int(b) & 2048}, 0, b&0x80000 != 0)
-		w := t.addfd(&file{output: s, flags: 1 | int(b)&2048}, 0, b&0x80000 != 0)
+		r := t.addfd(&file{input: s, flags: int(b) & nonblock}, 0, b&cloexec != 0)
+		if r < 0 {
+			return r
+		}
+		w := t.addfd(&file{output: s, flags: 1 | int(b)&(nonblock|0x10000)}, 0, b&cloexec != 0)
+		if w < 0 {
+			t.closefd(int(r))
+			return w
+		}
 		if !t.Put64(a, uint64(r)|uint64(w)<<32) {
 			t.closefd(int(r))
 			t.closefd(int(w))
@@ -665,12 +980,18 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		return 0
 	case 61:
-		return t.dirents(f, b, c)
+		return t.dirents(f, b, c, false)
 	case 62:
 		if f == nil {
 			return -9
 		}
-		if f.input != nil || f.output != nil {
+		if f.notify != nil && f.notify.Fan != nil {
+			return f.offset // fanotify uses noop_llseek.
+		}
+		if f.listener != 0 || f.uffd != nil || f.secret != nil || f.bpf != nil {
+			return -29
+		}
+		if f.input != nil || f.output != nil || f.ruleset != nil {
 			return -29
 		}
 		off := int64(b)
@@ -712,13 +1033,33 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		return t.transfer(op, f, b, c, d)
 	case 71:
-		return t.sendfile(f, t.fds[int(b)], c, d)
+		return t.splice(num, t.fds[int(b)], f, c, 0, d, 0)
+	case 75:
+		return t.vmsplice(f, b, c, d)
+	case 76, 285:
+		return t.splice(num, f, t.fds[int(c)], b, d, e, g)
+	case 77:
+		return t.splice(num, f, t.fds[int(b)], 0, 0, c, d)
+	case 84:
+		if f == nil {
+			return -9
+		}
+		if f.node == nil {
+			return -29
+		}
+		if int64(b) < 0 || int64(c) < 0 || int64(b+c) < 0 || d&^7 != 0 {
+			return -22
+		}
+		return errno(f.node.Sync())
 	case 72, 73:
 		return t.poll(num, a, b, c, d, e)
 	case 74:
 		return t.signalfd(a, b, c, d)
 	case 78:
-		name := t.at(a, b)
+		name, code := t.resolvePath(a, b, false)
+		if code != 0 {
+			return code
+		}
 		var target string
 		var err error
 		if entry, ok := t.lookupProc(name); ok {
@@ -727,7 +1068,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			}
 			target = entry.link
 		} else {
-			target, err = t.FS.Readlink(name)
+			target, err = t.fs().Readlink(name)
 		}
 		if err != nil {
 			return errno(err)
@@ -763,13 +1104,19 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			}
 			return t.stat(ptr, f.info(), num == 291)
 		}
-		name := t.at(a, b)
 		if raw == "" && flags&4096 != 0 && int32(a) == -100 {
-			name = t.Dir
+			raw = "."
+		}
+		name, code := t.resolveName(a, raw, flags&256 == 0, 0)
+		if code != 0 {
+			return code
 		}
 		if entry, ok := t.lookupProc(name); ok {
 			if flags&256 != 0 || entry.mode&vfs.TypeMask != vfs.Symlink {
 				return t.stat(ptr, entry.info(flags&256 == 0), num == 291)
+			}
+			if entry.ns.ID != 0 {
+				return t.stat(ptr, (&file{ns: entry.ns}).info(), num == 291)
 			}
 			if entry.fd != nil {
 				return t.stat(ptr, entry.fd.info(), num == 291)
@@ -779,16 +1126,16 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		if data := t.virtual(name); data != nil {
 			return t.stat(ptr, (&file{data: data}).info(), num == 291)
 		}
-		n, err := t.FS.Lookup(name, flags&256 == 0)
+		n, err := t.fs().Lookup(name, flags&256 == 0)
 		if err != nil {
 			return errno(err)
 		}
 		return t.stat(ptr, n.Stat(), num == 291)
 	case 81, 267:
-		return errno(t.FS.Sync())
+		return errno(t.fs().Sync())
 	case 82, 83:
 		if f != nil && f.disk != nil {
-			return errno(f.disk.Sync())
+			return errno(t.syncDisk(f))
 		}
 		if f == nil || f.node == nil {
 			return -9
@@ -807,8 +1154,16 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return t.getTimer(f.timer, b, time.Nanosecond)
 		}
 		return t.timerfdSettime(f, b, c, d)
+	case 89:
+		return t.acct(a)
 	case 90, 91:
 		return t.capabilities(num, a, b)
+	case 92:
+		old := t.Personality
+		if uint32(a) != 0xffffffff {
+			t.Personality = uint32(a)
+		}
+		return int64(old)
 	case 93, 94:
 		if num == 94 {
 			for _, other := range t.tasks {
@@ -819,12 +1174,30 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		t.exit(int(a&255), 0, nil)
 		return 0
+	case 95:
+		return t.waitID(int32(a), int32(b), c, uint32(d), e)
 	case 96:
 		t.ClearTID = a
 		return int64(t.ID)
-	case 98:
-		return t.futex(a, b, c, d, g)
+	case 98, 449, 454, 455, 456:
+		return t.futex(num, args)
+	case 99, 100:
+		return t.robustList(num, a, b, c)
+	case 128:
+		switch t.Restart {
+		case 98, 101, 115:
+			t.X[8], t.Restart = t.Restart, 0
+			return t.syscall(t.X[8], args)
+		}
+		return -4
 	case 133:
+		if b != 8 {
+			return -22
+		}
+		var mask [8]byte
+		if !t.Read(a, mask[:]) {
+			return -14
+		}
 		return t.block()
 	case 132:
 		old := t.AltStack
@@ -836,50 +1209,49 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		return 0
 	case 136:
-		return t.words(a, t.Pending)
-	case 139:
-		return t.sigreturn()
-	case 99, 124, 227:
-		return 0
-	case 101, 115:
-		delay := t.duration(a)
-		if num == 115 {
-			delay = t.duration(c)
-			if b&1 != 0 {
-				if a == 0 {
-					delay -= time.Duration(time.Now().UnixNano())
-				} else {
-					delay -= time.Since(t.started)
-				}
-			}
-		}
-		if t.timeout(delay) {
-			return 0
-		}
-		return t.block()
-	case 102, 103: // getitimer, setitimer
-		if int32(a) != 0 { // ITIMER_REAL
+		if b != 8 {
 			return -22
 		}
+		return t.words(a, t.Pending&t.Mask)
+	case 139:
+		return t.sigreturn()
+	case 124, 227:
+		return 0
+	case 101:
+		return t.nanosleep(1, 0, a)
+	case 102, 103:
+		if uint32(a) > 2 {
+			return -22
+		}
+		timer := &t.processTimers().Interval[uint32(a)]
 		if num == 102 {
-			return t.getTimer(t.realTimer(), b, time.Microsecond)
+			return t.getTimer(timer, b, time.Microsecond)
 		}
-		return t.setitimer(b, c)
+		return t.setitimer(timer, uint32(a), b, c)
+	case 104, 142, 294: // kexec_load, reboot, kexec_file_load
+		return t.machineControl(capSysBoot)
+	case 105, 106, 273: // init_module, delete_module, finit_module
+		return t.machineControl(capSysModule)
+	case 107, 108, 109, 110, 111:
+		return t.posixTimer(num, int32(a), b, c, d)
 	case 113, 114, 169:
-		ns := time.Now().UnixNano()
-		if num == 113 && a != 0 && a != 5 {
-			ns = time.Since(t.started).Nanoseconds()
+		return t.clockTime(num, a, b)
+	case 171:
+		return t.adjtimex(a)
+	case 266:
+		if int32(a) == 0 {
+			return t.adjtimex(b)
 		}
-		if num == 114 {
-			ns = 1
+		if rc := t.clockTime(114, a, 0); rc != 0 {
+			return rc
 		}
-		if num == 169 {
-			if a == 0 {
-				return 0
-			}
-			return t.words(a, uint64(ns/1e9), uint64(ns%1e9)/1000)
-		}
-		return t.words(b, uint64(ns/1e9), uint64(ns%1e9))
+		return -95
+	case 115:
+		return t.nanosleep(int32(a), b, c)
+	case 117:
+		return t.ptrace(a, b, c, d)
+	case 116:
+		return t.syslog(int32(a), b, int32(c))
 	case 118, 119, 120, 121, 122, 123:
 		return t.scheduler(num, a, b, c)
 	case 125, 126:
@@ -893,63 +1265,14 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return 0
 		}
 		return -22
-	case 129, 130, 131:
-		if num == 131 {
-			a, b = b, c
-		}
-		id := int(int32(a))
-		if id < 0 {
-			id = -id
-		}
-		if id == 0 {
-			id = t.Group
-		}
-		other := t.tasks[id]
-		if other == nil {
-			return -3
-		}
-		if b > 64 {
-			return -22
-		}
-		info := signalInfo{PID: uint32(t.Group), UID: t.UID}
-		if num != 129 {
-			info.Code = -6 // SI_TKILL
-		}
-		other.queueSignal(int(b), info)
-		return 0
+	case 129, 130, 131, 138, 240:
+		return t.sendSignal(num, a, b, c, d)
 	case 134:
-		if a == 0 || a > 64 {
-			return -22
-		}
-		old := t.Actions[a]
-		if b != 0 {
-			for i := range 4 {
-				t.Actions[a][i] = t.Uint64(b + uint64(i*8))
-			}
-		}
-		if c != 0 {
-			return t.words(c, old[:]...)
-		}
-		return 0
+		return t.sigaction(a, b, c, d)
 	case 135:
-		old := t.Mask
-		if b != 0 {
-			mask := t.Uint64(b)
-			switch a {
-			case 0:
-				t.Mask |= mask
-			case 1:
-				t.Mask &^= mask
-			case 2:
-				t.Mask = mask
-			default:
-				return -22
-			}
-		}
-		if c != 0 {
-			return t.words(c, old)
-		}
-		return 0
+		return t.sigprocmask(a, b, c, d)
+	case 137:
+		return t.sigtimedwait(a, b, c, d)
 	case 140, 141:
 		if a != 0 {
 			return -22
@@ -965,6 +1288,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return 20 - int64(target.Nice)
 		}
 		target.Nice = min(19, max(-20, int32(c)))
+		t.updatePI()
 		return 0
 	case 143, 144:
 		t.GID = uint32(a)
@@ -990,48 +1314,80 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return -14
 		}
 		return 0
-	case 154, 159:
-		return 0
-	case 157:
-		t.Terminal = nil
-		t.Cmd.PTY = false
-		return int64(t.Group)
-	case 155, 156:
-		return int64(t.Group)
-	case 158:
-		if a != 0 && !t.Put32(b, t.GID) {
+	case 153:
+		return t.times(a)
+	case 151, 152:
+		p, id := &t.FSUID, t.UID
+		if num == 152 {
+			p, id = &t.FSGID, t.GID
+		}
+		if *p != nil {
+			id = **p
+		}
+		if uint32(a) != 0xffffffff {
+			v := uint32(a)
+			*p = &v
+		}
+		return int64(id)
+	case 154, 155, 156, 157:
+		return t.processGroup(num, int(int32(a)), int(int32(b)))
+	case 158, 159:
+		return t.groups(num == 159, a, b)
+	case 161, 162:
+		if b > UTSNameLen {
+			return -22
+		}
+		buf := make([]byte, b)
+		if !t.Read(a, buf) {
 			return -14
 		}
-		return 1
+		t.setName(num == 161, string(buf))
+		return 0
 	case 160:
 		const width = UTSNameLen + 1
-		fields := [...]string{"Linux", t.Hostname, "6.12.0", "#1 SMP", "aarch64", "(none)"}
+		fields := [...]string{"Linux", t.hostName(), kernelRelease, kernelBuild, t.machineName(), "(none)"}
+		if domain := t.utsName().Domain; domain != "" {
+			fields[5] = domain
+		}
 		data := make([]byte, len(fields)*width)
 		for i, s := range fields {
 			copy(data[i*width:i*width+UTSNameLen], s)
 		}
 		return t.copyout(a, data)
-	case 163, 261:
-		resource, ptr := a, b
-		if num == 261 {
-			resource, ptr = b, d
+	case 163:
+		if b == 0 {
+			return -14
 		}
-		if ptr == 0 {
+		return t.prlimit(0, a, 0, b)
+	case 164:
+		if b == 0 {
+			return -14
+		}
+		return t.prlimit(0, a, b, 0)
+	case 261:
+		return t.prlimit(a, b, c, d)
+	case 168:
+		if a != 0 && !t.Put32(a, uint32(t.processor())) || b != 0 && !t.Put32(b, 0) {
+			return -14
+		}
+		return 0
+	case 112, 170:
+		if num == 112 {
+			if a != 0 {
+				return -22
+			}
+			return t.setWallTime(b, time.Nanosecond)
+		}
+		if a == 0 {
 			return 0
 		}
-		v := ^uint64(0)
-		switch resource {
-		case 3:
-			v = 8388608
-		case 6, 7:
-			v = 65536
-		}
-		return t.words(ptr, v, v)
+		return t.setWallTime(a, time.Microsecond)
 	case 165:
-		return t.copyout(b, make([]byte, 144))
+		return t.getrusage(int32(a), b)
 	case 166:
 		old := t.Umask
 		t.Umask = uint32(a) & 0777
+		t.syncFSState()
 		return int64(old)
 	case 167:
 		switch a {
@@ -1062,6 +1418,16 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return 0
 		case 16:
 			return t.copyout(b, t.Comm[:])
+		case 21: // PR_GET_SECCOMP
+			return int64(t.SeccompMode)
+		case 22: // PR_SET_SECCOMP
+			if b == 1 {
+				return t.seccomp(0, 0, 0)
+			}
+			if b == 2 {
+				return t.seccomp(1, 0, c)
+			}
+			return -22
 		case 23: // PR_CAPBSET_READ
 			if b > 40 {
 				return -22
@@ -1100,6 +1466,10 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		le.PutUint16(data[80:], uint16(len(t.tasks)))
 		le.PutUint32(data[104:], 4096)
 		return t.copyout(a, data)
+	case 180, 181, 182, 183, 184, 185:
+		return t.mqueue(num, args)
+	case 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197:
+		return t.sysvIPC(num, args)
 	case 213:
 		if f == nil {
 			return -9
@@ -1112,7 +1482,14 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 				if !t.Free(lo, hi-lo) || !t.MapAnonymous(lo, hi-lo, 3) {
 					return int64(t.Brk)
 				}
+				if t.LockFuture != 0 && t.lockRange(lo, hi-lo, true, t.LockFuture&4 != 0) != 0 {
+					t.Unmap(lo, hi-lo)
+					return int64(t.Brk)
+				}
 			} else {
+				if t.sealed(hi, lo-hi) {
+					return int64(t.Brk)
+				}
 				t.Unmap(hi, lo-hi)
 			}
 			t.Brk = a
@@ -1122,12 +1499,33 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		if a&4095 != 0 || b == 0 || !memory.Valid(a, b) {
 			return -22
 		}
+		if t.sealed(a, b) {
+			return -1
+		}
 		t.Unmap(a, b)
+		t.unmapSegments(a, b)
 		return 0
 	case 216:
 		return t.remap(a, b, c, d, e)
+	case 217, 218:
+		return t.addOrRequestKey(num, a, b, c, d, e)
+	case 219:
+		return t.keyctl(a, b, c, d, e)
 	case 220:
-		return t.clone(a, b, c, d, e)
+		return t.cloneProcess(a, b, c, d, e, c)
+	case 435:
+		return t.clone3(a, b)
+	case 424, 434, 438:
+		return t.pidOperation(num, a, b, c, d)
+	case 270, 271:
+		return t.processVM(num == 271, args)
+	case 274, 275:
+		return t.schedAttr(num == 274, a, b, c, d)
+	case 127:
+		if a != 0 && t.tasks[int(a)] == nil {
+			return -3
+		}
+		return t.words(b, 0, 100000000)
 	case 221, 281:
 		at := uint64(0xffffff9c)
 		if num == 281 {
@@ -1141,7 +1539,11 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		if !ok {
 			return -14
 		}
-		if err := t.exec(t.at(at, a), argv, env); err != nil {
+		name, code := t.resolvePath(at, a, true)
+		if code != 0 {
+			return code
+		}
+		if err := t.exec(name, argv, env); err != nil {
 			return errno(err)
 		}
 		return resume
@@ -1152,11 +1554,60 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			return -9
 		}
 		return 0
-	case 226:
+	case 224:
+		return t.swapOn(uint32(b))
+	case 225:
+		return t.machineControl(capSysAdmin)
+	case 226, 288:
+		if a&memory.Mask != 0 || c&^uint64(7) != 0 {
+			return -22
+		}
+		if b == 0 {
+			return 0
+		}
+		if num == 288 && int32(d) != 0 && int32(d) != -1 {
+			return -22
+		}
+		if t.sealed(a, b) {
+			return -1
+		}
 		if !t.Protect(a, b, uint8(c)) {
 			return -12
 		}
 		return 0
+	case 289:
+		if a != 0 || b&^3 != 0 {
+			return -22
+		}
+		return -28 // No additional protection keys on this guest CPU.
+	case 290:
+		return -22
+	case 293:
+		return t.rseq(a, uint32(b), uint32(c), uint32(d))
+	case 471:
+		return -38 // CONFIG_RSEQ_SLICE_EXTENSION is disabled.
+	case 462:
+		return t.mseal(a, b, c)
+	case 444:
+		return t.landlockCreate(a, b, uint32(c))
+	case 445:
+		return t.landlockAdd(int32(a), uint32(b), c, uint32(d))
+	case 446:
+		return t.landlockRestrict(int32(a), uint32(b))
+	case 459:
+		return t.lsmGet(uint32(a), b, c, uint32(d))
+	case 460:
+		return t.lsmSet(b, uint32(c), uint32(d))
+	case 461:
+		return t.lsmList(a, b, uint32(c))
+	case 234:
+		return t.remapFilePages(a, b, c, d, e)
+	case 228, 229, 230, 231, 284:
+		return t.memoryLock(num, a, b, c)
+	case 235, 236, 237, 238, 239, 450:
+		return t.numa(num, a, b, c, d, e, g)
+	case 440, 448:
+		return t.processMemory(num, f, b, c, d, e)
 	case 232: // mincore
 		if a&memory.Mask != 0 {
 			return -22
@@ -1179,18 +1630,22 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		return 0
 	case 233: // madvise
-		if c != 4 { // MADV_DONTNEED
-			return 0
-		}
-		if a&memory.Mask != 0 || int64(b) < 0 {
-			return -22
-		}
-		if b != 0 && !t.Discard(a, b) {
-			return -12
-		}
-		return 0
+		return t.advise(a, b, c)
+	case 241:
+		return t.perfOpen(a, int(int32(b)), int(int32(c)), int(int32(d)), e)
 	case 260:
-		return t.wait(int32(a), b, c)
+		return t.wait(int32(a), b, uint32(c), d)
+	case 277:
+		return t.seccomp(a, b, c)
+	case 280:
+		return t.bpf(a, b, c, d, e)
+	case 282:
+		return t.userfaultfd(a)
+	case 447:
+		return t.secretfd(a)
+	case 453:
+		// Neither guest CPU exposes user shadow stacks (CET or GCS).
+		return -95
 	case 283:
 		// The scheduler serializes guest execution at syscall boundaries.
 		switch a {
@@ -1202,11 +1657,11 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		return -22
 	case 279:
 		name := "/dev/shm/.memfd-" + rand.Text()
-		fd := t.open(name, 0xc2, 0600)
+		fd := t.openFile(name, 0xc2, 0600, true)
 		if fd < 0 {
 			return fd
 		}
-		t.FS.Remove(name, false)
+		t.fs().Remove(name, false)
 		t.fds[int(fd)].memoryFile = true
 		if b&2 == 0 {
 			t.fds[int(fd)].seals = 1
@@ -1216,11 +1671,33 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 	case 278:
 		data := make([]byte, min(b, 1<<20))
 		rand.Read(data)
-		if !t.Write(a, data) {
-			return -14
+		for done := 0; done < len(data); {
+			n := min(len(data)-done, memory.PageSize-int(a&memory.Mask))
+			if !t.Write(a, data[done:done+n]) {
+				if done == 0 {
+					return -14
+				}
+				return int64(done)
+			}
+			done += n
+			a += uint64(n)
 		}
 		return int64(len(data))
+	case 97:
+		return t.unshare(a)
+	case 268:
+		return t.setns(f, b)
+	case 470:
+		return t.listns(a, b, c, d)
+	case 272:
+		return t.kcmp(a, b, c, d, e)
 	case 436:
+		if a > b || c&^6 != 0 {
+			return -22
+		}
+		if c&2 != 0 {
+			t.unshare(0x400)
+		}
 		for fd := range t.fds {
 			if uint64(fd) >= a && uint64(fd) <= b {
 				if c&4 != 0 {

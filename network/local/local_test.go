@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -86,6 +87,19 @@ func TestNetworkLifecycle(t *testing.T) {
 	}
 }
 
+func TestQualifiedHostnameOnSameMember(t *testing.T) {
+	home := storage.Home(t.TempDir())
+	peer, err := Join(home, DefaultName, "web.podkit", "WEB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if other, err := Join(home, DefaultName, "client", "web"); err == nil {
+		other.Close()
+		t.Fatal("another member claimed the same hostname")
+	}
+}
+
 func TestConcurrentJoin(t *testing.T) {
 	home := storage.Home(t.TempDir())
 	info, err := Inspect(home, DefaultName)
@@ -128,6 +142,71 @@ func TestConcurrentJoin(t *testing.T) {
 	wg.Wait()
 	if n, err := Inspect(home, DefaultName); err != nil || n.Subnet != info.Subnet || len(n.Members) != 0 {
 		t.Fatalf("idle default network: %v, %v", n, err)
+	}
+}
+
+func TestRequestedAddress(t *testing.T) {
+	home := storage.Home(t.TempDir())
+	join := func(ip string) (*Endpoint, error) {
+		return JoinContainer(home, DefaultName, "", netip.MustParseAddr(ip))
+	}
+	for _, ip := range []string{"::1", "::ffff:10.89.0.2", "10.89.1.2", "10.89.0.0", "10.89.0.1", "10.89.0.255"} {
+		if e, err := join(ip); err == nil {
+			e.Close()
+			t.Errorf("accepted %s", ip)
+		}
+	}
+	for _, ip := range []string{"10.89.0.2", "10.89.0.254"} {
+		e, err := join(ip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.Address().String() != ip {
+			t.Errorf("requested %s, got %s", ip, e.Address())
+		}
+		if other, err := join(ip); err == nil {
+			other.Close()
+			t.Errorf("claimed active IP %s twice", ip)
+		}
+		e.Close()
+	}
+}
+
+func TestStoppedContainerAddress(t *testing.T) {
+	home := storage.Home(t.TempDir())
+	dir := home.Path("containers/dev")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	const ip = "10.89.0.2"
+	if err := os.WriteFile(filepath.Join(dir, "launch.json"), []byte(`{"network":"podkit","ip_address":"10.89.0.2"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// An SDK endpoint's DNS name is not a container identity.
+	peer, err := Join(home, DefaultName, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if peer.Address().String() == ip {
+		t.Fatal("SDK reused a container's reserved address")
+	}
+	if e, err := JoinContainer(home, DefaultName, "other", netip.MustParseAddr(ip)); err == nil {
+		e.Close()
+		t.Fatal("claimed a stopped container's IP")
+	} else if !strings.Contains(err.Error(), ip) || !strings.Contains(err.Error(), "dev") {
+		t.Fatalf("expected address and owner in conflict error: %v", err)
+	}
+	alternate, err := JoinContainer(home, DefaultName, "DEV", netip.Addr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alternate.Close()
+	_, err = os.Stat(home.Path("containers/DEV"))
+	if (alternate.Address().String() == ip) != (err == nil) {
+		t.Fatalf("case variant DEV received %s, directory lookup: %v", alternate.Address(), err)
 	}
 }
 

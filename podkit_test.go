@@ -22,6 +22,7 @@ import (
 func open(t *testing.T, cfg podkit.Config) *podkit.VM {
 	t.Helper()
 	if cfg.Restore == nil {
+		cfg.Platform = podkit.LinuxARM64
 		cfg.RootFS = testguest.Open(t)
 	}
 	v, e := podkit.Open(t.Context(), cfg)

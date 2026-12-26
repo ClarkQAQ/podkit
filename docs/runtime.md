@@ -1,11 +1,15 @@
 # How PodKit runs Linux programs
 
-PodKit executes Linux AArch64 user-space programs inside a Go process. Each
+PodKit executes Linux AArch64 and x86-64 user-space programs inside a Go process. Each
 PodKit VM has its own process table, filesystem and network stack. The runtime
 implements the Linux interfaces that guest programs call, so it can start an
 executable directly without booting a Linux kernel.
 
-The guest architecture is always `linux/arm64`, including on amd64 hosts.
+Each VM runs one platform, `linux/arm64` or `linux/amd64`. Both can run
+concurrently in the same process. A bare root filesystem defaults to the
+host architecture unless you select a platform. Images with platform
+metadata and VM snapshots reject a conflicting selection.
+The loader checks the ELF machine of the executable and its dynamic linker.
 See [Build and test](build.md) for host platforms and test coverage.
 
 ## From an image to a running process
@@ -17,36 +21,61 @@ See [Build and test](build.md) for host platforms and test coverage.
    executable into a [guest address space](../internal/memory). It supports
    position-independent executables and resolves both the ELF dynamic linker
    and `#!` script interpreters inside the guest filesystem.
-3. The [JIT compiler](../internal/jit) translates short sequences of AArch64
-   instructions into native amd64 or arm64 code. The [interpreter](../internal/arm64)
-   handles instructions the JIT skips. Both use the same registers and memory.
+3. The [AArch64 JIT](../internal/jit) and [x86-64 JIT](../internal/jitx86)
+   compile guest instructions to native code on both arm64 and amd64 hosts.
+   The [AArch64](../internal/arm64) and [x86-64](../internal/x86) interpreters
+   share the corresponding JIT's register state and execute fallback paths.
 4. The [Linux ABI implementation](../internal/linux) handles system calls,
    signals, file descriptors and scheduling. A task that blocks on I/O yields
    to other runnable tasks.
 
 ### CPU, memory and code reuse
 
-The scheduler runs one guest thread at a time in instruction batches. Threads
-can share memory and synchronize. Increasing `--cpus` changes the CPU count
-reported to programs, but CPU-bound threads in one VM still run serially.
+New VMs default to Go's available parallelism (`GOMAXPROCS`). Set
+`--cpus N` or `Config.CPUs` to select the guest CPU count. A single
+runnable task stays on the scheduler thread. When multiple guest tasks
+are ready, up to `min(CPUs, GOMAXPROCS)` execution slots can run
+instructions concurrently against a stable page table.
+The scheduler joins the slots before system calls, atomic read-modify-write
+operations, page-table changes, signal delivery and snapshot capture.
+CPU affinity restricts which slots can run a task.
 `--memory` sets a page budget for each guest address space. The host process
 also uses memory for the filesystem, generated code and Go runtime.
 
-Processes in a VM share compiled code. PodKit checks the guest page address
-and contents before reusing a translation. Changes to data mappings refresh
-address translations without recompiling code. Closing the VM frees its
-native code.
+Processes reuse translations by guest page address, contents and entry
+point. Each execution slot keeps its own memory translations. For amd64
+guests, slots can also share immutable native blocks when the host supports
+separate writable and executable views of the code arena. Otherwise the
+cache stays local to each slot. For arm64 guests, each slot owns a code
+arena. Closing the VM frees the native code.
 
-On amd64, the SDK's `Config.JITCacheDir` saves guest code pages and branch
-hints. A later VM can recompile them while loading the filesystem and verify
-each page before use. Generated host code stays in memory.
+The x86-64 translator counts visits by entry offset and reuses the decoder
+and compiler buffers. It uses observed branch destinations to extend a
+translation within a single code page. Generated blocks check the page
+identity, memory access rights and remaining instruction budget. On arm64
+hosts, the x86-64 translator keeps comparison flags in the host condition
+code layout and computes parity when a branch or exit consumes it. In
+serial execution, adjacent register pushes or pops can share one address
+check. A group that spans pages retries from its first instruction.
+
+The SDK's `Config.JITCacheDir` saves guest code pages and execution feedback
+for single-CPU amd64 guests on either host architecture and for arm64 guests
+on amd64 hosts. A later VM can recompile blocks while loading the root
+filesystem and checks each page against guest memory before use. Generated
+host code stays in memory. For arm64 guests under Rosetta the engine limits
+eager compilation and restores partial visit counts for cold entries.
+
+On macOS under Rosetta, the gzip archive loader computes the filesystem
+digest through the system SHA-256 API during decompression. If the API
+fails, Go recomputes the digest from the full uncompressed archive.
 
 ## Files and snapshots
 
 The guest writes to a copy-on-write layer over the base filesystem. A
-persistent layer records the identity of its base, so reopening it requires
-the same root filesystem. A writer lock prevents two VMs from updating the
-same layer concurrently.
+persistent layer records the platform and base identity. Reopening it requires
+the same architecture and root filesystem. A writer lock prevents two VMs
+from updating the same layer concurrently. PodKit rejects older layer,
+container binding and snapshot formats.
 
 | Storage | What persists |
 | --- | --- |
@@ -55,8 +84,11 @@ same layer concurrently.
 | [VM snapshot](../internal/linux/snapshot.go) | At an instruction boundary, PodKit captures the filesystem, tasks, address spaces, shared pages, file descriptors and pending waits. Restore works without a JIT cache. |
 
 Close guest sockets and open peripheral handles, and let host callbacks
-finish before taking a snapshot. If capture fails, the VM can keep running.
-On restore, supply the original mounts, devices, extra disks and callbacks.
+finish before taking a snapshot. Release secret memory and userfaultfd
+descriptors and mappings first. The snapshot retains seccomp filters,
+listener notifications, guest BPF maps and Landlock rules. If capture fails, the VM can keep running.
+Restoring a snapshot reuses its platform, CPU count and memory budget.
+Supply the original mounts, devices, extra disks and callbacks.
 Extra disks must implement [`disk.SnapshotDevice`](../storage/disk/snapshot.go)
 and match the saved generation. If you reconnect a persistent writable layer,
 its generation must also match.
@@ -81,8 +113,26 @@ a listener from `vm.ListenVsock`.
 
 ## Diagnosing compatibility issues
 
-PodKit implements a subset of Linux system calls, device requests and AArch64
-instructions. Programs that create Linux namespaces can fail at startup.
+PodKit targets the Linux 7.3.0 user-space ABI on arm64 and amd64.
+`uname -r`, `/proc/version` and `/proc/sys/kernel/osrelease` report the
+guest release `7.3.0`. This identifies the compatibility layer. Use the
+[syscall audit](../tools/abi/README.md#audit-the-syscall-inventory) to check
+which syscall numbers have handlers. Use the [ABI probes](../tools/abi/README.md)
+to compare observed return values and errors against native Linux.
+
+- Guest tasks have no effective capabilities. Module loading, swapping,
+  kernel replacement and reboot follow the guest permission checks.
+- Seccomp runs classic BPF filters against the guest's original syscall
+  number and arguments. BPF maps are guest objects. Loading eBPF programs
+  and attaching them to a host kernel are unsupported.
+- Landlock implements guest filesystem, network and process restrictions.
+  The available LSMs do not provide security labels or an audit stream.
+- Userfaultfd supports missing pages and write protection in private
+  anonymous mappings. Shared registrations and minor faults are unsupported.
+  Secret memory is isolated within the guest memory model.
+- The guest CPUs do not expose hardware shadow stacks. x86-64 does not
+  advertise AVX. Some x87 transcendental operations use binary64
+  approximations. The timestamp counter is simulated.
 
 - Use `--trace` to inspect guest system calls. Unimplemented calls usually
   return `ENOSYS` (`-38`).

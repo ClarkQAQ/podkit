@@ -130,7 +130,7 @@ func (r *pullRegistry) manifest(t *testing.T, system, arch, text string) (v1.Des
 
 func checkPull(t *testing.T, dir string, ref name.Reference, pull PullPolicy, want v1.Descriptor, text string) {
 	t.Helper()
-	img, err := resolve(t.Context(), dir, ref, Options{Pull: pull})
+	img, err := resolve(t.Context(), dir, ref, Options{Pull: pull, Platform: want.Platform.OS + "/" + want.Platform.Architecture})
 	if err != nil {
 		t.Error(err)
 		return
@@ -203,13 +203,13 @@ func TestResolveFailedRefresh(t *testing.T) {
 	r.tag(r.add(t, types.OCIImageIndex, v1.IndexManifest{
 		SchemaVersion: 2, MediaType: types.OCIImageIndex, Manifests: []v1.Descriptor{amd},
 	}))
-	if _, err := resolve(t.Context(), dir, r.ref, Options{Pull: PullAlways}); err == nil || !strings.Contains(err.Error(), "linux/amd64") || !strings.Contains(err.Error(), "linux/arm64") {
+	if _, err := resolve(t.Context(), dir, r.ref, Options{Pull: PullAlways, Platform: "linux/arm64"}); err == nil || !strings.Contains(err.Error(), "linux/amd64") || !strings.Contains(err.Error(), "linux/arm64") {
 		t.Fatalf("wrong platform index: %v", err)
 	}
 	for _, platform := range [][2]string{{"linux", "amd64"}, {"windows", "arm64"}} {
 		bad, _ := r.manifest(t, platform[0], platform[1], "bad")
 		r.tag(bad)
-		if _, err := resolve(t.Context(), dir, r.ref, Options{Pull: PullAlways}); err == nil || !strings.Contains(err.Error(), "linux/arm64") {
+		if _, err := resolve(t.Context(), dir, r.ref, Options{Pull: PullAlways, Platform: "linux/arm64"}); err == nil || !strings.Contains(err.Error(), "linux/arm64") {
 			t.Fatalf("wrong platform: %v", err)
 		}
 	}

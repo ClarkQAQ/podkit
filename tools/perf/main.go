@@ -1,4 +1,4 @@
-// Command perf compares BusyBox under the two AArch64 execution modes.
+// Command perf compares JIT and interpreter performance on both Linux guest architectures.
 package main
 
 import (
@@ -48,6 +48,7 @@ type startup struct {
 }
 
 type report struct {
+	Guest                             string
 	OS, Architecture, GoVersion       string
 	Rosetta                           bool
 	CPUs, MemoryMiB, Integers         int
@@ -154,9 +155,9 @@ func measure(ctx context.Context, k *linux.Kernel, input, want []byte) (measurem
 	return m, nil
 }
 
-func worker(interpreter bool) error {
+func worker(guest string, interpreter bool) error {
 	ctx := context.Background()
-	root, err := testguest.Reader()
+	root, err := testguest.ReaderFor(guest)
 	if err != nil {
 		return err
 	}
@@ -166,7 +167,7 @@ func worker(interpreter bool) error {
 	if err != nil {
 		return err
 	}
-	k, err := linux.New(ctx, fs, linux.Options{CPUs: 1, MemoryMiB: 256, Interpret: interpreter})
+	k, err := linux.New(ctx, fs, linux.Options{Platform: "linux/" + guest, CPUs: 1, MemoryMiB: 256, Interpret: interpreter})
 	if err != nil {
 		return err
 	}
@@ -182,6 +183,9 @@ func worker(interpreter bool) error {
 	}
 	start.BusyBoxSHA256 = digest(binary)
 	start.RootSHA256 = testguest.SHA256
+	if guest == "amd64" {
+		start.RootSHA256 = testguest.SHA256AMD64
+	}
 	out := json.NewEncoder(os.Stdout)
 	if err = out.Encode(start); err != nil {
 		return err
@@ -206,12 +210,12 @@ type process struct {
 	reply   *json.Decoder
 }
 
-func launch(mode string, info *startup) (*process, error) {
+func launch(guest, mode string, info *startup) (*process, error) {
 	path, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(path, "-worker="+mode)
+	cmd := exec.Command(path, "-worker="+mode, "-guest="+guest)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -244,15 +248,15 @@ func (p *process) measure(m *measurements) error {
 	return p.reply.Decode(m)
 }
 
-func compare(n int) error {
+func compare(guest string, n int) error {
 	input, _ := dataset()
-	r := report{OS: runtime.GOOS, Architecture: runtime.GOARCH, GoVersion: runtime.Version(), Rosetta: translated(), CPUs: 1, MemoryMiB: 256, Integers: items, InputSHA256: digest(input)}
-	jit, err := launch("jit", &r.JITStartup)
+	r := report{Guest: guest, OS: runtime.GOOS, Architecture: runtime.GOARCH, GoVersion: runtime.Version(), Rosetta: translated(), CPUs: 1, MemoryMiB: 256, Integers: items, InputSHA256: digest(input)}
+	jit, err := launch(guest, "jit", &r.JITStartup)
 	if err != nil {
 		return err
 	}
 	defer jit.close()
-	interp, err := launch("interpreter", &r.InterpreterStartup)
+	interp, err := launch(guest, "interpreter", &r.InterpreterStartup)
 	if err != nil {
 		return err
 	}
@@ -342,18 +346,21 @@ func statistics(pairs []pair, metric func(measurements) float64) comparison {
 
 func main() {
 	pairs := flag.Int("pairs", 16, "number of alternating measurement pairs")
+	guest := flag.String("guest", "arm64", "Linux guest architecture (arm64 or amd64)")
 	mode := flag.String("worker", "", "internal benchmark worker")
 	flag.Parse()
 	var err error
 	switch *mode {
 	case "":
-		if *pairs < 1 {
+		if *guest != "arm64" && *guest != "amd64" {
+			err = fmt.Errorf("unknown guest %q", *guest)
+		} else if *pairs < 1 {
 			err = fmt.Errorf("pairs must be positive")
 		} else {
-			err = compare(*pairs)
+			err = compare(*guest, *pairs)
 		}
 	case "jit", "interpreter":
-		err = worker(*mode == "interpreter")
+		err = worker(*guest, *mode == "interpreter")
 	default:
 		err = fmt.Errorf("unknown worker %q", *mode)
 	}

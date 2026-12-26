@@ -11,6 +11,9 @@ import (
 	"io"
 	"path"
 	"slices"
+	"strings"
+
+	"github.com/ClarkQAQ/podkit"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/partial"
@@ -58,6 +61,8 @@ func (files archiveFiles) open(file string) (*io.SectionReader, error) {
 // Docker archives reference paths. OCI layouts also supply content digests.
 type archiveEntry struct {
 	tarball.Descriptor
+	platform string
+	multi    bool
 	digest   v1.Hash
 	original v1.Hash
 	config   []byte
@@ -92,11 +97,20 @@ func verifyMember(r io.Reader, d v1.Descriptor) error {
 	return nil
 }
 
-func (files archiveFiles) ociEntries(index v1.IndexManifest, tag string) ([]archiveEntry, error) {
+func (files archiveFiles) ociEntries(index v1.IndexManifest, tag, request string) ([]archiveEntry, error) {
 	var entries []archiveEntry
 	for _, d := range index.Manifests {
-		if d.Platform != nil && (d.Platform.OS != "linux" || d.Platform.Architecture != "arm64") {
-			continue
+		var platform string
+		if d.Platform != nil {
+			platform = d.Platform.OS + "/" + d.Platform.Architecture
+			if _, err := podkit.ResolvePlatform(platform); err != nil {
+				continue
+			}
+			if request != "" && request != platform {
+				// An explicitly unselected platform need not include its blobs.
+				entries = append(entries, archiveEntry{platform: platform})
+				continue
+			}
 		}
 		if !d.MediaType.IsIndex() && !d.MediaType.IsImage() {
 			continue
@@ -111,14 +125,14 @@ func (files archiveFiles) ociEntries(index v1.IndexManifest, tag string) ([]arch
 			if err := json.Unmarshal(raw, &child); err != nil {
 				return nil, err
 			}
-			children, err := files.ociEntries(child, ref)
+			children, err := files.ociEntries(child, ref, request)
 			if err != nil {
 				return nil, err
 			}
 			entries = append(entries, children...)
 			continue
 		}
-		e := archiveEntry{digest: d.Digest}
+		e := archiveEntry{digest: d.Digest, platform: platform}
 		if err := json.Unmarshal(raw, &e.manifest); err != nil {
 			return nil, err
 		}
@@ -134,7 +148,11 @@ func (files archiveFiles) ociEntries(index v1.IndexManifest, tag string) ([]arch
 	return entries, nil
 }
 
-func (files archiveFiles) selectImage(f *io.SectionReader) (*archiveEntry, error) {
+func (files archiveFiles) selectImage(f *io.SectionReader, platform string) (*archiveEntry, error) {
+	request, err := requestedPlatform(platform)
+	if err != nil {
+		return nil, err
+	}
 	var entries []archiveEntry
 	var original v1.Hash
 	switch {
@@ -156,7 +174,7 @@ func (files archiveFiles) selectImage(f *io.SectionReader) (*archiveEntry, error
 				return nil, err
 			}
 		}
-		entries, err = files.ociEntries(*index, "")
+		entries, err = files.ociEntries(*index, "", request)
 		if err != nil {
 			return nil, err
 		}
@@ -170,12 +188,16 @@ func (files archiveFiles) selectImage(f *io.SectionReader) (*archiveEntry, error
 		}
 		// Plain filesystem tar: the entire input is the only layer.
 		files["."] = f
-		return &archiveEntry{Descriptor: tarball.Descriptor{Layers: []string{"."}}}, nil
+		return &archiveEntry{platform: cmp.Or(request, podkit.HostPlatform()), Descriptor: tarball.Descriptor{Layers: []string{"."}}}, nil
 	}
 
-	var selected *archiveEntry
+	variants := make(map[string][]*archiveEntry)
 	for i := range entries {
 		e := &entries[i]
+		if e.platform != "" && request != "" && request != e.platform {
+			variants[e.platform] = nil
+			continue
+		}
 		raw, err := files.read(e.Config, e.manifest.Config)
 		if err != nil {
 			return nil, err
@@ -184,20 +206,31 @@ func (files archiveFiles) selectImage(f *io.SectionReader) (*archiveEntry, error
 		if err := json.Unmarshal(raw, &c); err != nil {
 			return nil, err
 		}
-		if c.OS != "linux" || c.Architecture != "arm64" {
+		p := configPlatform(c)
+		if err := matchPlatform(e.platform, p); err != nil {
+			return nil, err
+		}
+		if _, err := podkit.ResolvePlatform(p); err != nil {
 			continue
 		}
-		if selected == nil {
-			e.config, e.diffIDs = raw, c.RootFS.DiffIDs
-			selected = e
-		} else if selected.digest == e.digest && selected.Config == e.Config && slices.Equal(selected.Layers, e.Layers) {
-			selected.RepoTags = append(selected.RepoTags, e.RepoTags...)
-		} else {
-			return nil, errors.New("archive contains multiple linux/arm64 images")
-		}
+		e.platform, e.config, e.diffIDs = p, raw, c.RootFS.DiffIDs
+		variants[p] = append(variants[p], e)
 	}
-	if selected == nil {
-		return nil, errors.New("archive contains no linux/arm64 image")
+	want := selectPlatform(request, variants)
+	images := variants[want]
+	if len(images) == 0 {
+		return nil, fmt.Errorf("archive contains no %s image", want)
+	}
+	selected := images[0]
+	for _, e := range images[1:] {
+		if selected.digest != e.digest || selected.Config != e.Config || !slices.Equal(selected.Layers, e.Layers) {
+			return nil, fmt.Errorf("archive contains multiple %s images", want)
+		}
+		selected.RepoTags = append(selected.RepoTags, e.RepoTags...)
+	}
+	selected.multi = len(variants) > 1
+	if selected.multi && original.Hex != "" {
+		return nil, errors.New("a saved platform digest cannot identify multiple architectures")
 	}
 	selected.original = original
 	return selected, nil
@@ -284,7 +317,7 @@ func (files archiveFiles) source(ctx context.Context, e *archiveEntry) (archiveS
 	var err error
 	if e.Config == "" {
 		src.config, e.manifest.Config, err = jsonBlob(types.OCIConfigJSON, v1.ConfigFile{
-			OS: "linux", Architecture: "arm64",
+			OS: "linux", Architecture: strings.TrimPrefix(e.platform, "linux/"),
 			Config: v1.Config{Cmd: []string{"/bin/sh"}},
 			RootFS: v1.RootFS{Type: "layers", DiffIDs: []v1.Hash{e.manifest.Layers[0].Digest}},
 		})

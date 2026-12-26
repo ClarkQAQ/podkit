@@ -103,7 +103,7 @@ func TestImportDockerTar(t *testing.T) {
 			{"Config":"amd.json","RepoTags":["test.dev/amd:latest"],"Layers":["not-included"]},
 			{"Config":"arm.json","RepoTags":["test.dev/app:v1","test.dev/app","test.dev/app:latest"],"Layers":["base.tar","upper.tar.gz"]}
 		]`})
-	img, err := Load(t.Context(), file, Options{Home: storage.Home(t.TempDir())})
+	img, err := Load(t.Context(), file, Options{Home: storage.Home(t.TempDir()), Platform: "linux/arm64"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestImportOCITar(t *testing.T) {
 		layerRecord{"oci-layout", tar.TypeReg, `{"imageLayoutVersion":"1.0.0"}`},
 		layerRecord{"index.json", tar.TypeReg, string(index)},
 		layerRecord{blobPath(h), tar.TypeReg, string(layer)})
-	img, refs, err := importArchive(t.Context(), t.TempDir(), foreignTar(t, records...), "", Options{})
+	img, refs, err := importArchive(t.Context(), t.TempDir(), foreignTar(t, records...), "", Options{Platform: "linux/arm64"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestImportOCITar(t *testing.T) {
 	}
 	layer[512] ^= 1
 	records[len(records)-1].value = string(layer)
-	if _, _, err := importArchive(t.Context(), t.TempDir(), foreignTar(t, records...), "", Options{}); err == nil || !strings.Contains(err.Error(), h.String()) {
+	if _, _, err := importArchive(t.Context(), t.TempDir(), foreignTar(t, records...), "", Options{Platform: "linux/arm64"}); err == nil || !strings.Contains(err.Error(), h.String()) {
 		t.Fatalf("corrupt layer: %v", err)
 	}
 }
@@ -220,7 +220,7 @@ func TestImportArchiveErrors(t *testing.T) {
 			layerRecord{"bad.json", tar.TypeReg, badCfg}, layerRecord{"bad.tar", tar.TypeReg, string(badLayer)},
 			layerRecord{"amd", tar.TypeReg, `{"os":"linux","architecture":"amd64"}`},
 			layerRecord{"arm", tar.TypeReg, cfg}, layerRecord{"other", tar.TypeReg, `{"os":"linux","architecture":"arm64","config":{"Cmd":["echo"]}}`})
-		if _, _, err := importArchive(t.Context(), t.TempDir(), file, "", Options{}); err == nil || !strings.Contains(err.Error(), tt.want) {
+		if _, _, err := importArchive(t.Context(), t.TempDir(), file, "", Options{Platform: "linux/arm64"}); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: %v", tt.manifest, err)
 		}
 	}

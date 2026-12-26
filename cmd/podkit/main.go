@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -70,6 +71,7 @@ func execute(action string, args []string) (int, error) {
 		fs.PrintDefaults()
 	}
 	var cfg podkit.Config
+	platformFlag(fs, &cfg.Platform)
 	var cmd podkit.Command
 	var opts oci.Options
 	var launch launchConfig
@@ -84,7 +86,7 @@ func execute(action string, args []string) (int, error) {
 		fs.BoolVar(&launch.Interpret, "interpreter", false, "execute through the reference interpreter")
 		fs.StringVar(&cfg.DataFile, "data", "", "persistent filesystem file")
 		fs.StringVar(&cfg.DataDir, "data-dir", "", "persistent filesystem directory")
-		fs.StringVar(&launch.Hostname, "hostname", "", "set the guest hostname")
+		fs.StringVar(&launch.Hostname, "hostname", "", "set the guest hostname and register it on the local network")
 		fs.StringVar(&launch.User, "user", "", "guest user or UID, optionally followed by :GROUP")
 		fs.StringVar(&launch.Dir, "dir", "", "guest working directory")
 		defaultNetwork := "direct"
@@ -92,6 +94,14 @@ func execute(action string, args []string) (int, error) {
 			defaultNetwork = local.DefaultName
 		}
 		fs.StringVar(&launch.Network, "network", defaultNetwork, "local network name, direct, off, socks5://… or wss://…")
+		fs.Func("ip", "use a specific IPv4 address on the local network", func(s string) error {
+			ip, err := netip.ParseAddr(s)
+			if err != nil || !ip.Is4() {
+				return errors.New("expected an IPv4 address")
+			}
+			launch.IPAddress = ip
+			return nil
+		})
 	}
 	if imageMode {
 		fs.BoolVar(&detached, "d", false, "run in the background")
@@ -117,7 +127,7 @@ func execute(action string, args []string) (int, error) {
 		fs.Func("e", "set KEY=VALUE (repeatable)", envFlag(launch.Env))
 	case "":
 		fs.StringVar(&savedImage, "image", "", "open an image created by podkit save")
-		fs.StringVar(&root, "rootfs", "", "AArch64 root archive (tar or tar.gz)")
+		fs.StringVar(&root, "rootfs", "", "Linux root archive (tar or tar.gz)")
 		fs.StringVar(&restore, "restore", "", "open a machine snapshot")
 		fs.StringVar(&attach, "attach", "", "resume a terminal session")
 	}
@@ -161,6 +171,10 @@ func execute(action string, args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
+		if err := checkContainerPlatform(info, cfg.Platform); err != nil {
+			return 1, err
+		}
+		cfg.Platform = info.Platform
 		launch, err = readLaunch(info.Dir)
 		if err != nil {
 			return 1, err
@@ -247,6 +261,9 @@ func execute(action string, args []string) (int, error) {
 	if !localNetwork && len(launch.NetworkAliases) != 0 {
 		return 2, errors.New("--network-alias requires a local network")
 	}
+	if !localNetwork && launch.IPAddress.IsValid() {
+		return 2, errors.New("--ip requires a local network")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	watchParent(ctx, cancel)
@@ -286,11 +303,12 @@ func execute(action string, args []string) (int, error) {
 	}
 	var endpoint *local.Endpoint
 	if localNetwork {
-		endpoint, err = local.Join(home, launch.Network, opts.Name, launch.NetworkAliases...)
+		endpoint, err = local.JoinContainer(home, launch.Network, opts.Name, launch.IPAddress, launch.dnsAliases(opts.Name)...)
 		if err != nil {
 			return 1, err
 		}
 		defer endpoint.Close()
+		launch.IPAddress = endpoint.Address()
 		cfg.Network = &network.Config{Tunnel: endpoint}
 	}
 	if imageMode {
@@ -322,8 +340,8 @@ func execute(action string, args []string) (int, error) {
 		cmd.Path = "/bin/sh"
 	}
 	var published networkInfo
-	if endpoint != nil {
-		published.IPAddress = endpoint.Address().String()
+	if cfg.Network != nil {
+		published.IPAddress = cfg.Network.GuestAddress().String()
 	}
 	for _, mapping := range ports {
 		port, err := vm.Publish(mapping.network, mapping.host, mapping.guest)
@@ -458,7 +476,7 @@ func openRoot(ctx context.Context, cfg podkit.Config, root, savedImage, restore 
 	if savedImage == "" {
 		cfg.RootFS = f
 	} else {
-		img, err := oci.Read(f)
+		img, err := oci.ReadPlatform(f, cfg.Platform)
 		if err != nil {
 			return nil, err
 		}

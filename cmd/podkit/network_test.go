@@ -3,11 +3,31 @@ package main
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/ClarkQAQ/podkit/network/local"
 	"github.com/ClarkQAQ/podkit/storage"
 )
+
+func TestHostnameAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, host string
+		want       []string
+	}{
+		{"web", "", []string{"api"}},
+		{"web", "WEB", []string{"api"}},
+		{"web", "API", []string{"api"}},
+		{"api", "API", nil},
+		{"", "origin", []string{"api", "origin"}},
+		{"web", "origin.lan.", []string{"api", "origin.lan"}},
+	} {
+		cfg := launchConfig{Hostname: tc.host, NetworkAliases: []string{"api"}}
+		if got := cfg.dnsAliases(tc.name); !slices.Equal(got, tc.want) {
+			t.Errorf("name %q hostname %q: aliases %q, want %q", tc.name, tc.host, got, tc.want)
+		}
+	}
+}
 
 func TestNetworkCommands(t *testing.T) {
 	cwd := t.TempDir()

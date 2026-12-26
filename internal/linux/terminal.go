@@ -15,6 +15,37 @@ type terminal struct {
 	Foreground int
 }
 
+func (t *task) signalForeground(term *terminal, sig int) {
+	for _, p := range t.tasks {
+		if p.ID == p.Group && p.pgid() == term.Foreground && !p.Exited {
+			p.signalTarget(sig).signal(sig)
+		}
+	}
+}
+
+func (t *task) vhangup() int64 {
+	term := t.Terminal
+	if term == nil {
+		return 0
+	}
+	t.signalForeground(term, 1)
+	t.signalForeground(term, 18)
+	for _, p := range t.tasks {
+		for _, f := range p.fds {
+			if !f.master && (f.pt == term || f.pt == nil && f.tty && p.Terminal == term) {
+				f.hungup = true
+			}
+		}
+		if p.Terminal == term {
+			p.Terminal = nil
+			p.Cmd.PTY = false
+		}
+	}
+	term.Line = nil
+	term.Foreground = 0
+	return 0
+}
+
 func newTerminal(id int, c Command) *terminal {
 	t := &terminal{ID: id, Foreground: id, Cols: c.Cols, Rows: c.Rows}
 	le.PutUint32(t.Attr[:], 0x500)
@@ -47,9 +78,7 @@ func (t *task) resize(cols, rows uint16) {
 	}
 	if term := t.Terminal; term != nil {
 		term.Rows, term.Cols = t.Cmd.Rows, t.Cmd.Cols
-		if fg := t.tasks[term.Foreground]; fg != nil {
-			fg.signal(28)
-		}
+		t.signalForeground(term, 28)
 	}
 }
 func (t *task) connectTerminal() {
@@ -61,7 +90,7 @@ func (t *task) connectTerminal() {
 	in.onInput = func(b []byte) (int, error) {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if t.Exited {
+		if t.Exited || t.Terminal == nil {
 			return 0, io.ErrClosedPipe
 		}
 		return t.input(t.Terminal, in, p.Stdout.(*stream), b)
@@ -77,14 +106,14 @@ func (t *task) input(term *terminal, in, echoStream *stream, b []byte) (int, err
 		if v == 13 && le.Uint32(a[:])&256 != 0 {
 			v = 10
 		}
-		if local&1 != 0 && (v == a[17] || v == a[18]) {
+		if local&1 != 0 && v != 0 && (v == a[17] || v == a[18] || v == a[27]) {
 			sig := 2
 			if v == a[18] {
 				sig = 3
+			} else if v == a[27] {
+				sig = 20
 			}
-			if fg := t.tasks[term.Foreground]; fg != nil {
-				fg.signal(sig)
-			}
+			t.signalForeground(term, sig)
 			term.Line = nil
 			continue
 		}
@@ -174,7 +203,7 @@ func (t *task) openPTY(name string, flags int) int64 {
 		for t.ptys[i] != nil {
 			i++
 		}
-		if err := t.FS.Mknod("/dev/pts/"+strconv.Itoa(i), 0020620); err != nil {
+		if err := t.fs().Mknod("/dev/pts/"+strconv.Itoa(i), 0020620); err != nil {
 			return errno(err)
 		}
 		f.master = true
@@ -191,7 +220,7 @@ func (t *task) openPTY(name string, flags int) int64 {
 		if flags&256 == 0 && t.Terminal == nil {
 			t.Terminal = f.pt
 			t.Cmd.PTY = true
-			f.pt.Foreground = t.Group
+			f.pt.Foreground = t.pgid()
 		}
 	}
 	return t.addfd(f, 0, flags&0x80000 != 0)

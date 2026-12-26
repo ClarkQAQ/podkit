@@ -57,9 +57,14 @@ func (d *echoDevice) Transfer(_ context.Context, t *usb.Transfer) (int, error) {
 	return 0, usb.StatusError(-32)
 }
 func TestAlpineUSB(t *testing.T) {
+	for _, arch := range []string{"arm64", "amd64"} {
+		t.Run(arch, func(t *testing.T) { testAlpineUSB(t, arch) })
+	}
+}
+func testAlpineUSB(t *testing.T, arch string) {
 	dir := t.TempDir()
 	build := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-ldflags=-s -w", "-o", filepath.Join(dir, "loop"), "testdata/loop.go")
-	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0")
+	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
 	if b, e := build.CombinedOutput(); e != nil {
 		t.Fatalf("build guest fixture: %v: %s", e, b)
 	}
@@ -70,10 +75,10 @@ func TestAlpineUSB(t *testing.T) {
 	if e = c.Attach(0, &echoDevice{}); e != nil {
 		t.Fatal(e)
 	}
-	root := testguest.Open(t)
+	root := testguest.RootFSFor(t, arch)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	vm, e := podkit.Open(ctx, podkit.Config{RootFS: root, MemoryMiB: 160, Devices: []podkit.Device{c}, Mounts: []podkit.Mount{{HostPath: dir, GuestPath: "/fixture", ReadOnly: true}}})
+	vm, e := podkit.Open(ctx, podkit.Config{Platform: "linux/" + arch, RootFS: root, MemoryMiB: 160, Devices: []podkit.Device{c}, Mounts: []podkit.Mount{{HostPath: dir, GuestPath: "/fixture", ReadOnly: true}}})
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -1,8 +1,21 @@
 # Go SDK
 
-PodKit runs Linux arm64 programs inside your Go process. Each `*podkit.VM` owns a guest filesystem, process table and network stack. You can run several commands in one VM or open multiple VMs from the same image.
+PodKit runs Linux arm64 and amd64 programs inside your Go process. Each `*podkit.VM` owns a guest filesystem, process table and network stack. You can run several commands in one VM or open multiple VMs from the same image.
 
 The [examples](../examples/README.md) include instructions for using a local checkout from a separate Go module.
+
+## Choose the guest architecture
+
+Use `oci.Options{Platform: podkit.LinuxAMD64}` or
+`podkit.Config{Platform: podkit.LinuxARM64}`. If both fields are set they must
+agree. Use `podkit.HostPlatform()` to inspect the host default and
+`vm.Platform()` for a running VM. A raw root filesystem must contain
+executables for the selected platform. Named containers, persistent layers
+and snapshots retain their architecture. To change it, open a new VM with
+a matching filesystem. A process can run both platforms concurrently.
+
+For a new VM, `Config.CPUs` defaults to `runtime.GOMAXPROCS(0)`. Set it to
+one for single-CPU execution. Restoring a snapshot uses its saved CPU count.
 
 ## Run a command
 
@@ -51,7 +64,7 @@ With `oci.Open`, leave `Config.Image`, `RootFS` and `Restore` unset. For more co
 | Source | How to open it |
 | --- | --- |
 | [Reusable OCI image](../examples/oci/main.go) | Call `oci.Pull` once and pass the image as `Config.Image` to each VM. Use `vm.Entrypoint()` for the default command or pass replacement arguments. |
-| [Saved image](../examples/archive/main.go) | Pass the result of `oci.Read(r)` as `Config.Image`. This reads a PodKit archive directly without touching the registry or cache. |
+| [Saved image](../examples/archive/main.go) | Pass the result of `oci.Read(r)` as `Config.Image`. This reads a PodKit archive directly without touching the registry or cache. Use `oci.ReadPlatform(r, platform)` to require a specific architecture. |
 | Root filesystem | Set `Config.RootFS` to an `io.Reader` containing a tar or tar.gz archive. Supply an explicit `podkit.Command`. |
 | [Snapshot](../examples/snapshot/main.go) | Set `Config.Restore` to the result of `snapshot.Decode(data)`. Use an explicit command or reattach to a saved session. |
 
@@ -63,7 +76,7 @@ The caller owns the image and any input files. Close a reusable image after the 
 
 - Export an image by reference with `oci.Save(ctx, ref, w, opts)` or write an open image with `img.WriteTo(w)`. The archive contains the merged base filesystem and image configuration. Container writes stay local.
 - Call `oci.Load(ctx, r, opts)` to keep archived tags or `oci.Import(ctx, r, tag, opts)` to assign a new tag. Both return an image to close.
-- Inspect and manage cached images with `oci.ListImages`, `oci.InspectImage` and `oci.RemoveImage`.
+- Inspect and manage cached images with `oci.ListImages`, `oci.InspectImage` and `oci.RemoveImage`. When a tag has multiple architectures, use `oci.InspectImagePlatform(home, tag, platform)` or `oci.RemoveImagePlatform(home, tag, platform)` to select one variant.
 
 ## Keep files between runs
 
@@ -136,6 +149,8 @@ For direct outbound access, set `Config.Network` to `&network.Config{Mode: netwo
 
 ## Save and restore a VM
 
-`vm.Snapshot(ctx)` captures guest tasks at an instruction boundary, including memory, shared pages, file descriptors, pending waits and the filesystem. Call `image.Encode(w)` to write the snapshot. Active Go handlers, open device handles and sockets prevent capture. A failed snapshot leaves the VM running.
+`vm.Snapshot(ctx)` captures guest tasks at an instruction boundary, including memory, shared pages, file descriptors, pending waits and the filesystem. Call `image.Encode(w)` to write the snapshot. Active Go handlers, open device handles, sockets, secret memory and userfaultfd descriptors or mappings prevent capture. A failed snapshot leaves the VM running.
 
-To restore, decode the saved bytes with [snapshot.Decode](../storage/snapshot) and pass the result to `podkit.Open` through `Config.Restore`. Supply the host mounts, matching devices and disks, and Go handlers again. The VM can rebuild its JIT cache. See the [snapshot example](../examples/snapshot/main.go) for the full round trip.
+To restore, decode the saved bytes with [snapshot.Decode](../storage/snapshot) and pass the result to `podkit.Open` through `Config.Restore`. Leave `Platform`, `CPUs` and `MemoryMiB` unset or match the saved values. You can switch between JIT and interpreter execution.
+
+Supply the host mounts and Go handlers again. Provide matching devices and disks in their original order. Each attached disk must implement [`disk.SnapshotDevice`](../storage/disk/snapshot.go) and retain its saved state. See the [snapshot example](../examples/snapshot/main.go) for the full round trip.

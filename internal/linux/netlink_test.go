@@ -2,10 +2,15 @@ package linux
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"maps"
 	"net/netip"
 	"testing"
+	"time"
 
+	"github.com/ClarkQAQ/podkit/internal/testguest"
+	"github.com/ClarkQAQ/podkit/internal/vfs"
 	"github.com/ClarkQAQ/podkit/network"
 )
 
@@ -148,4 +153,77 @@ func TestInterfaceTxQueueLen(t *testing.T) {
 	p.Write(0x1000, []byte("missing\x00"))
 	checkCall(t, p, -19, 29, fd, 0x8942, 0x1000)
 	checkCall(t, p, -14, 29, fd, 0x8942, 0x9000)
+}
+
+func TestInterfaceQueries(t *testing.T) {
+	p := socketTask(t, &network.Config{Mode: network.Direct})
+	unix := socketOp(t, p, 198, afUnix, sockDgram)
+	inet := socketOp(t, p, 198, afInet, sockDgram)
+	p.Write(0x1000, []byte("eth0\x00"))
+	checkCall(t, p, 0, 29, unix, 0x8933, 0x1000)
+	if p.Uint64(0x1010) != 2 {
+		t.Fatal("SIOCGIFINDEX on AF_UNIX")
+	}
+	p.Put64(0x1000, 0)
+	checkCall(t, p, 0, 29, unix, 0x8910, 0x1000)
+	if name, _ := p.String(0x1000); name != "eth0" {
+		t.Fatal(name)
+	}
+	for op, want := range map[uint64]uint64{
+		0x8913: 0x1043, 0x8915: 0x0f02000a00000002, 0x8917: 0x0f02000a00000002,
+		0x8919: 2, 0x891b: 0xffffffff00000002, 0x8921: 1500, 0x8927: 0x5634120054520001,
+	} {
+		checkCall(t, p, 0, 29, inet, op, 0x1000)
+		if got := p.Uint64(0x1010); got != want {
+			t.Fatalf("ioctl %#x: got %#x, want %#x", op, got, want)
+		}
+	}
+	p.words(0x1000, 0, 0)
+	checkCall(t, p, 0, 29, inet, 0x8912, 0x1000)
+	if p.Uint64(0x1000) != 80 {
+		t.Fatal("SIOCGIFCONF size")
+	}
+	p.words(0x1000, 79, 0x1100)
+	checkCall(t, p, 0, 29, inet, 0x8912, 0x1000)
+	if p.Uint64(0x1000) != 40 || p.Uint64(0x1110) != 0x0100007f00000002 {
+		t.Fatal("partial SIOCGIFCONF record")
+	}
+	p.Put32(0x1000, 80)
+	checkCall(t, p, 0, 29, inet, 0x8912, 0x1000)
+	if p.Uint64(0x1000) != 80 || p.Uint64(0x1138) != 0x0f02000a00000002 {
+		t.Fatal("missing eth0 record")
+	}
+	p.words(0x1000, 40, 0x9000)
+	checkCall(t, p, -14, 29, inet, 0x8912, 0x1000)
+}
+
+func TestAlpineInterfaceQueries(t *testing.T) {
+	fs, err := vfs.Load(testguest.Open(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := New(t.Context(), fs, Options{Network: &network.Config{Mode: network.Direct}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const script = "ip -4 addr show dev eth0 && ifconfig eth0 && ifconfig && ip -4 route show && ip route get 10.0.2.1 && route -n"
+	p, err := k.Spawn(ctx, Command{Path: "sh", Args: []string{"-c", script}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Stdin.Close()
+	exit, err := p.Wait()
+	out, _ := io.ReadAll(p.Stdout)
+	stderr, _ := io.ReadAll(p.Stderr)
+	if err != nil || exit.ExitCode != 0 || bytes.Count(out, []byte("inet addr:10.0.2.15")) != 2 {
+		t.Fatalf("exit %+v err %v stdout %q stderr %q", exit, err, out, stderr)
+	}
+	for _, want := range []string{"10.0.2.15/32", "127.0.0.1", "default dev eth0", "10.0.2.1 dev eth0", "Kernel IP routing table"} {
+		if !bytes.Contains(out, []byte(want)) {
+			t.Fatalf("missing %q in %s", want, out)
+		}
+	}
 }

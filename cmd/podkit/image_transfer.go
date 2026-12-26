@@ -18,7 +18,8 @@ import (
 func transferImage(action string, args []string) (int, error) {
 	fs := flag.NewFlagSet("podkit "+action, flag.ContinueOnError)
 	dir := fs.String("home", "", "base directory for images and containers")
-	var pull, file string
+	var pull, file, platform string
+	platformFlag(fs, &platform)
 	if action == "pull" || action == "save" {
 		fs.StringVar(&pull, "pull", "missing", "missing, always or never")
 	}
@@ -43,7 +44,7 @@ func transferImage(action string, args []string) (int, error) {
 		}
 		return 2, err
 	}
-	opts := oci.Options{Home: storage.Home(*dir), Pull: oci.PullPolicy(pull)}
+	opts := oci.Options{Home: storage.Home(*dir), Platform: platform, Pull: oci.PullPolicy(pull)}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	var img *oci.Image

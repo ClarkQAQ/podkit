@@ -15,16 +15,18 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
-// Image is a reusable, read-only linux/arm64 image. Close releases any
+// Image is a reusable, read-only Linux image. Close releases any
 // cache file held by Pull or Import. Read borrows its input instead.
 type Image struct {
-	digest string
-	refs   []string
-	config v1.Config
-	root   *io.SectionReader
-	file   *os.File
+	platform string
+	digest   string
+	refs     []string
+	config   v1.Config
+	root     *io.SectionReader
+	file     *os.File
 }
 
+func (i *Image) Platform() string                         { return i.platform }
 func (i *Image) Digest() string                           { return i.digest }
 func (i *Image) References() []string                     { return slices.Clone(i.refs) }
 func (i *Image) RootFS() io.Reader                        { return io.NewSectionReader(i.root, 0, i.root.Size()) }
@@ -48,7 +50,7 @@ func openImage(img *image, refs []string) (*Image, error) {
 		return nil, err
 	}
 	return &Image{
-		digest: img.digest, refs: refs, config: img.config,
+		digest: img.digest, platform: img.platform, refs: refs, config: img.config,
 		file: file, root: io.NewSectionReader(file, 0, st.Size()),
 	}, nil
 }

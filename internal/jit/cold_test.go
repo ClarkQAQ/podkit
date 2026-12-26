@@ -20,7 +20,7 @@ func TestColdInstructions(t *testing.T) {
 	}
 	e := newEngine(t)
 	s := memory.New(1)
-	e.cold = &codePage{visits: new([pageSize / 4]uint8)}
+	e.cold = &codePage{offsets: &emptyOffsets, visits: new([pageSize / 4]uint8)}
 	for _, base := range ops {
 		for i := range 256 {
 			op := base | rng.Uint32()&0x1f03ff
@@ -76,7 +76,7 @@ func TestColdCopyOnWrite(t *testing.T) {
 
 func TestColdMemory(t *testing.T) {
 	e := newEngine(t)
-	e.cold = &codePage{visits: new([pageSize / 4]uint8)}
+	e.cold = &codePage{offsets: &emptyOffsets, visits: new([pageSize / 4]uint8)}
 	got, want := memory.New(1), memory.New(1)
 	for _, m := range []*memory.Space{got, want} {
 		if !m.Map(0, 2*pageSize, memory.Read|memory.Write, false) || !m.Put64(0, 0) || !m.Put64(pageSize, 0) {

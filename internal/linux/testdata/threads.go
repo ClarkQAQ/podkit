@@ -1,9 +1,10 @@
-// Linux arm64 guest for TestGuestThreads.
+// Linux guest for TestGuestThreads.
 package main
 
 import (
 	"fmt"
 	"os"
+	"os/signal"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,17 @@ func futex(op, value uintptr) uintptr {
 func main() {
 	const waitPrivate, wakePrivate = 128, 129
 	pid := syscall.Getpid()
+	// Exercise the guest signal frame even when Go's preemption timer
+	// does not happen to fire during startup.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGUSR1)
+	if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
+		panic(err)
+	}
+	if <-signals != syscall.SIGUSR1 {
+		panic("unexpected signal")
+	}
+	signal.Stop(signals)
 	var ids [2]int
 	var ready, done sync.WaitGroup
 	var mu sync.Mutex

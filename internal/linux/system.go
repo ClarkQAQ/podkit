@@ -32,24 +32,35 @@ func (k *Kernel) taskCounts() (running, live int) {
 }
 
 func (t *task) processor() int {
-	cpu := (max(1, t.ID) - 1) % t.CPUs
-	if t.Affinity != nil {
-		for range t.CPUs {
-			if t.Affinity[cpu/8]&(1<<(cpu%8)) != 0 {
-				break
-			}
-			cpu = (cpu + 1) % t.CPUs
+	if t.CPUs == 1 {
+		return 0
+	}
+	cpu := t.Processor - 1
+	if cpu < 0 || cpu >= t.CPUs {
+		cpu = (max(1, t.ID) - 1) % t.CPUs
+	}
+	for range t.CPUs {
+		if t.allowedCPU(cpu) {
+			break
 		}
+		cpu = (cpu + 1) % t.CPUs
 	}
 	return cpu
 }
 
-// Guest execution is serialized. Charge each scheduled slice to one virtual
-// CPU, excluding the time the scheduler spends waiting for work.
+func (t *task) allowedCPU(cpu int) bool {
+	return t.Affinity == nil || cpu/8 < len(t.Affinity) && t.Affinity[cpu/8]&(1<<(cpu%8)) != 0
+}
+
+// Charge each slice to its virtual CPU, excluding scheduler waits.
 func (k *Kernel) accountCPU(t *task, begin, end time.Time) {
 	elapsed := end.Sub(begin)
 	t.CPUTime += elapsed
-	k.usage.Busy[t.processor()] += elapsed
+	cpu := t.Processor - 1
+	if cpu < 0 || cpu >= k.CPUs {
+		cpu = t.processor()
+	}
+	k.usage.Busy[cpu] += elapsed
 	if leader := k.tasks[t.Group]; t.Exited && leader != nil && leader != t {
 		leader.ExitedCPU += elapsed
 	}
@@ -81,6 +92,14 @@ func (t *task) netStatistic(name string) []byte {
 			return fmt.Appendf(nil, "%d\n", nic.Stats.Rx.Bytes.Value())
 		case "tx_bytes":
 			return fmt.Appendf(nil, "%d\n", nic.Stats.Tx.Bytes.Value())
+		case "rx_packets":
+			return fmt.Appendf(nil, "%d\n", nic.Stats.Rx.Packets.Value())
+		case "tx_packets":
+			return fmt.Appendf(nil, "%d\n", nic.Stats.Tx.Packets.Value())
+		case "rx_dropped":
+			return fmt.Appendf(nil, "%d\n", nic.Stats.DisabledRx.Packets.Value())
+		case "tx_dropped":
+			return fmt.Appendf(nil, "%d\n", nic.Stats.TxPacketsDroppedNoBufferSpace.Value())
 		}
 	}
 	return nil

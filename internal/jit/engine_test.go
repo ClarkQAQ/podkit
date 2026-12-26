@@ -81,6 +81,54 @@ func TestInterpreterFallback(t *testing.T) {
 	}
 }
 
+func TestNativePrefixFallback(t *testing.T) {
+	e := newEngine(t)
+	for _, op := range []uint32{0xd4000001, 0xf9400020} { // SVC or cross-page LDR
+		m := &testMemory{code: []uint32{0x91000400, op}}
+		var c arm64.CPU
+		c.X[1] = pageSize - 4
+		e.Invalidate()
+		if n, fallback := e.RunUntilFallback(&c, m, 10); n != 1 || !fallback || c.PC != 4 || c.X[0] != 1 {
+			t.Fatalf("%08x: instructions=%d fallback=%v pc=%x x0=%d", op, n, fallback, c.PC, c.X[0])
+		}
+		c.PC = 0
+		if n, fallback := e.RunUntilFallback(&c, m, 1); n != 1 || fallback || c.PC != 4 || c.X[0] != 2 {
+			t.Fatalf("%08x: crossed budget after %d instructions, fallback=%v", op, n, fallback)
+		}
+	}
+}
+
+func TestLoadHintAcrossAddressSpaces(t *testing.T) {
+	const load, store, data = pageSize, pageSize + 8, 2 * pageSize
+	e := newEngine(t)
+	e.table.blocks = 1 << 20
+	for i := range 2 {
+		s := mappedProgram(t, 0xf9400022) // LDR X2,[X1]
+		defer s.Release()
+		if !s.Put32(store, 0xf9000022) || !s.Put32(store+4, 0xd4000001) ||
+			!s.Map(data, pageSize, memory.Read|memory.Write, false) || !s.Put64(data, 11) {
+			t.Fatal("map STR X2,[X1] and data")
+		}
+		child := s.Fork()
+		defer child.Release()
+		// Each new image reaches the same version on its first COW write.
+		// Clear the previous version together with its cached pointers.
+		e.Invalidate()
+		if i == 0 {
+			e.resolvePage(load, s).visits = new([pageSize / 4]uint8)
+		}
+		for _, op := range []struct{ pc, initial, want uint64 }{
+			{load, 0, 11}, {store, 77, 77}, {load, 0, 77},
+		} {
+			c := arm64.CPU{PC: op.pc}
+			c.X[1], c.X[2] = data, op.initial
+			if n := e.Run(&c, s); n != 1 || c.X[2] != op.want || child.Uint64(data) != 11 {
+				t.Fatalf("space=%d version=%d pc=%x n=%d x2=%d child=%d", i, s.Version, op.pc, n, c.X[2], child.Uint64(data))
+			}
+		}
+	}
+}
+
 func TestMemory(t *testing.T) {
 	e := newEngine(t)
 	m := &testMemory{code: []uint32{0xf9400020, 0x91000400, 0xf9000420}}

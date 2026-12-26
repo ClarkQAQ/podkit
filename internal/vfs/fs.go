@@ -17,6 +17,7 @@ import (
 // Linux AArch64 values are independent of the host ABI.
 const (
 	Regular   = 0100000
+	FIFO      = 0010000
 	Directory = 0040000
 	Symlink   = 0120000
 	TypeMask  = 0170000
@@ -32,6 +33,7 @@ const (
 
 // Timestamps use nanoseconds since the Unix epoch.
 type Info struct {
+	Whiteout                  bool
 	Ino                       uint64
 	Mode, UID, GID, Nlink     uint32
 	Size, Atime, Mtime, Ctime int64
@@ -43,13 +45,23 @@ type Entry struct {
 }
 
 type inode struct {
+	attrs FileAttrs
 	Info
+	xattrs   map[string][]byte
 	data     []byte // unmodified archive bytes or a symlink's target
 	pages    map[int64][]byte
 	original bool
 }
 
 type FS struct {
+	*volume
+	namespace uint64
+	guests    []*GuestMount
+}
+
+type volume struct {
+	views   map[uint64]*FS
+	mountID uint64
 	mu      sync.Mutex
 	files   map[string]*inode
 	mounts  map[string]*mount
@@ -62,6 +74,8 @@ type FS struct {
 }
 
 type Node struct {
+	guest  *GuestMount
+	alias  string
 	fs     *FS
 	name   string
 	inode  *inode
@@ -72,7 +86,8 @@ type Node struct {
 }
 
 func New() *FS {
-	f := &FS{files: make(map[string]*inode), mounts: make(map[string]*mount), opened: make(map[*Node]bool)}
+	f := &FS{volume: &volume{files: make(map[string]*inode), mounts: make(map[string]*mount), opened: make(map[*Node]bool)}}
+	f.views = map[uint64]*FS{0: f}
 	f.insert("/", Directory|0755, nil)
 	return f
 }
@@ -105,7 +120,7 @@ func (f *FS) parentChanged(name string, file *inode, delta int) {
 func (n *Node) Path() string {
 	n.fs.mu.Lock()
 	defer n.fs.mu.Unlock()
-	return n.name
+	return n.guestPath()
 }
 
 func (n *Node) Stat() Info {
@@ -127,6 +142,11 @@ func (n *Node) IsDir() bool { return n.Stat().Mode&TypeMask == Directory }
 
 func (f *FS) node(name string) (*Node, error) {
 	n := &Node{fs: f, name: name, flags: 2}
+	if m := f.guestAt(name); m != nil {
+		n.guest, n.alias = m, name
+		name = m.backing(name)
+		n.name = name
+	}
 	n.host = f.mountAt(name)
 	if n.host != nil {
 		info, err := n.host.root.Lstat(n.relative())
@@ -152,8 +172,48 @@ func (f *FS) resolve(name string, follow bool) (*Node, error) {
 	if name[0] != '/' {
 		return nil, syscall.EINVAL
 	}
-	dir := "/"
-	todo := name[1:]
+	return f.walk("/", "/", name[1:], follow, 0)
+}
+
+const (
+	NoXDev     = 1
+	NoSymlinks = 4
+	Beneath    = 8
+	InRoot     = 16
+	Cached     = 32
+)
+
+// ResolveAt walks from an already resolved directory. Keep the last
+// component on ENOENT so that O_CREAT can use the resolved parent.
+func (f *FS) ResolveAt(root, dir, name string, follow bool, flags uint64) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if name == "" {
+		return "", syscall.ENOENT
+	}
+	if flags&(Beneath|InRoot) != 0 {
+		root = dir
+	}
+	if path.IsAbs(name) {
+		if flags&Beneath != 0 {
+			return "", syscall.EXDEV
+		}
+		dir = root
+	}
+	n, err := f.walk(root, dir, name, follow, flags)
+	if n == nil {
+		return "", err
+	}
+	return n.guestPath(), err
+}
+
+func (f *FS) walk(root, dir, todo string, follow bool, flags uint64) (*Node, error) {
+	var start *mount
+	var guest *GuestMount
+	if flags&NoXDev != 0 {
+		guest = f.guestAt(dir)
+		start = f.mountAt(guest.backing(dir))
+	}
 	links := 0
 	for todo != "" {
 		part, rest, more := strings.Cut(todo, "/")
@@ -162,13 +222,29 @@ func (f *FS) resolve(name string, follow bool) (*Node, error) {
 		case "", ".":
 			continue
 		case "..":
+			if dir == root {
+				if flags&Beneath != 0 {
+					return nil, syscall.EXDEV
+				}
+				continue
+			}
 			dir = path.Dir(dir)
+			if flags&NoXDev != 0 && (f.guestAt(dir) != guest || f.mountAt(guest.backing(dir)) != start) {
+				return nil, syscall.EXDEV
+			}
 			continue
 		}
 		if len(part) > 255 {
 			return nil, syscall.ENAMETOOLONG
 		}
-		next, err := f.node(path.Join(dir, part))
+		name := path.Join(dir, part)
+		if flags&Cached != 0 && f.mountAt(f.guestAt(name).backing(name)) != nil {
+			return nil, syscall.EAGAIN
+		}
+		next, err := f.node(name)
+		if flags&NoXDev != 0 && next != nil && (next.host != start || next.guest != guest) {
+			return nil, syscall.EXDEV
+		}
 		if err != nil {
 			if !more && errors.Is(err, os.ErrNotExist) {
 				return next, err
@@ -178,7 +254,7 @@ func (f *FS) resolve(name string, follow bool) (*Node, error) {
 		typ := next.inode.Mode & TypeMask
 		if typ == Symlink && (more || follow) {
 			links++
-			if links > 40 {
+			if links > 40 || flags&NoSymlinks != 0 {
 				return nil, syscall.ELOOP
 			}
 			target, err := next.target()
@@ -189,7 +265,13 @@ func (f *FS) resolve(name string, follow bool) (*Node, error) {
 				return nil, syscall.ENOENT
 			}
 			if path.IsAbs(target) {
-				dir = "/"
+				if flags&Beneath != 0 {
+					return nil, syscall.EXDEV
+				}
+				dir = root
+				if flags&NoXDev != 0 && (f.guestAt(dir) != guest || f.mountAt(guest.backing(dir)) != start) {
+					return nil, syscall.EXDEV
+				}
 			}
 			todo = target
 			if more {
@@ -203,7 +285,7 @@ func (f *FS) resolve(name string, follow bool) (*Node, error) {
 		if typ != Directory {
 			return nil, syscall.ENOTDIR
 		}
-		dir = next.name
+		dir = next.guestPath()
 	}
 	return f.node(dir)
 }
@@ -239,6 +321,9 @@ func (f *FS) open(name string, flags int, mode uint32) (*Node, error) {
 			return nil, syscall.EEXIST
 		}
 		typ := n.inode.Mode & TypeMask
+		if n.inode.Whiteout && flags&oPath == 0 {
+			return nil, syscall.ENXIO
+		}
 		if typ == Symlink && flags&oPath == 0 {
 			return nil, syscall.ELOOP
 		}
@@ -250,6 +335,11 @@ func (f *FS) open(name string, flags int, mode uint32) (*Node, error) {
 		}
 	}
 	n.flags = flags
+	if n.guest != nil && (n.inode == nil || flags&(3|oTrunc) != 0) {
+		if err = n.writable(); err != nil {
+			return nil, err
+		}
+	}
 	if n.host != nil {
 		if err = n.openHost(mode); err != nil {
 			return nil, err
@@ -296,7 +386,7 @@ func (n *Node) writable() error {
 	if n.closed {
 		return syscall.EBADF
 	}
-	if n.host != nil && n.host.readonly {
+	if n.host != nil && n.host.readonly || n.guest != nil && n.guest.Flags&1 != 0 {
 		return syscall.EROFS
 	}
 	return nil
@@ -410,7 +500,7 @@ func (f *FS) Link(old, name string) error {
 	if err != nil {
 		return err
 	}
-	if a.host != b.host {
+	if a.host != b.host || a.guest != b.guest {
 		return syscall.EXDEV
 	}
 	if a.host != nil {
@@ -454,6 +544,11 @@ func (f *FS) busy(name string) bool {
 			return true
 		}
 	}
+	for _, m := range f.guests {
+		if below(m.Target, name) || below(m.Backing, name) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -485,7 +580,7 @@ func (f *FS) Remove(name string, dir bool) error {
 	if err != nil {
 		return err
 	}
-	if f.busy(n.name) {
+	if f.busy(n.name) || n.alias != "" && f.busy(n.alias) {
 		return syscall.EBUSY
 	}
 	if err = n.writable(); err != nil {
@@ -508,7 +603,22 @@ func (f *FS) Remove(name string, dir bool) error {
 	return nil
 }
 
+const (
+	RenameNoReplace = 1
+	RenameExchange  = 2
+	RenameWhiteout  = 4
+)
+
 func (f *FS) Rename(old, name string) error {
+	return f.RenameAt2(old, name, 0)
+}
+
+func (f *FS) RenameAt2(old, name string, flags uint32) error {
+	exchange := flags&RenameExchange != 0
+	whiteout := flags&RenameWhiteout != 0
+	if flags&^(RenameNoReplace|RenameExchange|RenameWhiteout) != 0 || exchange && flags != RenameExchange {
+		return syscall.EINVAL
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	a, err := f.mutationTarget(old)
@@ -516,16 +626,19 @@ func (f *FS) Rename(old, name string) error {
 		return err
 	}
 	b, err := f.mutationTarget(name)
-	if err != nil && (b == nil || !errors.Is(err, os.ErrNotExist)) {
+	if err != nil && (exchange || b == nil || !errors.Is(err, os.ErrNotExist)) {
 		return err
 	}
-	if strings.HasSuffix(name, "/") && a.inode.Mode&TypeMask != Directory {
+	if flags&RenameNoReplace != 0 && b.inode != nil {
+		return syscall.EEXIST
+	}
+	if !exchange && strings.HasSuffix(name, "/") && a.inode.Mode&TypeMask != Directory {
 		return syscall.ENOTDIR
 	}
-	if a.host != b.host {
+	if a.host != b.host || a.guest != b.guest {
 		return syscall.EXDEV
 	}
-	if f.busy(a.name) || f.busy(b.name) {
+	if f.busy(a.name) || f.busy(b.name) || a.alias != "" && (f.busy(a.alias) || f.busy(b.alias)) {
 		return syscall.EBUSY
 	}
 	if err = a.writable(); err != nil {
@@ -534,15 +647,22 @@ func (f *FS) Rename(old, name string) error {
 	if a.inode == b.inode {
 		return nil
 	}
-	if strings.HasPrefix(b.name, a.name+"/") {
+	if strings.HasPrefix(b.name, a.name+"/") || exchange && strings.HasPrefix(a.name, b.name+"/") {
 		return syscall.EINVAL
 	}
 	if a.host != nil {
+		if exchange || whiteout {
+			return syscall.EOPNOTSUPP
+		}
 		if err = a.host.root.Rename(a.relative(), b.relative()); err != nil {
 			return err
 		}
 	} else {
-		if b.inode != nil {
+		if exchange {
+			f.parentChanged(b.name, b.inode, -1)
+			f.parentChanged(a.name, b.inode, 1)
+			b.inode.Ctime = time.Now().UnixNano()
+		} else if b.inode != nil {
 			if b.inode.Mode&TypeMask == Directory {
 				if a.inode.Mode&TypeMask != Directory {
 					return syscall.EISDIR
@@ -557,18 +677,46 @@ func (f *FS) Rename(old, name string) error {
 		}
 		f.parentChanged(a.name, a.inode, -1)
 		f.parentChanged(b.name, a.inode, 1)
+		// Detach both trees before reinserting either one on exchange.
+		var other map[string]*inode
+		if exchange {
+			other = make(map[string]*inode)
+			for p, n := range f.files {
+				if below(p, b.name) {
+					other[a.name+p[len(b.name):]] = n
+					delete(f.files, p)
+				}
+			}
+		}
 		for p, n := range f.files {
-			if p == a.name || strings.HasPrefix(p, a.name+"/") {
+			if below(p, a.name) {
 				f.files[b.name+p[len(a.name):]] = n
 				delete(f.files, p)
 			}
+		}
+		for p, n := range other {
+			f.files[p] = n
+		}
+		if whiteout {
+			f.insert(a.name, 0020000, nil).Whiteout = true
 		}
 		a.inode.Ctime = time.Now().UnixNano()
 		f.dirty = true
 	}
 	for n := range f.opened {
-		if n.name == a.name || strings.HasPrefix(n.name, a.name+"/") {
+		switch {
+		case below(n.name, a.name):
 			n.name = b.name + n.name[len(a.name):]
+		case exchange && below(n.name, b.name):
+			n.name = a.name + n.name[len(b.name):]
+		default:
+			continue
+		}
+		if n.guest != nil {
+			n.alias = ""
+			if below(n.name, n.guest.Backing) {
+				n.alias = path.Join(n.guest.Target, strings.TrimPrefix(n.name, n.guest.Backing))
+			}
 		}
 	}
 	return nil
@@ -592,10 +740,11 @@ func (n *Node) ReadDir() ([]Entry, error) {
 	}
 	var out []Entry
 	for p, v := range f.files {
-		if p != "/" && path.Dir(p) == n.name {
+		if p != "/" && path.Dir(p) == n.name && !(n.name == "/" && strings.HasPrefix(p, tempRoot)) {
 			i := v.Info
-			if f.mounts[p] != nil {
-				m, err := f.node(p)
+			child := path.Join(n.guestPath(), path.Base(p))
+			if f.mounts[p] != nil || f.guestAt(child) != n.guest {
+				m, err := f.node(child)
 				if err != nil {
 					return nil, err
 				}
@@ -610,11 +759,19 @@ func (n *Node) ReadDir() ([]Entry, error) {
 
 // Mknod registers a device node in the in-memory namespace.
 func (f *FS) Mknod(name string, mode uint32) error {
+	return f.mknod(name, mode, false)
+}
+
+func (f *FS) CreateNode(name string, mode uint32) error {
+	return f.mknod(name, mode, true)
+}
+
+func (f *FS) mknod(name string, mode uint32, exclusive bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n, err := f.resolve(name, false)
 	if err == nil {
-		if n.inode.Mode&TypeMask == mode&TypeMask {
+		if !exclusive && n.inode.Mode&TypeMask == mode&TypeMask {
 			return nil
 		}
 		return syscall.EEXIST
@@ -625,7 +782,11 @@ func (f *FS) Mknod(name string, mode uint32) error {
 	if n.host != nil {
 		return syscall.EXDEV
 	}
-	f.insert(n.name, mode, nil)
+	if err := n.writable(); err != nil {
+		return err
+	}
+	inode := f.insert(n.name, mode, nil)
+	inode.Whiteout = exclusive && mode&TypeMask == 0020000
 	return nil
 }
 
@@ -640,7 +801,7 @@ func (f *FS) Executable(name string) ([]byte, uint64, error) {
 		return nil, 0, err
 	}
 	i := n.inode
-	if i.Mode&TypeMask != Regular || i.Mode&0111 == 0 {
+	if i.Mode&TypeMask != Regular || i.Mode&0111 == 0 || n.guest != nil && n.guest.Flags&8 != 0 {
 		f.mu.Unlock()
 		return nil, 0, syscall.EACCES
 	}

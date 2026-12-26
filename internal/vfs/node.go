@@ -220,6 +220,9 @@ func (n *Node) WriteAt(b []byte, off int64) (int, error) {
 	if end < off {
 		return 0, syscall.EFBIG
 	}
+	if !n.available(end) {
+		return 0, syscall.ENOSPC
+	}
 	n.resize(max(n.inode.Size, end))
 	count := len(b)
 	for len(b) > 0 {
@@ -249,6 +252,9 @@ func (n *Node) Truncate(size int64) error {
 		}
 		defer file.Close()
 		return file.Truncate(size)
+	}
+	if !n.available(size) {
+		return syscall.ENOSPC
 	}
 	n.resize(size)
 	return nil

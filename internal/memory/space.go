@@ -69,6 +69,16 @@ type Space struct {
 	Version, CodeVersion uint64
 	MaxPages             uint64
 	Fault                uint64
+	FaultAccess          uint8
+	UserMode             bool
+	userCopy             bool
+	UserLockLimit        uint64
+	Traps                map[uint64]Trap
+	secrets              map[uint64]secretMapping
+	Locked               map[uint64]bool
+	LockFuture           uint8
+	NUMA                 map[uint64]uint32
+	Sealed               [][2]uint64
 }
 
 func New(mib int) *Space {
@@ -176,13 +186,21 @@ func (s *Space) conflict(addr, n uint64) uint64 {
 }
 func (s *Space) Free(addr, n uint64) bool { return Valid(addr, n) && s.conflict(addr, n) == 0 }
 func (s *Space) Alloc(n uint64) uint64 {
-	if n == 0 || n >= Limit {
+	a := s.FindFree(s.Next, Limit, n)
+	if a != 0 {
+		s.Next = a + Up(n)
+	}
+	return a
+}
+
+// FindFree finds a page-aligned range inside [start, end) without advancing Next.
+func (s *Space) FindFree(start, end, n uint64) uint64 {
+	if start >= end || end > Limit || n == 0 || n > end-start {
 		return 0
 	}
-	for a := s.Next; Valid(a, n); {
+	for a := Up(start); a+n <= Down(end); {
 		next := s.conflict(a, n)
 		if next == 0 {
-			s.Next = a + Up(n)
 			return a
 		}
 		a = next
@@ -261,6 +279,20 @@ func (s *Space) faultPage(a uint64) *Page {
 	return nil
 }
 
+// Populate brings a guest page into memory without making it dirty.
+func (s *Space) Populate(a uint64) bool {
+	a = Down(a)
+	p := s.PageAt(a)
+	if p == nil {
+		p = s.faultPage(a)
+	}
+	if p == nil || s.trapped(a, p, false) || p.Shared && !s.accessSecret(a, p, false) {
+		return false
+	}
+	p.bytes()
+	return true
+}
+
 func (s *Space) Map(addr, n uint64, prot uint8, shared bool) bool {
 	return s.mapPages(addr, n, prot, shared, owned, nil)
 }
@@ -303,6 +335,7 @@ func (s *Space) mapPages(addr, n uint64, prot uint8, shared bool, kind backing, 
 	}
 	for a := addr; a < addr+n; a += PageSize {
 		if old := s.Pages[a]; old != nil {
+			s.removeSpecial(a)
 			s.changed(old.Prot)
 			old.recycle()
 		}
@@ -376,10 +409,12 @@ func (s *Space) Unmap(addr, n uint64) {
 		return
 	}
 	s.splitImage(addr, n)
+	s.ClearPolicy(addr, n)
 	s.release(addr, Up(addr+n))
 	if n/PageSize > uint64(len(s.Pages)) {
 		for a, p := range s.Pages {
 			if a >= addr && a < addr+n {
+				s.removeSpecial(a)
 				s.changed(p.Prot)
 				p.recycle()
 				delete(s.Pages, a)
@@ -389,6 +424,7 @@ func (s *Space) Unmap(addr, n uint64) {
 	}
 	for a := addr; a < addr+n; a += PageSize {
 		if p := s.Pages[a]; p != nil {
+			s.removeSpecial(a)
 			s.changed(p.Prot)
 			p.recycle()
 		}
@@ -396,11 +432,41 @@ func (s *Space) Unmap(addr, n uint64) {
 	}
 }
 
+func (s *Space) ClearPolicy(addr, n uint64) {
+	for a := range s.Locked {
+		if a >= addr && a < addr+n {
+			delete(s.Locked, a)
+		}
+	}
+	for a := range s.NUMA {
+		if a >= addr && a < addr+n {
+			delete(s.NUMA, a)
+		}
+	}
+}
+
 // Move transfers pages to a new, disjoint mapping. Retire the old
 // translations without recycling pages that still belong to the process.
 func (s *Space) Move(src, n, dst uint64) {
 	s.splitImage(src, n)
+	s.ClearPolicy(dst, n)
 	for off := uint64(0); off < n; off += PageSize {
+		s.removeSpecial(dst + off)
+		if m, ok := s.secrets[src+off]; ok {
+			s.secrets[dst+off] = m
+			delete(s.secrets, src+off)
+		}
+		if _, ok := s.Traps[src+off]; ok {
+			s.removeSpecial(src + off)
+		}
+		if s.Locked[src+off] {
+			s.Locked[dst+off] = true
+			delete(s.Locked, src+off)
+		}
+		if policy := s.NUMA[src+off]; policy != 0 {
+			s.NUMA[dst+off] = policy
+			delete(s.NUMA, src+off)
+		}
 		if p := s.Pages[src+off]; p != nil {
 			s.changed(p.Prot)
 			s.Pages[dst+off] = p
@@ -468,10 +534,21 @@ func (s *Space) Fork() *Space {
 	s.CodeIdentity()
 	s.Version++
 	child := *s
+	child.Traps = nil
+	child.secrets = maps.Clone(s.secrets)
+	child.UserMode = false
+	child.userCopy = false
+	child.FaultAccess = 0
+	child.Locked = nil
+	child.LockFuture = 0
+	child.NUMA = maps.Clone(s.NUMA)
+	child.Sealed = slices.Clone(s.Sealed)
 	child.Reserved = slices.Clone(s.Reserved)
 	child.Pages = maps.Clone(s.Pages)
 	for a, p := range s.Pages {
-		if p.Shared {
+		if m, ok := s.secrets[a]; ok {
+			m.file.refs++
+		} else if p.Shared {
 			p.bytes()
 		} else if p.Data == nil {
 			child.Pages[a] = &Page{Prot: p.Prot, backing: p.backing}
@@ -487,6 +564,12 @@ var privatePages = sync.Pool{New: func() any { return new([PageSize]byte) }}
 // Release requires the last user of this address space to have detached.
 // Private pages return to the pool once their last fork releases them.
 func (s *Space) Release() {
+	for a := range s.Traps {
+		s.removeSpecial(a)
+	}
+	for a := range s.secrets {
+		s.removeSpecial(a)
+	}
 	for _, p := range s.Pages {
 		p.recycle()
 	}
@@ -531,6 +614,9 @@ func (s *Space) detach(addr uint64, p *Page) *Page {
 
 func (s *Space) Fetch(addr uint64) (uint32, bool) {
 	p := s.PageAt(addr)
+	if p != nil && p.Data == nil && p.Prot&Exec != 0 && (s.Traps != nil || s.secrets != nil) && s.specialFault(addr, p, Exec) {
+		return 0, false
+	}
 	if addr&3 != 0 || p == nil || p.Prot&Exec == 0 || p.Data == nil {
 		s.Fault = addr
 		return 0, false
@@ -556,17 +642,18 @@ func (s *Space) Pointer(addr, n uint64, write bool) uintptr {
 	if p == nil || n > PageSize-(addr&Mask) {
 		return 0
 	}
+	if write && p.Prot&(Write|Exec) != Write || !write && p.Prot&Read == 0 {
+		return 0
+	}
+	if s.trapped(addr, p, write) || p.Shared && !s.accessSecret(addr, p, false) {
+		return 0
+	}
 	if write {
-		if p.Prot&Write == 0 || p.Prot&Exec != 0 {
-			return 0
-		}
 		if p.copyOnWrite() {
 			s.Version++
 			p = s.detach(addr, p)
 		}
 		p.Dirty = true
-	} else if p.Prot&Read == 0 {
-		return 0
 	}
 	return uintptr(unsafe.Pointer(&p.bytes()[addr&Mask]))
 }
@@ -581,6 +668,9 @@ func (s *Space) Read(addr uint64, dst []byte) bool {
 			s.Fault = addr
 			return false
 		}
+		if (s.Traps != nil || s.secrets != nil) && s.specialFault(addr, p, Read) {
+			return false
+		}
 		n := copy(dst, p.bytes()[addr&Mask:])
 		addr += uint64(n)
 		dst = dst[n:]
@@ -588,8 +678,13 @@ func (s *Space) Read(addr uint64, dst []byte) bool {
 	return true
 }
 
-func (s *Space) Write(addr uint64, src []byte) bool { return s.put(addr, src, Write) }
-func (s *Space) Load(addr uint64, src []byte) bool  { return s.put(addr, src, 0) }
+func (s *Space) Write(addr uint64, src []byte) bool {
+	if (s.Traps != nil || s.secrets != nil) && uint64(len(src)) > PageSize-(addr&Mask) {
+		return s.WriteAtomic(addr, src)
+	}
+	return s.put(addr, src, Write)
+}
+func (s *Space) Load(addr uint64, src []byte) bool { return s.put(addr, src, 0) }
 func (s *Space) put(addr uint64, src []byte, required uint8) bool {
 	if required == 0 {
 		s.splitImage(addr, uint64(len(src)))
@@ -601,6 +696,9 @@ func (s *Space) put(addr uint64, src []byte, required uint8) bool {
 		}
 		if p == nil || p.Prot&required != required {
 			s.Fault = addr
+			return false
+		}
+		if (s.Traps != nil || s.secrets != nil) && (required != 0 || p.Shared) && s.specialFault(addr, p, required) {
 			return false
 		}
 		if p.Prot&Exec != 0 || p.copyOnWrite() {
@@ -641,7 +739,7 @@ func (s *Space) String(addr uint64) (string, bool) {
 		if p == nil {
 			p = s.faultPage(Down(addr))
 		}
-		if p == nil || p.Prot&Read == 0 {
+		if p == nil || p.Prot&Read == 0 || s.trapped(addr, p, false) || p.Shared && !s.accessSecret(addr, p, s.userCopy) {
 			return "", false
 		}
 		b := p.bytes()[addr&Mask:]

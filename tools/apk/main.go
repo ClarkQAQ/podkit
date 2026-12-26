@@ -99,6 +99,7 @@ apk info --installed tree
 }
 
 func run(ctx context.Context, cfg podkit.Config, script string) (err error) {
+	cfg.Platform = podkit.LinuxARM64
 	cfg.RootFS, err = testguest.Reader()
 	if err != nil {
 		return err

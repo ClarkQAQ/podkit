@@ -40,6 +40,7 @@ func errno(e error) int64 {
 		{syscall.EISDIR, 21}, {syscall.EINVAL, 22}, {syscall.ENOTTY, 25},
 		{syscall.ENOSPC, 28}, {syscall.EROFS, 30}, {io.ErrClosedPipe, 32},
 		{syscall.EPIPE, 32}, {syscall.ENOTEMPTY, 39}, {syscall.ELOOP, 40},
+		{syscall.ENOTSUP, 95}, {syscall.ENAMETOOLONG, 36}, {syscall.EFBIG, 27},
 	} {
 		if errors.Is(e, item.e) {
 			return -item.n
@@ -49,6 +50,25 @@ func errno(e error) int64 {
 }
 
 type file struct {
+	bpf           *bpfMap
+	secret        *memory.Secret
+	listener      uint64
+	listenerOwner *Kernel
+	uffd          *userfault
+	ruleset       *landlockRuleset
+	denied        uint64 // optional Landlock rights unavailable at open
+	perf          *perfEvent
+	ns            namespace
+	hungup        bool
+	mount         *mountContext
+	ring          *ioRing
+	mq            *messageQueue
+	notify        *inotify
+	noNotify      bool
+	ofd           int
+	locks         *lockTable
+	fifoGen       uint64
+	pidfd         int
 	seals         uint64
 	memoryFile    bool
 	pt            *terminal
@@ -57,7 +77,8 @@ type file struct {
 	event         *event
 	timer         *intervalTimer
 	signals       *signalFD
-	watches       map[int]watch
+	watches       map[watchKey]*watch
+	watchers      map[watchKey]*watch
 	sock          *socket
 	dev           device.File
 	disk          disk.Device
@@ -70,6 +91,17 @@ type file struct {
 	data          []byte
 }
 
+// The last reference can be a descriptor, an in-flight SCM_RIGHTS
+// message or an asynchronous request.
+func (f *file) releaseResources() {
+	if f.listenerOwner != nil {
+		f.listenerOwner.closeListener(f.listener)
+		f.listenerOwner = nil
+	}
+	f.closeMemory()
+	f.releaseLocks()
+}
+
 func (t *task) closefd(fd int) int64 {
 	f := t.fds[fd]
 	if f == nil {
@@ -77,15 +109,61 @@ func (t *task) closefd(fd int) int64 {
 	}
 	delete(t.fds, fd)
 	delete(t.clo, fd)
+	if f.mq != nil && f.mq.PID == t.Group {
+		f.mq.PID = 0
+	}
 	f.refs--
+	if len(t.locks.Records) != 0 && f.node != nil {
+		t.locks.dropRecords(f, t.lockOwner())
+	}
 	if f.refs == 0 {
-		if f.input != nil && f.input.pipe {
+		f.releaseResources()
+		if f.ns.ID > 8 {
+			t.releaseNS(f.ns.ID)
+		}
+		if f.mq != nil {
+			f.mq.Open--
+			if f.mq.Open == 0 && f.mq.Name == "" {
+				delete(t.queues, f.mq.ID)
+			}
+		}
+		if f.notify != nil {
+			f.closeNotify()
+		}
+		if f.node != nil && !f.noNotify && f.flags&0x200000 == 0 && len(t.notifiers) != 0 {
+			mask := uint32(inCloseRead)
+			if f.flags&3 != 0 {
+				mask = inCloseWrite
+			}
+			if f.node.IsDir() {
+				mask |= inDir
+			}
+			t.inodeEvent(f.node, f.node.Path(), mask, 0)
+		} else if f.node != nil && len(t.notifiers) != 0 {
+			// O_PATH does not emit a close event but can hold an unlinked inode.
+			if info := f.node.Stat(); info.Nlink == 0 {
+				for observer := range t.notifiers {
+					if observer.notify.Fan != nil {
+						t.fanDelete(observer.notify, f.node.Path(), info.Ino, 0)
+					}
+				}
+			}
+		}
+		f.detachWatches()
+		if f.perf != nil {
+			f.perf.close()
+		}
+		if f.ring != nil {
+			f.closeRing()
+		}
+		named := f.closeFIFO()
+		if !named && f.input != nil && f.input.pipe {
 			f.input.Close()
 		}
 		if f.master {
 			i := -f.pt.ID - 1
 			delete(t.ptys, i)
-			t.FS.Remove("/dev/pts/"+strconv.Itoa(i), false)
+			t.fs().Remove("/dev/pts/"+strconv.Itoa(i), false)
 		}
 		if f.sock != nil {
 			f.sock.close()
@@ -93,44 +171,43 @@ func (t *task) closefd(fd int) int64 {
 		if f.dev != nil {
 			f.dev.Close()
 		}
-		if f.output != nil && f.name != "/dev/tty" && f.name != "/dev/console" {
+		if !named && f.output != nil && f.name != "/dev/tty" && f.name != "/dev/console" {
 			f.output.Close()
 		}
 		if f.node != nil {
+			if id := f.node.MountNamespace(); id > 8 && id != t.MntNS {
+				t.releaseNS(id)
+			}
 			return errno(f.node.Close())
 		}
 	}
 	return 0
 }
+func (t *task) freeFD(base int) int {
+	limit := t.limit(7)[0]
+	for uint64(base) < limit && t.fds[base] != nil {
+		base++
+	}
+	if uint64(base) >= limit {
+		return -24
+	}
+	return base
+}
 func (t *task) addfd(f *file, base int, clo bool) int64 {
 	if base < 0 {
 		return -22
 	}
-	for t.fds[base] != nil {
-		base++
+	base = t.freeFD(base)
+	if base < 0 {
+		return int64(base)
 	}
 	f.refs++
 	t.fds[base] = f
 	t.clo[base] = clo
 	return int64(base)
 }
-func (t *task) at(fd, ptr uint64) string {
-	s, ok := t.String(ptr)
-	if !ok || s == "" {
-		return ""
-	}
-	if path.IsAbs(s) {
-		return s
-	}
-	if int32(fd) == -100 {
-		return t.abs(s)
-	}
-	if f := t.fds[int(fd)]; f != nil {
-		return strings.TrimSuffix(f.name, "/") + "/" + s
-	}
-	return ""
-}
 func (t *task) virtual(name string) []byte {
+	name = t.fs().VirtualPath(name)
 	if rest, ok := strings.CutPrefix(name, "/sys/class/net/"); ok {
 		return t.netStatistic(rest)
 	}
@@ -138,10 +215,24 @@ func (t *task) virtual(name string) []byte {
 		name = path.Clean(name)
 	}
 	switch name {
-	case "/proc/net/tcp", "/proc/net/udp", "/etc/resolv.conf", "/etc/hosts":
+	case "/proc/net/tcp", "/proc/net/udp", "/proc/net/tcp6", "/proc/net/udp6", "/proc/net/dev", "/proc/net/unix", "/proc/net/route", "/etc/resolv.conf", "/etc/hosts":
 		return t.netFile(name)
+	case "/proc/diskstats":
+		return t.diskStats(false)
+	case "/proc/partitions":
+		return t.diskStats(true)
+	case "/proc/version":
+		return []byte("Linux version " + kernelRelease + " (PodKit) " + kernelBuild + "\n")
+	case "/proc/sys/kernel/osrelease":
+		return []byte(kernelRelease + "\n")
+	case "/proc/sys/kernel/ostype":
+		return []byte("Linux\n")
+	case "/proc/sys/kernel/version":
+		return []byte(kernelBuild + "\n")
+	case "/proc/sys/kernel/unprivileged_bpf_disabled":
+		return []byte(strconv.Itoa(int(t.UnprivilegedBPFDisabled)) + "\n")
 	case "/proc/sys/kernel/hostname", "/etc/hostname":
-		return []byte(t.Hostname + "\n")
+		return []byte(t.hostName() + "\n")
 	case "/proc/sys/kernel/overflowuid", "/proc/sys/kernel/overflowgid":
 		return []byte("65534\n")
 	case "/proc/uptime":
@@ -158,16 +249,27 @@ func (t *task) virtual(name string) []byte {
 		load := t.usage.Load
 		return fmt.Appendf(nil, "%.2f %.2f %.2f %d/%d %d\n", load[0], load[1], load[2], running, live, t.next)
 	case "/proc/filesystems":
-		return []byte("nodev\trootfs\nnodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevpts\n")
+		var b []byte
+		for _, name := range filesystemTypes {
+			b = append(b, "nodev\t"+name+"\n"...)
+		}
+		return b
 	case "/proc/mounts", "/proc/self/mounts":
-		return []byte("rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs ro 0 0\ntmpfs /dev/shm tmpfs rw 0 0\ndevpts /dev/pts devpts rw 0 0\n")
+		return t.procMounts(false)
 	case "/proc/meminfo":
 		return t.procMemInfo()
 	case "/proc/cpuinfo":
+		if t.isX86() {
+			var b []byte
+			for i := 0; i < t.CPUs; i++ {
+				b = fmt.Appendf(b, "processor\t: %d\nvendor_id\t: GenuineIntel\nmodel name\t: PodKit x86-64\nflags\t\t: fpu tsc cx8 cmov clflush mmx fxsr sse sse2 syscall nx lm cx16 popcnt lahf_lm\n\n", i)
+			}
+			return b
+		}
 		const model = "PodKit Goroutine"
 		var b []byte
 		for i := 0; i < t.CPUs; i++ {
-			b = fmt.Appendf(b, "processor\t: %d\nmodel name\t: %s\nFeatures\t: fp asimd\nCPU architecture: 8\n\n", i, model)
+			b = fmt.Appendf(b, "processor\t: %d\nmodel name\t: %s\nFeatures\t: fp asimd cpuid\nCPU architecture: 8\n\n", i, model)
 		}
 		return append(b, "Hardware\t: "+model+"\n"...)
 	case "/sys/devices/system/cpu/online", "/sys/devices/system/cpu/possible", "/sys/devices/system/cpu/present":
@@ -176,7 +278,7 @@ func (t *task) virtual(name string) []byte {
 		}
 		return fmt.Appendf(nil, "0-%d\n", t.CPUs-1)
 	}
-	if e, ok := t.lookupProc(name); ok {
+	if e, ok := t.procEntry(name); ok {
 		return e.data()
 	}
 	return nil
@@ -289,26 +391,61 @@ func (t *task) procMaps(details bool) []byte {
 }
 
 func (t *task) open(name string, flags int, mode uint32) int64 {
+	return t.openFile(name, flags, mode, false)
+}
+
+func (t *task) openFile(name string, flags int, mode uint32, anonymous bool) int64 {
+	if t.Limits != nil && t.freeFD(0) < 0 {
+		return -24
+	}
+	if t.opening != nil {
+		return t.finishFIFO()
+	}
 	if name == "" {
 		return -2
 	}
-	if name == "/dev/ptmx" || strings.HasPrefix(name, "/dev/pts/") {
-		return t.openPTY(name, flags)
+	var denied uint64
+	if !anonymous && len(t.Landlock) != 0 {
+		var err int64
+		denied, err = t.landlockOpen(name, flags)
+		if err != 0 {
+			return err
+		}
 	}
-	if e, ok := t.lookupProc(name); ok {
+	canonical := t.fs().VirtualPath(name)
+	if canonical == "/dev/ptmx" || strings.HasPrefix(canonical, "/dev/pts/") {
+		fd := t.openPTY(canonical, flags)
+		if fd >= 0 {
+			t.fds[int(fd)].denied = denied
+		}
+		return fd
+	}
+	if e, ok := t.procEntry(canonical); ok {
+		if e.link != "" && !t.landlockTrace(e.task) {
+			return -13
+		}
 		if e.link != "" && flags&0x8000 != 0 {
 			if flags&0x200000 == 0 {
 				return -40
 			}
 			return t.addfd(&file{name: name, flags: flags}, 0, flags&0x80000 != 0)
 		}
+		if e.ns.ID != 0 {
+			return t.addfd(&file{name: e.link, ns: e.ns, flags: flags}, 0, flags&cloexec != 0)
+		}
 		if e.fd != nil {
+			if len(t.Landlock) != 0 && e.fd.node != nil && !e.fd.memoryFile {
+				return t.open(e.fd.node.Path(), flags, mode)
+			}
 			return t.addfd(e.fd, 0, flags&0x80000 != 0)
 		}
 		if e.mode&vfs.TypeMask == vfs.Symlink {
 			name = e.link
 		} else {
 			f := &file{name: e.name, flags: flags}
+			if canonical != name {
+				f.name = name
+			}
 			if e.mode&vfs.TypeMask == vfs.Directory {
 				if flags&3 != 0 {
 					return -21
@@ -322,18 +459,42 @@ func (t *task) open(name string, flags int, mode uint32) int64 {
 			return t.addfd(f, 0, flags&0x80000 != 0)
 		}
 	}
-	f := &file{name: name, flags: flags}
+	f := &file{name: name, flags: flags, denied: denied}
 	// Keep guest edits in the backing file and add the live address only on reads.
 	if flags&3 == 0 || path.Clean(name) != "/etc/hosts" {
 		f.data = t.virtual(name)
 	}
 	if f.data == nil {
-		n, err := t.FS.Open(name, flags, mode&^t.Umask)
+		creating := false
+		if flags&64 != 0 && len(t.notifiers) > 0 {
+			_, err := t.fs().Lookup(name, false)
+			creating = errors.Is(err, fs.ErrNotExist)
+		}
+		n, err := t.fs().Open(name, flags, mode&^t.Umask)
 		if err != nil {
 			return errno(err)
 		}
 		f.node = n
 		f.name = n.Path()
+		if len(t.notifiers) != 0 && flags&0x200000 == 0 {
+			if creating {
+				t.pathEvent(f.name, inCreate, 0)
+			}
+			mask := uint32(inOpen)
+			if n.IsDir() {
+				mask |= inDir
+			}
+			t.pathEvent(f.name, mask, 0)
+			if !creating && flags&512 != 0 {
+				t.pathEvent(f.name, inModify, 0)
+			}
+		}
+		if flags&0x200000 == 0 && n.Stat().Mode&vfs.TypeMask == vfs.FIFO {
+			return t.openFIFO(f)
+		}
+		if flags&0x200000 != 0 {
+			return t.addfd(f, 0, flags&cloexec != 0)
+		}
 		f.dev, err = t.Devices.Open(f.name, flags)
 		if err != nil {
 			n.Close()
@@ -370,11 +531,18 @@ func (t *task) open(name string, flags int, mode uint32) int64 {
 }
 func (f *file) info() vfs.Info {
 	i := vfs.Info{Mode: 0100666, Nlink: 1, Size: int64(len(f.data)), Ino: 1}
+	if f.secret != nil {
+		i.Mode, i.Size = 0100600, int64(f.secret.Size)
+	}
 	if f.node != nil {
 		i = f.node.Stat()
 	}
-	if f.input != nil || f.output != nil {
+	if (f.input != nil || f.output != nil) && f.node == nil {
 		i.Mode = 0010600
+	}
+	if f.ns.ID != 0 {
+		i.Ino = f.ns.ino()
+		i.Mode = 0100444
 	}
 	if f.disk != nil {
 		i.Size = f.disk.Size()
@@ -382,6 +550,7 @@ func (f *file) info() vfs.Info {
 	}
 	if f.sock != nil {
 		i.Mode = 0140777
+		i.Ino = f.sock.inode
 	}
 	if f.tty || f.dev != nil {
 		i.Mode = 0020666
@@ -408,10 +577,18 @@ func (t *task) stat(ptr uint64, i vfs.Info, extended bool) int64 {
 	} else {
 		le.PutUint64(b, 1)
 		le.PutUint64(b[8:], i.Ino)
-		le.PutUint32(b[16:], i.Mode)
-		le.PutUint32(b[20:], i.Nlink)
-		le.PutUint32(b[24:], i.UID)
-		le.PutUint32(b[28:], i.GID)
+		if t.isX86() {
+			b = append(b, make([]byte, 16)...)
+			le.PutUint64(b[16:], uint64(i.Nlink))
+			le.PutUint32(b[24:], i.Mode)
+			le.PutUint32(b[28:], i.UID)
+			le.PutUint32(b[32:], i.GID)
+		} else {
+			le.PutUint32(b[16:], i.Mode)
+			le.PutUint32(b[20:], i.Nlink)
+			le.PutUint32(b[24:], i.UID)
+			le.PutUint32(b[28:], i.GID)
+		}
 		le.PutUint64(b[48:], uint64(i.Size))
 		le.PutUint32(b[56:], 4096)
 		le.PutUint64(b[64:], uint64(i.Size+511)/512)
@@ -425,8 +602,8 @@ func (t *task) stat(ptr uint64, i vfs.Info, extended bool) int64 {
 	}
 	return 0
 }
-func (t *task) dirents(f *file, ptr, size uint64) int64 {
-	if f == nil {
+func (t *task) dirents(f *file, ptr, size uint64, legacy bool) int64 {
+	if f == nil || f.flags&0x200000 != 0 {
 		return -9
 	}
 	var entries []vfs.Entry
@@ -438,12 +615,12 @@ func (t *task) dirents(f *file, ptr, size uint64) int64 {
 			return errno(err)
 		}
 		info = f.node.Stat()
-		if f.name == "/proc" {
-			entries = t.procEntries(f.name, entries)
+		if name := t.fs().VirtualPath(f.name); name == "/proc" || name == "/proc/net" {
+			entries = t.procEntries(name, entries)
 		}
 	} else if e, ok := t.lookupProc(f.name); ok && e.mode&vfs.TypeMask == vfs.Directory {
 		info = e.info(true)
-		entries = t.procEntries(f.name, nil)
+		entries = t.procEntries(e.name, nil)
 	} else {
 		return -20
 	}
@@ -462,8 +639,13 @@ func (t *task) dirents(f *file, ptr, size uint64) int64 {
 		le.PutUint64(b, de.Ino)
 		le.PutUint64(b[8:], uint64(f.offset+1))
 		le.PutUint16(b[16:], uint16(length))
-		b[18] = byte(de.Mode >> 12)
-		copy(b[19:], de.Name)
+		if legacy {
+			copy(b[18:], de.Name)
+			b[len(b)-1] = byte(de.Mode >> 12)
+		} else {
+			b[18] = byte(de.Mode >> 12)
+			copy(b[19:], de.Name)
+		}
 		if !t.Write(ptr+total, b) {
 			return -14
 		}
@@ -473,8 +655,59 @@ func (t *task) dirents(f *file, ptr, size uint64) int64 {
 	return int64(total)
 }
 func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
-	if f == nil {
+	if f == nil || f.flags&0x200000 != 0 {
 		return -9
+	}
+	if f.perf != nil {
+		if write {
+			return -22
+		}
+		if offset != &f.offset {
+			return -29
+		}
+		return t.readPerf(f.perf, addr, size)
+	}
+	if f.hungup {
+		if write {
+			return -5
+		}
+		return 0
+	}
+	if f.bpf != nil {
+		if write && f.flags&3 == 0 || !write && f.flags&3 == 1 {
+			return -9
+		}
+		return -22
+	}
+	if f.ring != nil || f.ruleset != nil {
+		return -22
+	}
+	if len(f.watchers) != 0 && f.sock == nil {
+		defer t.updateEdges(f)
+	}
+	if f.secret != nil {
+		return -22
+	}
+	if f.uffd != nil {
+		if write {
+			return -22
+		}
+		if offset != &f.offset {
+			return -29
+		}
+		return t.readFaults(f, addr, size)
+	}
+	if f.notify != nil {
+		if write && f.notify.Fan != nil {
+			return t.writeFan(addr, size)
+		}
+		if write {
+			return -9
+		}
+		if offset != &f.offset {
+			return -29
+		}
+		return t.readNotify(f, addr, size)
 	}
 	if f.event != nil {
 		return t.eventIO(f, addr, size, write)
@@ -494,18 +727,26 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 	if write && f.flags&3 == 0 || !write && f.flags&3 == 1 {
 		return -9
 	}
+	if write && t.Limits != nil {
+		var e int64
+		size, e = t.fileWriteSize(f, *offset, size)
+		if e != 0 {
+			return e
+		}
+	}
 	size = min(size, 1<<20)
 	var b []byte
 	fileIO := f.node != nil && f.dev == nil && f.disk == nil && !f.tty
 	pipeIO := f.input != nil && f.input.pipe || f.output != nil && f.output.pipe
-	if fileIO || pipeIO {
+	streamRead := !write && f.input != nil && f.dev == nil && f.disk == nil
+	if !streamRead && (fileIO || pipeIO) {
 		// File and pipe operations run under the kernel lock and copy
 		// synchronously. No buffer escapes to a device or host callback.
 		if uint64(cap(t.ioBuffer)) < size {
 			t.ioBuffer = make([]byte, size)
 		}
 		b = t.ioBuffer[:size]
-	} else {
+	} else if !streamRead {
 		b = make([]byte, size)
 	}
 	var n int
@@ -518,7 +759,7 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 		case f.dev != nil:
 			n, err = f.dev.Write(b)
 		case f.disk != nil:
-			n, err = f.disk.WriteAt(b, *offset)
+			n, err = t.diskIO(f, b, *offset, true)
 		case f.output != nil:
 			n, err = t.writeOutput(f, b)
 		case f.name == "/dev/null" || f.name == "/dev/zero" || f.name == "/dev/random" || f.name == "/dev/urandom":
@@ -536,9 +777,14 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 		case f.dev != nil:
 			n, err = f.dev.Read(b)
 		case f.disk != nil:
-			n, err = f.disk.ReadAt(b, *offset)
-		case f.input != nil:
-			n, err = f.input.take(b)
+			n, err = t.diskIO(f, b, *offset, false)
+		case streamRead:
+			// A userfault can restart this syscall, so consume bytes only
+			// after copying them to the guest succeeds.
+			n, err = f.input.takeTo(int(size), func(src []byte) bool { return t.Write(addr, src) })
+			if err == syscall.EFAULT {
+				return -14
+			}
 			if err == io.EOF && f.master {
 				return -5
 			}
@@ -568,11 +814,18 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 		default:
 			return -9
 		}
-		if n > 0 && !t.Write(addr, b[:n]) {
+		if n > 0 && !streamRead && !t.Write(addr, b[:n]) {
 			return -14
 		}
 	}
 	if n > 0 {
+		if f.node != nil && !f.noNotify && len(t.notifiers) > 0 {
+			mask := uint32(inAccess)
+			if write {
+				mask = inModify
+			}
+			t.inodeEvent(f.node, f.node.Path(), mask, 0)
+		}
 		*offset += int64(n)
 		return int64(n)
 	}
@@ -718,51 +971,6 @@ func (s commandStream) Write(buf []byte) (int, error) {
 	n, err := f.node.WriteAt(buf, f.offset)
 	f.offset += int64(n)
 	return n, err
-}
-
-func (t *task) sendfile(out, in *file, pos, size uint64) int64 {
-	if in == nil || out == nil || in.flags&3 == 1 || out.flags&3 == 0 {
-		return -9
-	}
-	if in.node == nil || out.sock != nil || out.dev != nil || out.disk != nil {
-		return -22
-	}
-	off := in.offset
-	if pos != 0 {
-		off = int64(t.Uint64(pos))
-	}
-	if off < 0 {
-		return -22
-	}
-	b := make([]byte, min(size, 1<<20))
-	n, err := in.node.ReadAt(b, off)
-	if n == 0 {
-		return errno(err)
-	}
-	b = b[:n]
-	switch {
-	case out.output != nil:
-		n, err = t.writeOutput(out, b)
-	case out.name == "/dev/null":
-		n = len(b)
-	case out.node != nil:
-		n, err = out.node.WriteAt(b, out.offset)
-	default:
-		return -22
-	}
-	if n == 0 {
-		return errno(err)
-	}
-	out.offset += int64(n)
-	off += int64(n)
-	if pos != 0 {
-		if !t.Put64(pos, uint64(off)) {
-			return -14
-		}
-	} else {
-		in.offset = off
-	}
-	return int64(n)
 }
 
 func (f *file) resize(size int64) int64 {

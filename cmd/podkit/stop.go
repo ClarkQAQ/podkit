@@ -98,6 +98,9 @@ func stopContainer(c oci.ContainerInfo, timeout int) error {
 	if err != nil {
 		return err
 	}
+	if err := saveLegacyIP(c.Dir, s.IPAddress); err != nil {
+		return err
+	}
 	if s.Address == "" {
 		// Sessions of older CLIs still poll their per-run stop file.
 		request := filepath.Join(c.Dir, ".stop-"+s.ID)

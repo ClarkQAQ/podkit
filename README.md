@@ -14,7 +14,7 @@
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-PodKit is a daemonless container runtime written in Go. It runs Linux arm64 programs inside a Go process, even on amd64 hosts. You can start a database from the command line or give a Go test its own Linux environment without installing Docker or booting a Linux kernel.
+PodKit is a daemonless container runtime written in Go. It runs Linux arm64 and amd64 programs inside the same Go process. You can start a database from the command line or give a Go test its own Linux environment without installing Docker or booting a Linux kernel.
 
 The CLI and SDK share an image cache. Each container gets its own writable filesystem, process table and network stack.
 
@@ -31,7 +31,7 @@ The first run pulls Alpine and prints `meow`. Run it again with `--pull never` t
 
 ```sh
 ./podkit run --pull never alpine:3.22 uname -sm
-# Linux aarch64
+# Linux aarch64 / Linux x86_64
 ```
 
 PodKit stores images, containers and networks in `~/.podkit`. To keep them in a project directory, pass [`--home ./state`](docs/cli.md#choose-where-data-lives) before the command.
@@ -119,13 +119,13 @@ Run it from the repository root. To use PodKit in your own Go module, see the [s
 
 ```sh
 CGO_ENABLED=0 go run ./demo
-# Linux aarch64
+# Linux aarch64 / Linux x86_64
 # meow
 ```
 
 ## Compatibility
 
-PodKit builds for macOS, Linux and Windows on arm64 and amd64. It selects **`linux/arm64`** images on every host. The runtime implements a subset of Linux system calls and AArch64 instructions. Programs that need Linux namespaces or unsupported kernel features may fail. See [how PodKit works](docs/runtime.md) and [platform test coverage](docs/build.md).
+PodKit builds for macOS, Linux and Windows on arm64 and amd64. Multi-platform images default to the host architecture. Pass `--platform linux/arm64` or `--platform linux/amd64` per container. Both guest architectures support native JIT execution and multithreading. Use `--cpus 1` to run a single virtual CPU. The runtime implements a subset of the Linux user ABI. Programs that need Linux namespaces or unsupported kernel features may fail. See [how PodKit works](docs/runtime.md) and [how to test both architectures](docs/build.md).
 
 ## Documentation
 

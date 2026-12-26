@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -19,6 +20,7 @@ import (
 
 type listOptions struct {
 	quiet, full, all bool
+	platform         string
 }
 
 func manage(action string, args []string) (int, error) {
@@ -26,6 +28,9 @@ func manage(action string, args []string) (int, error) {
 	dir := fs.String("home", "", "base directory for images and containers")
 	var list listOptions
 	var allQuiet bool
+	if action != "rename" && action != "rm" {
+		platformFlag(fs, &list.platform)
+	}
 	if action == "images" || action == "ps" {
 		fs.BoolVar(&list.quiet, "q", false, "only print image IDs or container names")
 		fs.BoolVar(&list.quiet, "quiet", false, "same as -q")
@@ -73,7 +78,7 @@ func manage(action string, args []string) (int, error) {
 			return 2, errors.New(usage)
 		}
 		for _, target := range fs.Args() {
-			if e := removeLocal(action, home, target); e != nil {
+			if e := removeLocal(action, home, target, list.platform); e != nil {
 				err = errors.Join(err, e)
 			}
 		}
@@ -86,7 +91,7 @@ func manage(action string, args []string) (int, error) {
 		if fs.NArg() != 1 {
 			return 2, errors.New(usage)
 		}
-		err = inspect(action, home, fs.Arg(0))
+		err = inspect(action, home, fs.Arg(0), list.platform)
 	}
 	if err != nil {
 		return 1, err
@@ -94,7 +99,7 @@ func manage(action string, args []string) (int, error) {
 	return 0, nil
 }
 
-func removeLocal(action string, home storage.Home, target string) error {
+func removeLocal(action string, home storage.Home, target, platform string) error {
 	if action == "rm" {
 		if err := oci.RemoveContainer(home, target); err != nil {
 			return err
@@ -102,7 +107,7 @@ func removeLocal(action string, home storage.Home, target string) error {
 		fmt.Println(target)
 		return nil
 	}
-	result, err := oci.RemoveImage(home, target)
+	result, err := oci.RemoveImagePlatform(home, target, platform)
 	for _, ref := range result.Untagged {
 		fmt.Println("Untagged:", shortRef(ref))
 	}
@@ -133,9 +138,12 @@ func (o listOptions) printImages(out io.Writer, home storage.Home) error {
 		return err
 	}
 	if !o.quiet {
-		fmt.Fprintln(out, "REPOSITORY\tTAG\tIMAGE ID\tCACHED\tSIZE")
+		fmt.Fprintln(out, "REPOSITORY\tTAG\tIMAGE ID\tCACHED\tSIZE\tPLATFORM")
 	}
 	for _, img := range images {
+		if o.platform != "" && o.platform != img.Platform {
+			continue
+		}
 		id := o.imageID(img.Digest)
 		if o.quiet {
 			fmt.Fprintln(out, id)
@@ -151,7 +159,7 @@ func (o listOptions) printImages(out io.Writer, home storage.Home) error {
 			if i := strings.LastIndexByte(repo, ':'); i > strings.LastIndexByte(repo, '/') {
 				repo, tag = repo[:i], repo[i+1:]
 			}
-			fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\n", repo, tag, id, img.Created.Local().Format("2006-01-02 15:04"), byteSize(img.Size))
+			fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\n", repo, tag, id, img.Created.Local().Format("2006-01-02 15:04"), byteSize(img.Size), img.Platform)
 		}
 	}
 	return nil
@@ -163,10 +171,10 @@ func (o listOptions) printContainers(out io.Writer, home storage.Home) error {
 		return err
 	}
 	if !o.quiet {
-		fmt.Fprintln(out, "NAME\tIMAGE\tIMAGE ID\tSTATUS\tSIZE\tPORTS")
+		fmt.Fprintln(out, "NAME\tIMAGE\tIMAGE ID\tSTATUS\tNETWORK\tIP\tSIZE\tPORTS\tPLATFORM")
 	}
 	for _, c := range containers {
-		if !o.all && !c.Running {
+		if !o.all && !c.Running || o.platform != "" && o.platform != c.Platform {
 			continue
 		}
 		if o.quiet {
@@ -182,18 +190,26 @@ func (o listOptions) printContainers(out io.Writer, home storage.Home) error {
 			return err
 		}
 		ref, _, _ := strings.Cut(shortRef(c.Reference), "@")
-		ports := strings.Join(containerNetwork(c, cfg).Ports, ", ")
-		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\n", c.Name, ref, o.imageID(c.Digest), status, byteSize(c.Size), ports)
+		network, _, proxy := strings.Cut(cfg.Network, "://")
+		if proxy && (network == "ws" || network == "wss") {
+			network = "wisp"
+		}
+		net := containerNetwork(c, cfg)
+		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.Name, ref, o.imageID(c.Digest), status,
+			cmp.Or(network, "-"), cmp.Or(net.IPAddress, "-"), byteSize(c.Size), strings.Join(net.Ports, ", "), c.Platform)
 	}
 	return nil
 }
 
-func inspect(action string, home storage.Home, target string) error {
+func inspect(action string, home storage.Home, target, platform string) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	if action == "container-inspect" || action == "inspect" && filepath.IsLocal(target) && filepath.Base(target) == target {
 		c, err := oci.InspectContainer(home, target)
 		if err == nil {
+			if err := checkContainerPlatform(c, platform); err != nil {
+				return err
+			}
 			cfg, err := readLaunch(c.Dir)
 			if err != nil {
 				return err
@@ -208,7 +224,7 @@ func inspect(action string, home storage.Home, target string) error {
 			return err
 		}
 	}
-	img, err := oci.InspectImage(home, target)
+	img, err := oci.InspectImagePlatform(home, target, platform)
 	if action == "inspect" && errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("container or image %q: %w", target, os.ErrNotExist)
 	}
@@ -216,4 +232,11 @@ func inspect(action string, home storage.Home, target string) error {
 		return err
 	}
 	return enc.Encode(img)
+}
+
+func checkContainerPlatform(c oci.ContainerInfo, platform string) error {
+	if platform != "" && platform != c.Platform {
+		return fmt.Errorf("container %q platform mismatch: requested %s, got %s", c.Name, platform, c.Platform)
+	}
+	return nil
 }

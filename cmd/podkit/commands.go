@@ -1,8 +1,11 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"strings"
+
+	"github.com/ClarkQAQ/podkit"
 )
 
 const usageText = `podkit (--image FILE | --rootfs FILE | --restore FILE) [flags] [--] [PROGRAM [ARG...]]
@@ -20,7 +23,18 @@ podkit image {pull|save|import|load|ls|inspect|rm}
 podkit container {ls|inspect|run|exec|logs|start|stop|restart|rename|rm}
 podkit network {create|ls|inspect|rm}
 
+Use --platform linux/arm64 or --platform linux/amd64 to select a guest platform.
 Use --home DIR before or after a command to select a local store.`
+
+func platformFlag(fs *flag.FlagSet, platform *string) {
+	fs.Func("platform", "Linux guest platform (linux/arm64 or linux/amd64)", func(value string) error {
+		p, err := podkit.ResolvePlatform(value)
+		if err == nil {
+			*platform = p
+		}
+		return err
+	})
+}
 
 // Only a leading --home may precede a subcommand. Keep the guest program
 // and its arguments opaque, including anything following --.
