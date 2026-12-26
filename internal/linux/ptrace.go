@@ -1,6 +1,11 @@
 package linux
 
-const ptraceSeccomp = 0x80
+const (
+	ptraceTraceExit = 0x40
+	ptraceSeccomp   = 0x80
+	ptraceOptions   = 1 | 16 | ptraceTraceExit | ptraceSeccomp
+	ptraceExitStop  = 5 | 6<<8
+)
 
 // Tracing uses the guest task table and the same wait queue as job control.
 type traceState struct {
@@ -9,8 +14,32 @@ type traceState struct {
 	Recheck                   bool
 	Syscalls, Pending, Seized bool
 	Options                   uint64
+	ExitStatus                uint32
 	Phase                     uint8
 	Segments                  [6]uint16 // x86 CS, SS, DS, ES, FS and GS selectors
+}
+
+func (t *task) traceExit(code, sig int) bool {
+	tr := t.Ptrace
+	if tr == nil || tr.Options&ptraceTraceExit == 0 || tr.Stop == ptraceExitStop {
+		return false
+	}
+	tr.ExitStatus = uint32(code << 8)
+	if sig != 0 {
+		tr.ExitStatus = uint32(sig)
+	}
+	t.traceStop(ptraceExitStop, 0)
+	return true
+}
+
+func (t *task) finishTraceExit() {
+	status := t.Ptrace.ExitStatus
+	t.Ptrace = nil
+	if sig := int(status & 0x7f); sig != 0 {
+		t.exit(128+sig, sig, nil)
+	} else {
+		t.exit(int(status>>8), 0, nil)
+	}
 }
 
 func (t *task) traceStop(sig int, phase uint8) {
@@ -63,13 +92,13 @@ func (t *task) ptrace(req, pid, addr, data uint64) int64 {
 	}
 	tr := p.Ptrace
 	if req == 16 || req == 0x4206 { // ATTACH, SEIZE
-		if tr != nil || p == t || !t.landlockTrace(p) {
+		if tr != nil || p.Group == t.Group || !t.landlockTrace(p) {
 			return -1
 		}
 		if p.Parent != t.ID || p.ID != p.Group {
 			return -95
 		}
-		if req == 0x4206 && (addr != 0 || data&^(17|ptraceSeccomp) != 0) {
+		if req == 0x4206 && (addr != 0 || data&^ptraceOptions != 0) {
 			return -22
 		}
 		p.Ptrace = &traceState{Tracer: t.ID, Seized: req == 0x4206}
@@ -108,6 +137,10 @@ func (t *task) ptrace(req, pid, addr, data uint64) int64 {
 		if data > 64 {
 			return -5
 		}
+		if tr.Stop == ptraceExitStop {
+			p.finishTraceExit()
+			return 0
+		}
 		p.ChildEvent, tr.Stop, tr.Phase = 0, 0, 0
 		tr.Syscalls = req == 24
 		if req == 17 {
@@ -121,12 +154,15 @@ func (t *task) ptrace(req, pid, addr, data uint64) int64 {
 		p.signal(9)
 		return 0
 	case 0x4200:
-		if data&^(17|ptraceSeccomp) != 0 {
+		if data&^ptraceOptions != 0 {
 			return -22
 		}
 		tr.Options = data
 		return 0
 	case 0x4201:
+		if tr.Stop == ptraceExitStop {
+			return t.words(data, uint64(tr.ExitStatus))
+		}
 		if tr.Stop == 5|4<<8 {
 			return t.words(data, uint64(p.ID))
 		}

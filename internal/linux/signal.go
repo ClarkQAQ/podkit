@@ -302,7 +302,9 @@ func (t *task) fatalSignal(sig int) {
 			thread.exit(128+sig, sig, nil)
 		}
 	}
-	leader.exit(128+sig, sig, nil)
+	if sig == 9 || !leader.traceExit(128+sig, sig) {
+		leader.exit(128+sig, sig, nil)
+	}
 }
 
 func (t *task) queueSignal(sig int, info signalInfo) {

@@ -1042,6 +1042,10 @@ func (t *task) exit(code, sig int, err error) {
 	for id, c := range t.tasks {
 		if c.Parent == t.ID {
 			c.Parent = 0
+			if !c.Exited && c.Ptrace != nil && c.Ptrace.Stop == ptraceExitStop {
+				c.finishTraceExit()
+				continue
+			}
 			c.Ptrace = nil
 			if err == nil {
 				c.ctx = t.Kernel.ctx

@@ -304,6 +304,10 @@ func (t *task) clone3(ptr, size uint64) int64 {
 type ioVector struct{ addr, size uint64 }
 
 func (t *task) vectors(ptr, count uint64) ([]ioVector, int64) {
+	return t.copyVectors(ptr, count, false)
+}
+
+func (t *task) copyVectors(ptr, count uint64, keepEmpty bool) ([]ioVector, int64) {
 	if count > 1024 {
 		return nil, -22
 	}
@@ -317,7 +321,7 @@ func (t *task) vectors(ptr, count uint64) ([]ioVector, int64) {
 		if int64(n) < 0 {
 			return nil, -22
 		}
-		if n > 0 {
+		if keepEmpty || n > 0 {
 			vec = append(vec, ioVector{le.Uint64(raw[:]), n})
 		}
 	}

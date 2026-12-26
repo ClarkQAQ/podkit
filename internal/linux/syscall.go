@@ -1337,7 +1337,9 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 				}
 			}
 		}
-		t.exit(int(a&255), 0, nil)
+		if !t.traceExit(int(a&255), 0) {
+			t.exit(int(a&255), 0, nil)
+		}
 		return 0
 	case 95:
 		return t.waitID(int32(a), int32(b), c, uint32(d), e)
@@ -1782,8 +1784,10 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		return t.memoryLock(num, a, b, c)
 	case 235, 236, 237, 238, 239, 450:
 		return t.numa(num, a, b, c, d, e, g)
-	case 440, 448:
-		return t.processMemory(num, f, b, c, d, e)
+	case 440:
+		return t.processMadvise(a, b, c, d, e)
+	case 448:
+		return t.processMrelease(a, b)
 	case 232: // mincore
 		if a&memory.Mask != 0 {
 			return -22

@@ -213,33 +213,130 @@ func (t *task) advise(addr, n, advice uint64) int64 {
 	return 0
 }
 
-func (t *task) processMemory(num uint64, f *file, ptr, count, advice, flags uint64) int64 {
-	if num == 448 && ptr != 0 || num == 440 && flags != 0 {
-		return -22
+func (t *task) pidfdTask(fd int32) (*task, int64) {
+	switch fd {
+	case -10000: // PIDFD_SELF_THREAD
+		return t, 0
+	case -10001: // PIDFD_SELF_THREAD_GROUP
+		return t.leader(), 0
 	}
+	f := t.fds[int(fd)]
 	if f == nil || f.pidfd == 0 {
-		return -9
+		return nil, -9
 	}
 	p := t.tasks[f.pidfd]
-	if p == nil || p.Space == nil {
-		return -3
+	if p == nil || p.ID != p.tgid() {
+		return nil, -3
+	}
+	return p, 0
+}
+
+// mm_access(PTRACE_MODE_READ_FSCREDS) also allows perfmon_capable().
+func (t *task) mayReadMemory(p *task) bool {
+	const capSysPtrace, capPerfmon = 19, 38
+	if t.hasCapability(capSysAdmin) || t.hasCapability(capPerfmon) {
+		return true
 	}
 	if !t.landlockTrace(p) {
-		return -1
+		return false
 	}
-	if num == 448 {
-		// Exiting tasks release their address space synchronously under Kernel.mu.
+	if t.hasCapability(capSysPtrace) {
+		return true
+	}
+	uid, gid := t.ids(false).FS, t.ids(true).FS
+	u, g := p.ids(false), p.ids(true)
+	return uid == u.Real && uid == u.Effective && uid == u.Saved &&
+		gid == g.Real && gid == g.Effective && gid == g.Saved &&
+		p.PermittedCaps&^t.EffectiveCaps == 0
+}
+
+func (t *task) adviceVectors(ptr, count uint64) ([]ioVector, int64) {
+	vec, err := t.copyVectors(ptr, uint64(uint32(count)), true)
+	if err != 0 {
+		return nil, err
+	}
+	// import_ubuf clamps the single segment before access_ok. Multi-segment
+	// import_iovec checks each original length before capping the total.
+	remaining := uint64(1<<31 - memory.PageSize)
+	end := 0
+	for i, v := range vec {
+		if len(vec) == 1 {
+			v.size = min(v.size, remaining)
+		}
+		if !memory.Valid(v.addr, v.size) {
+			return nil, -14
+		}
+		vec[i].size = min(v.size, remaining)
+		remaining -= vec[i].size
+		if vec[i].size != 0 {
+			end = i + 1
+		}
+	}
+	return vec[:end], 0
+}
+
+func (t *task) processMrelease(fd, flags uint64) int64 {
+	if uint32(flags) != 0 {
 		return -22
 	}
-	if p.Space != t.Space && advice != 3 && advice != 20 && advice != 21 && advice != 25 {
-		return -22
-	}
-	vec, err := t.vectors(ptr, count)
+	p, err := t.pidfdTask(int32(fd))
 	if err != 0 {
 		return err
 	}
+	if p.Space == nil {
+		for _, q := range t.tasks {
+			if q.tgid() == p.tgid() && q.Space != nil {
+				p = q
+				break
+			}
+		}
+	}
+	if p.Space == nil {
+		return -3
+	}
+	// A ptrace exit stop keeps the mm alive after group exit begins.
+	for _, q := range t.tasks {
+		if q.Space == p.Space && (q.Ptrace == nil || q.Ptrace.Stop != ptraceExitStop) {
+			return -22
+		}
+	}
+	p.sampleRSS()
+	p.ReapPrivate()
+	return 0
+}
+
+func (t *task) processMadvise(fd, ptr, count, advice, flags uint64) int64 {
+	if uint32(flags) != 0 {
+		return -22
+	}
+	vec, err := t.adviceVectors(ptr, count)
+	if err != 0 {
+		return err
+	}
+	p, err := t.pidfdTask(int32(fd))
+	if err != 0 {
+		return err
+	}
+	if p.Space == nil {
+		return -3
+	}
+	remote := p.Space != t.Space
+	if remote && !t.mayReadMemory(p) {
+		return -13
+	}
+	advice = uint64(uint32(advice))
+	if !validAdvice(advice) || remote && advice != 3 && advice != 20 && advice != 21 && advice != 25 {
+		return -22
+	}
+	if remote && !t.hasCapability(capSysNice) {
+		return -1
+	}
 	var total int64
-	for _, v := range vec {
+	for i, v := range vec {
+		// iov_iter_advance skips empty segments after the first.
+		if i > 0 && v.size == 0 {
+			continue
+		}
 		if err := p.advise(v.addr, v.size, advice); err != 0 {
 			if total == 0 {
 				return err
