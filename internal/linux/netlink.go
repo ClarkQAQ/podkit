@@ -87,12 +87,12 @@ func txQueueLen(loopback bool) uint32 {
 	return network.GuestTXQueueLen
 }
 
-func linkDetails(g *network.Guest, nic stack.NICInfo) (kind uint16, flags uint32, mac [6]byte) {
+func linkDetails(nic stack.NICInfo) (kind uint16, flags uint32, mac [6]byte) {
 	if nic.Flags.Loopback {
 		kind, flags = 772, 8 // ARPHRD_LOOPBACK
 	} else {
 		kind, flags = 1, 2|0x1000 // IFF_BROADCAST | IFF_MULTICAST
-		mac = g.Gateway.MAC()
+		copy(mac[:], nic.LinkAddress)
 	}
 	if nic.Flags.Up {
 		flags |= 1
@@ -134,7 +134,7 @@ func (t *task) interfaceIoctl(op, ptr uint64) int64 {
 		if nic.Name != string(name) {
 			continue
 		}
-		kind, flags, mac := linkDetails(g, nic)
+		kind, flags, mac := linkDetails(nic)
 		out := req[16:]
 		clear(out)
 		switch op {
@@ -256,7 +256,7 @@ func (t *task) sendNetlink(s *socket, req, dest []byte) int64 {
 		name := append([]byte(nic.Name), 0)
 		if kind == rtmGetLink {
 			b := make([]byte, 32)
-			kind, flags, mac := linkDetails(g, nic)
+			kind, flags, mac := linkDetails(nic)
 			le.PutUint16(b[18:], kind)
 			le.PutUint32(b[20:], uint32(id))
 			le.PutUint32(b[24:], flags)

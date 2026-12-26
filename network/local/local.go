@@ -20,6 +20,16 @@ import (
 
 var pool = netip.MustParsePrefix("10.89.0.0/16")
 
+// Attachment records one network on a container. IPAddress is the assigned
+// address, which may have been allocated automatically instead of requested.
+type Attachment struct {
+	Name        string       `json:"name"`
+	IPAddress   netip.Addr   `json:"ip_address,omitzero"`
+	RequestedIP netip.Addr   `json:"requested_ip,omitzero"`
+	Aliases     []string     `json:"aliases,omitempty"`
+	Reserved    []netip.Addr `json:"reserved,omitempty"` // Static addresses of services starting later.
+}
+
 type Member struct {
 	Name    string     `json:"name"`
 	Address netip.Addr `json:"address"`
@@ -36,6 +46,14 @@ type Info struct {
 	Name    string       `json:"name"`
 	Subnet  netip.Prefix `json:"subnet"`
 	Members []Member     `json:"members"`
+}
+
+// CheckAddress excludes the network, gateway and broadcast addresses.
+func (info Info) CheckAddress(addr netip.Addr) error {
+	if !addr.Is4() || !info.Subnet.Contains(addr) || addr.Compare(info.Subnet.Addr().Next()) <= 0 || !info.Subnet.Contains(addr.Next()) {
+		return fmt.Errorf("IP %s is not a usable address on network %q (%s)", addr, info.Name, info.Subnet)
+	}
+	return nil
 }
 
 func members(dir string) ([]Member, error) {
@@ -82,18 +100,16 @@ func allocate(info Info, self Member, taken map[netip.Addr]string) (netip.Addr, 
 		}
 		declared[key] = true
 	}
-	ip := info.Subnet.Addr().As4()
 	if addr := self.Address; addr.IsValid() {
-		if !addr.Is4() || !info.Subnet.Contains(addr) || addr.As4()[3] < 2 || addr.As4()[3] == 255 {
-			return netip.Addr{}, fmt.Errorf("IP %s is not a usable address on network %q (%s)", addr, info.Name, info.Subnet)
+		if err := info.CheckAddress(addr); err != nil {
+			return netip.Addr{}, err
 		}
 		if owner, busy := taken[addr]; busy {
 			return netip.Addr{}, fmt.Errorf("IP %s is already assigned to %q on network %q", addr, owner, info.Name)
 		}
 		return addr, nil
 	}
-	for ip[3] = 2; ip[3] < 255; ip[3]++ {
-		addr := netip.AddrFrom4(ip)
+	for addr := info.Subnet.Addr().Next().Next(); info.Subnet.Contains(addr.Next()); addr = addr.Next() {
 		if _, busy := taken[addr]; !busy {
 			return addr, nil
 		}
@@ -123,17 +139,23 @@ type Endpoint struct {
 // Join allocates an address and DNS names until Close. An empty member
 // name requests a temporary name for an anonymous guest.
 func Join(home storage.Home, name, member string, aliases ...string) (*Endpoint, error) {
-	return join(home, name, Member{Name: member, Aliases: aliases}, "")
+	return join(home, name, Member{Name: member, Aliases: aliases}, "", nil)
 }
 
 // JoinContainer uses the container's saved address on this network unless
 // ip is specified. The caller saves Address in launch.json after startup.
 // An empty container name gets a temporary lease.
 func JoinContainer(home storage.Home, name, container string, ip netip.Addr, aliases ...string) (*Endpoint, error) {
-	return join(home, name, Member{Name: container, Address: ip, Aliases: aliases}, container)
+	return Attachment{Name: name, IPAddress: ip, Aliases: aliases}.Join(home, container)
 }
 
-func join(home storage.Home, name string, member Member, owner string) (*Endpoint, error) {
+// Join claims the container's lease and skips pending static addresses
+// during automatic allocation.
+func (a Attachment) Join(home storage.Home, container string) (*Endpoint, error) {
+	return join(home, a.Name, Member{Name: container, Address: a.IPAddress, Aliases: a.Aliases}, container, a.Reserved)
+}
+
+func join(home storage.Home, name string, member Member, owner string, reserved []netip.Addr) (*Endpoint, error) {
 	dir, err := networkDir(home, name)
 	if err != nil {
 		return nil, err
@@ -154,7 +176,7 @@ func join(home storage.Home, name string, member Member, owner string) (*Endpoin
 		conn: conn, suffix: "." + strings.ToLower(name), done: make(chan struct{}),
 		self: member,
 	}
-	err = e.claim(dir, owner)
+	err = e.claim(dir, owner, reserved)
 	if err != nil {
 		conn.Close()
 		return nil, err

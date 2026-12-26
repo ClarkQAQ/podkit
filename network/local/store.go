@@ -18,6 +18,8 @@ import (
 // DefaultName is the built-in network shared by containers in one home.
 const DefaultName = "podkit"
 
+var ErrNetworkNotFound = errors.New("not found")
+
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*(\.[a-zA-Z0-9][a-zA-Z0-9_-]*)*$`)
 
 func networkDir(home storage.Home, name string) (string, error) {
@@ -52,28 +54,56 @@ func readNetwork(dir string) (Info, error) {
 		return Info{}, err
 	}
 	prefix, err := netip.ParsePrefix(strings.TrimSpace(string(b)))
-	if err != nil || prefix.Bits() != 24 || !pool.Contains(prefix.Addr()) || prefix != prefix.Masked() {
+	if err != nil || !validSubnet(prefix) {
 		return Info{}, fmt.Errorf("invalid subnet for network %q", name)
 	}
 	return Info{Name: name, Subnet: prefix, Members: []Member{}}, nil
 }
 
-func newNetwork(name string, nets []Info) (Info, error) {
-	var taken [256]bool
+func validSubnet(subnet netip.Prefix) bool {
+	if !subnet.Addr().Is4() || subnet != subnet.Masked() || subnet.Bits() > 30 {
+		return false
+	}
+	// These destinations are handled inside the guest or virtual gateway.
+	for _, reserved := range []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("10.0.2.0/24"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+	} {
+		if subnet.Overlaps(reserved) {
+			return false
+		}
+	}
+	return true
+}
+
+func newNetwork(name string, nets []Info, subnet netip.Prefix) (Info, error) {
+	if subnet != (netip.Prefix{}) && !validSubnet(subnet) {
+		return Info{}, fmt.Errorf("invalid subnet %s for network %q", subnet, name)
+	}
 	for _, n := range nets {
 		if strings.EqualFold(n.Name, name) {
 			return Info{}, fmt.Errorf("network %q already exists", name)
 		}
-		taken[n.Subnet.Addr().As4()[2]] = true
-	}
-	for i, used := range taken {
-		if !used {
-			ip := pool.Addr().As4()
-			ip[2] = byte(i)
-			return Info{Name: name, Subnet: netip.PrefixFrom(netip.AddrFrom4(ip), 24), Members: []Member{}}, nil
+		if subnet.Overlaps(n.Subnet) {
+			return Info{}, fmt.Errorf("subnet %s overlaps network %q (%s)", subnet, n.Name, n.Subnet)
 		}
 	}
-	return Info{}, errors.New("no free local subnets")
+	if !subnet.IsValid() {
+		ip := pool.Addr().As4()
+		for i := range 256 {
+			ip[2] = byte(i)
+			candidate := netip.PrefixFrom(netip.AddrFrom4(ip), 24)
+			if !slices.ContainsFunc(nets, func(n Info) bool { return n.Subnet.Overlaps(candidate) }) {
+				subnet = candidate
+				break
+			}
+		}
+		if !subnet.IsValid() {
+			return Info{}, errors.New("no free local subnets")
+		}
+	}
+	return Info{Name: name, Subnet: subnet, Members: []Member{}}, nil
 }
 
 func saveNetwork(root string, info Info) error {
@@ -96,7 +126,7 @@ func withNetworks(root string, persist bool, fn func([]Info) error) error {
 			return err
 		}
 	} else if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-		info, err := newNetwork(DefaultName, nil)
+		info, err := newNetwork(DefaultName, nil, netip.Prefix{})
 		if err != nil {
 			return err
 		}
@@ -124,7 +154,7 @@ func withNetworks(root string, persist bool, fn func([]Info) error) error {
 		}
 		// Existing homes may already use the first /24 for a custom network.
 		if !hasDefault {
-			info, err := newNetwork(DefaultName, nets)
+			info, err := newNetwork(DefaultName, nets, netip.Prefix{})
 			if err != nil {
 				return err
 			}
@@ -142,6 +172,11 @@ func withNetworks(root string, persist bool, fn func([]Info) error) error {
 
 // Create reserves a /24 subnet in the selected home.
 func Create(home storage.Home, name string) (Info, error) {
+	return CreateSubnet(home, name, netip.Prefix{})
+}
+
+// CreateSubnet reserves an IPv4 subnet. A zero prefix selects a free /24.
+func CreateSubnet(home storage.Home, name string, subnet netip.Prefix) (Info, error) {
 	dir, err := networkDir(home, name)
 	if err != nil {
 		return Info{}, err
@@ -153,7 +188,7 @@ func Create(home storage.Home, name string) (Info, error) {
 	var info Info
 	err = withNetworks(root, true, func(nets []Info) error {
 		var err error
-		info, err = newNetwork(name, nets)
+		info, err = newNetwork(name, nets, subnet)
 		if err != nil {
 			return err
 		}
@@ -211,7 +246,7 @@ func onNetwork(dir string, join bool, fn func(Info) error) error {
 						return visit(n)
 					}
 				}
-				return fmt.Errorf("network %q not found", name)
+				return fmt.Errorf("network %q %w", name, ErrNetworkNotFound)
 			})
 		}
 	}
@@ -223,7 +258,7 @@ func onNetwork(dir string, join bool, fn func(Info) error) error {
 		return visit(info)
 	})
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("network %q not found", name)
+		return fmt.Errorf("network %q %w", name, ErrNetworkNotFound)
 	}
 	return err
 }
@@ -259,9 +294,30 @@ func Remove(home storage.Home, name string) error {
 	})
 }
 
+// CheckContainerAddress validates an address without changing a running
+// container's lease. Joining repeats the check while creating the new lease.
+func CheckContainerAddress(home storage.Home, name, container string, ip netip.Addr) error {
+	dir, err := networkDir(home, name)
+	if err != nil {
+		return err
+	}
+	base := storage.Home(filepath.Dir(filepath.Dir(dir)))
+	return filelock.WithStore(base.Path("oci"), os.O_RDONLY, func() error {
+		return onNetwork(dir, false, func(info Info) error {
+			taken, _, err := reservedAddresses(base, info, container)
+			if err != nil {
+				return err
+			}
+			info.Members = slices.DeleteFunc(info.Members, func(m Member) bool { return m.Name == container })
+			_, err = allocate(info, Member{Name: container, Address: ip}, taken)
+			return err
+		})
+	})
+}
+
 // Acquire the store lock before the network lock so a slow image open
 // does not stall DNS and traffic on existing networks.
-func (e *Endpoint) claim(dir, owner string) error {
+func (e *Endpoint) claim(dir, owner string, reserved []netip.Addr) error {
 	base := storage.Home(filepath.Dir(filepath.Dir(dir)))
 	assign := func(info Info) error {
 		taken, saved, err := reservedAddresses(base, info, owner)
@@ -270,6 +326,9 @@ func (e *Endpoint) claim(dir, owner string) error {
 		}
 		if !e.self.Address.IsValid() {
 			e.self.Address = saved
+			for _, addr := range reserved {
+				taken[addr] = "reserved"
+			}
 		}
 		addr, err := allocate(info, e.self, taken)
 		if err != nil {
@@ -312,19 +371,25 @@ func reservedAddresses(home storage.Home, info Info, owner string) (map[netip.Ad
 			return nil, saved, err
 		}
 		var cfg struct {
-			Network string     `json:"network"`
-			IP      netip.Addr `json:"ip_address"`
+			Network  string       `json:"network"`
+			IP       netip.Addr   `json:"ip_address"`
+			Networks []Attachment `json:"networks"`
 		}
 		if err := json.Unmarshal(b, &cfg); err != nil {
 			return nil, saved, fmt.Errorf("%s: %w", path, err)
 		}
-		if !strings.EqualFold(cfg.Network, info.Name) || !info.Subnet.Contains(cfg.IP) {
-			continue
+		if len(cfg.Networks) == 0 {
+			cfg.Networks = []Attachment{{Name: cfg.Network, IPAddress: cfg.IP}}
 		}
-		if sameContainer(dir, entry, owner) {
-			saved = cfg.IP
-		} else {
-			taken[cfg.IP] = entry.Name()
+		for _, conn := range cfg.Networks {
+			if !strings.EqualFold(conn.Name, info.Name) || !info.Subnet.Contains(conn.IPAddress) {
+				continue
+			}
+			if sameContainer(dir, entry, owner) {
+				saved = conn.IPAddress
+			} else {
+				taken[conn.IPAddress] = entry.Name()
+			}
 		}
 	}
 	return taken, saved, nil

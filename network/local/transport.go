@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -17,11 +18,31 @@ const tokenSize = 32
 
 var loopback = netip.MustParseAddr("127.0.0.1")
 
-func (t *Endpoint) Address() netip.Addr { return t.self.Address }
+func (t *Endpoint) Address() netip.Addr  { return t.self.Address }
+func (t *Endpoint) Subnet() netip.Prefix { return t.subnet }
 
 // Claim the entire local pool so traffic for other networks cannot fall
 // through to the host's default route.
-func (t *Endpoint) Routes() []netip.Prefix { return []netip.Prefix{pool} }
+func (t *Endpoint) Routes() []netip.Prefix {
+	if !pool.Contains(t.subnet.Addr()) || t.subnet.Bits() < pool.Bits() {
+		return []netip.Prefix{pool, t.subnet}
+	}
+	return []netip.Prefix{pool}
+}
+
+// CheckHostRoute keeps explicitly assigned subnets outside the automatic
+// pool isolated, even if another project created one after this guest joined.
+// Only new outbound host connections need to check the current subnet list.
+func (t *Endpoint) CheckHostRoute(dst netip.Addr) error {
+	return withNetworks(filepath.Dir(t.dir), false, func(nets []Info) error {
+		for _, n := range nets {
+			if n.Subnet.Contains(dst) {
+				return fmt.Errorf("%s belongs to local network %q", dst, n.Name)
+			}
+		}
+		return nil
+	})
+}
 
 func (t *Endpoint) SetReceiver(f func([]byte)) {
 	t.mu.Lock()

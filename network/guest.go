@@ -3,6 +3,8 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/netip"
 	"sync"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -27,7 +29,7 @@ const GuestTXQueueLen = 256
 type Guest struct {
 	*stack.Stack
 	Gateway *Gateway
-	link    *channel.Endpoint
+	links   []*channel.Endpoint
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 }
@@ -78,28 +80,27 @@ func (g *Guest) configure(ctx context.Context, cfg *Config) error {
 	if cfg.Tunnel != nil {
 		mtu = 1280
 	}
-	g.link = channel.New(GuestTXQueueLen, mtu, "")
-	if e := g.CreateNICWithOptions(2, g.link, stack.NICOptions{Name: "eth0"}); e != nil {
-		return errors.New(e.String())
+	addr := netip.PrefixFrom(cfg.GuestAddress(), 32)
+	if t, ok := cfg.Tunnel.(SubnetTunnel); ok && len(cfg.ExtraTunnels) > 0 {
+		addr = netip.PrefixFrom(addr.Addr(), t.Subnet().Bits())
 	}
-	addr := tcpip.AddrFrom4(gateway.guestAddress()).WithPrefix()
-	a := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: addr}
-	if e := g.AddProtocolAddress(2, a, stack.AddressProperties{}); e != nil {
-		return errors.New(e.String())
+	link, err := g.addLink(ctx, addr, mtu, func(data []byte) {
+		gateway.Send(ethernet(0x0800, data, gatewayMAC))
+	})
+	if err != nil {
+		return err
 	}
 	g.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 2})
-	g.wg.Go(func() {
-		for {
-			p := g.link.ReadContext(ctx)
-			if p == nil {
-				return
-			}
-			v := p.ToView()
-			gateway.Send(ethernet(0x0800, v.AsSlice(), gatewayMAC))
-			v.Release()
-			p.DecRef()
+	for _, t := range cfg.ExtraTunnels {
+		if !t.Address().Is4() || !t.Subnet().Contains(t.Address()) {
+			return fmt.Errorf("tunnel address %s outside IPv4 subnet %s", t.Address(), t.Subnet())
 		}
-	})
+		nic, err := g.addLink(ctx, netip.PrefixFrom(t.Address(), t.Subnet().Bits()), 1280, t.SendIPv4)
+		if err != nil {
+			return err
+		}
+		t.SetReceiver(func(data []byte) { injectIPv4(nic, append([]byte(nil), data...)) })
+	}
 	g.wg.Go(func() {
 		for {
 			select {
@@ -111,9 +112,7 @@ func (g *Guest) configure(ctx context.Context, cfg *Config) error {
 					if gateway.Receive(frame) < 14 {
 						continue
 					}
-					p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame[14:])})
-					g.link.InjectInbound(ipv4.ProtocolNumber, p)
-					p.DecRef()
+					injectIPv4(link, frame[14:])
 				}
 			}
 		}
@@ -121,15 +120,57 @@ func (g *Guest) configure(ctx context.Context, cfg *Config) error {
 	return nil
 }
 
+func injectIPv4(link *channel.Endpoint, data []byte) {
+	p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data)})
+	link.InjectInbound(ipv4.ProtocolNumber, p)
+	p.DecRef()
+}
+
+func (g *Guest) addLink(ctx context.Context, addr netip.Prefix, mtu uint32, send func([]byte)) (*channel.Endpoint, error) {
+	index := len(g.links)
+	id := tcpip.NICID(index + 2)
+	mac := guestMAC
+	mac[4] += byte(index >> 8)
+	mac[5] += byte(index)
+	link := channel.New(GuestTXQueueLen, mtu, tcpip.LinkAddress(mac[:]))
+	g.links = append(g.links, link)
+	if e := g.CreateNICWithOptions(id, link, stack.NICOptions{Name: fmt.Sprintf("eth%d", index)}); e != nil {
+		return nil, errors.New(e.String())
+	}
+	a := tcpip.AddressWithPrefix{Address: tcpip.AddrFrom4(addr.Addr().As4()), PrefixLen: addr.Bits()}
+	if e := g.AddProtocolAddress(id, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: a}, stack.AddressProperties{}); e != nil {
+		return nil, errors.New(e.String())
+	}
+	if a.PrefixLen < 32 {
+		g.AddRoute(tcpip.Route{Destination: a.Subnet(), NIC: id})
+	}
+	g.wg.Go(func() {
+		for {
+			p := link.ReadContext(ctx)
+			if p == nil {
+				return
+			}
+			v := p.ToView()
+			send(v.AsSlice())
+			v.Release()
+			p.DecRef()
+		}
+	})
+	return link, nil
+}
+
 func (g *Guest) Close() {
 	g.cancel()
 	g.wg.Wait()
 	if g.Gateway != nil {
+		for _, t := range g.Gateway.cfg.ExtraTunnels {
+			t.SetReceiver(nil)
+		}
 		g.Gateway.Close()
 	}
 	g.Stack.Close()
-	if g.link != nil {
-		g.link.Close()
+	for _, link := range g.links {
+		link.Close()
 	}
 	g.Stack.Wait()
 }

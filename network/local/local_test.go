@@ -1,6 +1,7 @@
 package local
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -12,6 +13,78 @@ import (
 
 	"github.com/ClarkQAQ/podkit/storage"
 )
+
+func TestExplicitSubnet(t *testing.T) {
+	home := storage.Home(t.TempDir())
+	if _, err := Inspect(home, "missing"); !errors.Is(err, ErrNetworkNotFound) {
+		t.Fatal(err)
+	}
+	peer, err := Join(home, DefaultName, "outside")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	for _, subnet := range []string{"::/64", "10.0.2.0/23", "172.17.0.7/24", "172.17.0.0/31", "10.89.0.0/23"} {
+		if _, err := CreateSubnet(home, "bad", netip.MustParsePrefix(subnet)); err == nil {
+			t.Errorf("accepted %s", subnet)
+		}
+	}
+	prefix := netip.MustParsePrefix("172.22.2.0/23")
+	if _, err := CreateSubnet(home, "large", prefix); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := Inspect(home, "large"); err != nil || info.Subnet != prefix {
+		t.Fatalf("subnet not preserved: %v, %v", info, err)
+	}
+	for _, subnet := range []string{"172.22.3.64/26", "172.22.0.0/20"} {
+		if _, err := CreateSubnet(home, "overlap", netip.MustParsePrefix(subnet)); err == nil {
+			t.Errorf("accepted overlapping %s", subnet)
+		}
+	}
+	for _, ip := range []string{"172.22.2.255", "172.22.3.0", "172.22.3.1"} {
+		a := netip.MustParseAddr(ip)
+		if peer.CheckHostRoute(a) == nil {
+			t.Fatalf("peer can reach %v through the host", a)
+		}
+		e, err := JoinContainer(home, "large", "dev", a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckContainerAddress(home, "large", "dev", a); err != nil {
+			t.Errorf("self collision: %v", err)
+		}
+		if err := CheckContainerAddress(home, "large", "other", a); err == nil {
+			t.Error("live IP was free")
+		}
+		e.Close()
+	}
+	if err := peer.CheckHostRoute(netip.MustParseAddr("192.0.2.1")); err != nil {
+		t.Fatalf("unrelated host route: %v", err)
+	}
+	if _, err := CreateSubnet(home, "tiny", netip.MustParsePrefix("10.89.1.64/30")); err != nil {
+		t.Fatal(err)
+	}
+	for _, ip := range []string{"10.89.1.64", "10.89.1.65", "10.89.1.67", "10.89.1.68"} {
+		if err := CheckContainerAddress(home, "tiny", "dev", netip.MustParseAddr(ip)); err == nil {
+			t.Errorf("accepted %s", ip)
+		}
+	}
+	e, err := Join(home, "tiny", "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if e.Address().String() != "10.89.1.66" {
+		t.Fatal(e.Address())
+	}
+	if extra, err := Join(home, "tiny", "two"); err == nil {
+		extra.Close()
+		t.Fatal("allocated an address on a full subnet")
+	}
+	if n, err := Create(home, "other"); err != nil || n.Subnet.String() != "10.89.2.0/24" {
+		t.Fatalf("automatic allocation: %v, %v", n, err)
+	}
+}
 
 func TestNetworkLifecycle(t *testing.T) {
 	home := storage.Home(t.TempDir())

@@ -38,10 +38,31 @@ func transportPair(t *testing.T) (storage.Home, *Endpoint, *Endpoint) {
 }
 
 func TestTransportGuests(t *testing.T) {
+	testTransportGuests(t, false)
+}
+
+func TestSecondaryInterface(t *testing.T) {
+	testTransportGuests(t, true)
+}
+
+func testTransportGuests(t *testing.T, secondary bool) {
 	home, a, b := transportPair(t)
 	open := func(t *testing.T, tr *Endpoint) *network.Guest {
 		t.Helper()
-		g, err := network.OpenGuest(t.Context(), &network.Config{Tunnel: tr})
+		cfg := &network.Config{Tunnel: tr}
+		if secondary && tr == a {
+			if _, err := CreateSubnet(home, "front", netip.MustParsePrefix("172.22.16.0/20")); err != nil {
+				t.Fatal(err)
+			}
+			front, err := Join(home, "front", "client", "public")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { front.Close() })
+			cfg.Tunnel = front
+			cfg.ExtraTunnels = []network.SubnetTunnel{tr}
+		}
+		g, err := network.OpenGuest(t.Context(), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,6 +82,15 @@ func TestTransportGuests(t *testing.T) {
 			ips, err := resolver.LookupNetIP(ctx, "ip4", name)
 			if err != nil || !slices.Equal(ips, []netip.Addr{b.Address()}) {
 				t.Fatalf("resolve %s: %v, %v", name, ips, err)
+			}
+		}
+		if secondary {
+			ips, err := resolver.LookupNetIP(ctx, "ip4", "public.front.")
+			if err != nil || len(ips) != 1 || ips[0].String() != "172.22.16.2" {
+				t.Fatalf("primary interface resolution: %v, %v", ips, err)
+			}
+			if ips, _, err := b.LookupIPv4(ctx, "public"); len(ips) != 0 || err != nil {
+				t.Fatalf("alias escaped its network: %v, %v", ips, err)
 			}
 		}
 		for name, want := range map[string]bool{"unknown": true, "missing.mesh": true, "example.com": false} {

@@ -39,6 +39,9 @@ type Transport interface {
 type Config struct {
 	Tunnel    Tunnel
 	Transport Transport
+	// ExtraTunnels attach directly routed interfaces after eth0. The first
+	// interface remains the default route, including for external DNS.
+	ExtraTunnels []SubnetTunnel
 	// RemoteDNS resolves each guest A query to a synthetic address. The
 	// destination hostname is passed to Transport when a flow opens.
 	RemoteDNS    bool
@@ -274,7 +277,13 @@ func (g *Gateway) destination(addr tcpip.Address) (string, error) {
 			return name, nil
 		}
 	}
-	return netip.AddrFrom4(ip).String(), nil
+	dst := netip.AddrFrom4(ip)
+	if local, ok := g.cfg.Tunnel.(interface{ CheckHostRoute(netip.Addr) error }); ok {
+		if err := local.CheckHostRoute(dst); err != nil {
+			return "", err
+		}
+	}
+	return dst.String(), nil
 }
 func (g *Gateway) dial(network string, addr tcpip.Address, port uint16) (net.Conn, error) {
 	host, e := g.destination(addr)

@@ -176,9 +176,9 @@ func (g *Gateway) dns(query []byte) []byte {
 			name := strings.TrimSuffix(strings.ToLower(q.Name.String()), ".")
 			var ips [][4]byte
 			var viaTunnel bool
-			if t := g.cfg.Tunnel; t != nil {
+			if g.cfg.Tunnel != nil || len(g.cfg.ExtraTunnels) != 0 {
 				ctx, cancel := context.WithTimeout(g.ctx, 5*time.Second)
-				resolved, handled, err := t.LookupIPv4(ctx, name)
+				resolved, handled, err := g.cfg.lookupTunnelIPv4(ctx, name)
 				cancel()
 				viaTunnel = handled
 				if handled {

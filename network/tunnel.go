@@ -16,6 +16,31 @@ type Tunnel interface {
 	LookupIPv4(context.Context, string) (addresses []netip.Addr, handled bool, err error)
 }
 
+type SubnetTunnel interface {
+	Tunnel
+	Subnet() netip.Prefix
+}
+
+func (cfg Config) lookupTunnelIPv4(ctx context.Context, name string) ([]netip.Addr, bool, error) {
+	var handled bool
+	if cfg.Tunnel != nil {
+		ips, ok, err := cfg.Tunnel.LookupIPv4(ctx, name)
+		if err != nil || len(ips) > 0 {
+			return ips, ok, err
+		}
+		handled = ok
+	}
+	// A negative answer for a local name is scoped to that network.
+	for _, t := range cfg.ExtraTunnels {
+		ips, ok, err := t.LookupIPv4(ctx, name)
+		if err != nil || len(ips) > 0 {
+			return ips, ok, err
+		}
+		handled = handled || ok
+	}
+	return nil, handled, nil
+}
+
 func (g *Gateway) tunnelPacket(p []byte) bool {
 	t := g.cfg.Tunnel
 	if t == nil {
