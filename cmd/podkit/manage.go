@@ -190,15 +190,32 @@ func (o listOptions) printContainers(out io.Writer, home storage.Home) error {
 			return err
 		}
 		ref, _, _ := strings.Cut(shortRef(c.Reference), "@")
-		network, _, proxy := strings.Cut(cfg.Network, "://")
-		if proxy && (network == "ws" || network == "wss") {
-			network = "wisp"
-		}
 		net := containerNetwork(c, cfg)
+		network, ip := net.columns(cfg)
 		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.Name, ref, o.imageID(c.Digest), status,
-			cmp.Or(network, "-"), cmp.Or(net.IPAddress, "-"), byteSize(c.Size), strings.Join(net.Ports, ", "), c.Platform)
+			network, ip, byteSize(c.Size), strings.Join(net.Ports, ", "), c.Platform)
 	}
 	return nil
+}
+
+func (info networkInfo) columns(cfg launchConfig) (string, string) {
+	if len(info.Networks) == 0 {
+		name, _, proxy := strings.Cut(cfg.Network, "://")
+		if proxy && (name == "ws" || name == "wss") {
+			name = "wisp"
+		}
+		return cmp.Or(name, "-"), cmp.Or(info.IPAddress, "-")
+	}
+	var names, ips []string
+	for _, n := range info.Networks {
+		ip := "-"
+		if n.IPAddress.IsValid() {
+			ip = n.IPAddress.String()
+		}
+		names = append(names, n.Name)
+		ips = append(ips, ip)
+	}
+	return strings.Join(names, ","), strings.Join(ips, ",")
 }
 
 func inspect(action string, home storage.Home, target, platform string) error {

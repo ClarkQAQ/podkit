@@ -2,13 +2,98 @@ package main
 
 import (
 	"encoding/json"
+	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ClarkQAQ/podkit/network/local"
 	"github.com/ClarkQAQ/podkit/oci"
 	"github.com/ClarkQAQ/podkit/storage"
 )
+
+func TestMultipleNetworkContainer(t *testing.T) {
+	home := storage.Home(t.TempDir())
+	ref := cacheAlpine(t, string(home), `{"os":"linux","architecture":"arm64"}`)
+	if _, err := local.Create(home, "front"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := local.CreateSubnet(home, "back", netip.MustParsePrefix("172.23.0.0/20")); err != nil {
+		t.Fatal(err)
+	}
+	ip := netip.MustParseAddr("172.23.5.0")
+	cfg := launchConfig{
+		Args: []string{"sleep", "120"}, Hostname: "origin",
+		Networks: []local.Attachment{
+			{Name: "front", Aliases: []string{"public"}, Reserved: []netip.Addr{netip.MustParseAddr("10.89.1.2")}},
+			{Name: "back", IPAddress: ip, Aliases: []string{"private"}},
+		},
+	}
+	other, err := local.JoinContainer(home, "back", "taken", ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if endpoints, err := cfg.joinNetworks(home, "api", false); err == nil {
+		endpoints.Close()
+		t.Fatal("joined both networks despite a conflicting IP")
+	}
+	if n, err := local.Inspect(home, "front"); err != nil || len(n.Members) != 0 {
+		t.Fatalf("leaked network lease: %v, %v", n, err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if c, err := oci.InspectContainer(home, "api"); err == nil && c.Running {
+			if err := stopContainer(c, 0); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if err := startDetached(t.Context(), home, "api", ref, "", cfg); err != nil {
+		t.Fatal(err)
+	}
+	cli := func(want string, args ...string) {
+		t.Helper()
+		checkCLI(t, string(home), 0, want, append([]string{"--home", "."}, args...)...)
+	}
+	check := func(running bool) {
+		t.Helper()
+		c, err := oci.InspectContainer(home, "api")
+		if err != nil || c.Running != running {
+			t.Fatalf("container state: %+v, %v", c, err)
+		}
+		saved, err := readLaunch(c.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := containerNetwork(c, saved)
+		if len(n.Networks) != 2 || n.IPAddress != "10.89.1.3" || len(n.Networks[0].Reserved) != 0 || n.Networks[1].IPAddress != ip ||
+			n.Networks[0].RequestedIP.IsValid() || n.Networks[1].RequestedIP != ip {
+			t.Fatalf("network configuration: %+v", n)
+		}
+		var table strings.Builder
+		if err := (listOptions{all: !running}).printContainers(&table, home); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(table.String(), "\tfront,back\t10.89.1.3,172.23.5.0\t") {
+			t.Fatal(table.String())
+		}
+		for _, a := range n.Networks {
+			if err := local.CheckContainerAddress(home, a.Name, "other", a.IPAddress); err == nil {
+				t.Errorf("%s is not reserved", a.IPAddress)
+			}
+		}
+	}
+	check(true)
+	cli("10.89.1.3/24 eth0\n172.23.5.0/20 eth1\n", "exec", "api", "sh", "-ec",
+		`ip -4 addr | awk '$1 == "inet" && $NF ~ /^eth/ {print $2, $NF}'`)
+	cli("api\n", "stop", "-t", "0", "api")
+	check(false)
+	cli("api\n", "start", "api")
+	check(true)
+}
 
 const eth0IPv4 = `ip -4 a | awk '$1 == "inet" && $NF == "eth0" { print $2 }'`
 

@@ -6,11 +6,48 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"text/tabwriter"
 
 	"github.com/ClarkQAQ/podkit/network/local"
 	"github.com/ClarkQAQ/podkit/storage"
 )
+
+type localEndpoints []*local.Endpoint
+
+func (endpoints localEndpoints) Close() error {
+	var err error
+	for _, e := range endpoints {
+		err = errors.Join(err, e.Close())
+	}
+	return err
+}
+
+func (cfg *launchConfig) joinNetworks(home storage.Home, name string, resume bool) (localEndpoints, error) {
+	attachments := slices.Clone(cfg.Networks)
+	if len(attachments) == 0 {
+		attachments = []local.Attachment{{Name: cfg.Network, IPAddress: cfg.IPAddress, Aliases: cfg.NetworkAliases}}
+	}
+	var endpoints localEndpoints
+	for i, n := range attachments {
+		if !resume {
+			attachments[i].RequestedIP = n.IPAddress
+		}
+		n.Aliases = launchConfig{Hostname: cfg.Hostname, NetworkAliases: n.Aliases}.dnsAliases(name)
+		e, err := n.Join(home, name)
+		if err != nil {
+			return nil, errors.Join(err, endpoints.Close())
+		}
+		endpoints = append(endpoints, e)
+		attachments[i].IPAddress = e.Address()
+		attachments[i].Reserved = nil
+	}
+	if len(cfg.Networks) > 0 {
+		cfg.Networks = attachments
+	}
+	cfg.Network, cfg.IPAddress, cfg.NetworkAliases = attachments[0].Name, attachments[0].IPAddress, attachments[0].Aliases
+	return endpoints, nil
+}
 
 const networkUsage = `podkit network create NAME
 podkit network ls [-q]

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -205,6 +206,15 @@ func execute(action string, args []string) (int, error) {
 			}
 		}
 	})
+	var parent io.Reader = os.Stdin
+	if os.Getenv(workerEnv) == "compose" {
+		input := bufio.NewReader(os.Stdin)
+		settings, err := readWorkerSettings(input)
+		if err != nil {
+			return 1, err
+		}
+		launch, parent = settings, input
+	}
 	if launch.Detached && !isWorker() {
 		return detach(action, args)
 	}
@@ -238,7 +248,9 @@ func execute(action string, args []string) (int, error) {
 	if *trace {
 		cfg.Trace = &traceOutput
 	}
-	if imageMode && launch.Network == "" {
+	if len(launch.Networks) > 0 {
+		launch.Network = launch.Networks[0].Name
+	} else if imageMode && launch.Network == "" {
 		launch.Network = local.DefaultName
 	}
 	var localNetwork bool
@@ -268,7 +280,7 @@ func execute(action string, args []string) (int, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	watchParent(ctx, cancel)
+	watchParent(ctx, cancel, parent)
 	var active atomic.Pointer[podkit.Process]
 	interrupts := make(chan os.Signal, 1)
 	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
@@ -303,15 +315,17 @@ func execute(action string, args []string) (int, error) {
 			return 1, err
 		}
 	}
-	var endpoint *local.Endpoint
+	var endpoints localEndpoints
 	if localNetwork {
-		endpoint, err = local.JoinContainer(home, launch.Network, opts.Name, launch.IPAddress, launch.dnsAliases(opts.Name)...)
+		endpoints, err = launch.joinNetworks(home, opts.Name, resume)
 		if err != nil {
 			return 1, err
 		}
-		defer endpoint.Close()
-		launch.IPAddress = endpoint.Address()
-		cfg.Network = &network.Config{Tunnel: endpoint}
+		defer endpoints.Close()
+		cfg.Network = &network.Config{Tunnel: endpoints[0]}
+		for _, endpoint := range endpoints[1:] {
+			cfg.Network.ExtraTunnels = append(cfg.Network.ExtraTunnels, endpoint)
+		}
 	}
 	if imageMode {
 		progress := pullOutput{out: os.Stderr, tty: progressTTY()}
@@ -344,6 +358,7 @@ func execute(action string, args []string) (int, error) {
 	var published networkInfo
 	if cfg.Network != nil {
 		published.IPAddress = cfg.Network.GuestAddress().String()
+		published.Networks = launch.Networks
 	}
 	for _, mapping := range ports {
 		port, err := vm.Publish(mapping.network, mapping.host, mapping.guest)
@@ -435,9 +450,7 @@ func execute(action string, args []string) (int, error) {
 	if closeSession != nil {
 		closeSession()
 	}
-	if endpoint != nil {
-		err = errors.Join(err, endpoint.Close())
-	}
+	err = errors.Join(err, endpoints.Close())
 	if *stats {
 		fmt.Fprintf(stderr, "%+v\n", vm.Stats())
 	}

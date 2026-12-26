@@ -15,12 +15,14 @@ import (
 	"time"
 
 	"github.com/ClarkQAQ/podkit"
+	"github.com/ClarkQAQ/podkit/network/local"
 	"github.com/ClarkQAQ/podkit/oci"
 )
 
 type networkInfo struct {
-	Ports     []string `json:"ports,omitempty"`
-	IPAddress string   `json:"ip_address,omitempty"`
+	Ports     []string           `json:"ports,omitempty"`
+	IPAddress string             `json:"ip_address,omitempty"`
+	Networks  []local.Attachment `json:"networks,omitempty"`
 }
 
 type session struct {
@@ -48,7 +50,7 @@ func containerNetwork(c oci.ContainerInfo, cfg launchConfig) networkInfo {
 			return s.networkInfo
 		}
 	}
-	info := networkInfo{Ports: cfg.Ports}
+	info := networkInfo{Ports: cfg.Ports, Networks: cfg.Networks}
 	if cfg.IPAddress.IsValid() {
 		info.IPAddress = cfg.IPAddress.String()
 	}

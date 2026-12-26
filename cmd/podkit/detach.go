@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/ClarkQAQ/podkit/storage"
 
 	"golang.org/x/term"
 )
@@ -23,6 +26,16 @@ var (
 
 func isWorker() bool { return os.Getenv(workerEnv) != "" }
 
+func readWorkerSettings(r *bufio.Reader) (launchConfig, error) {
+	// Consume the whole line, including the delimiter, before reading the ACK.
+	data, err := r.ReadBytes('\n')
+	var cfg launchConfig
+	if err == nil {
+		err = json.Unmarshal(data, &cfg)
+	}
+	return cfg, err
+}
+
 func progressTTY() bool {
 	if isWorker() {
 		return os.Getenv(workerEnv) == "tty"
@@ -32,14 +45,17 @@ func progressTTY() bool {
 
 // Until the parent acknowledges readiness, losing its pipe cancels the
 // pull or VM startup even if the parent was killed without handling signals.
-func watchParent(ctx context.Context, cancel context.CancelFunc) {
+func watchParent(ctx context.Context, cancel context.CancelFunc, input io.Reader) {
 	if !isWorker() {
 		return
 	}
 	go func() {
 		var ack [1]byte
-		_, err := io.ReadFull(os.Stdin, ack[:])
+		_, err := io.ReadFull(input, ack[:])
 		os.Stdin.Close()
+		if err == nil && ack[0] != 1 {
+			err = errors.New("invalid worker acknowledgement")
+		}
 		if err != nil && ctx.Err() == nil {
 			cancel()
 		}
@@ -79,6 +95,42 @@ func relayDiagnostics(r io.Reader) error {
 }
 
 func detach(action string, args []string) (int, error) {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return spawnWorker(ctx, action, args, nil, true)
+}
+
+// startDetached uses the same worker and readiness handshake as run -d.
+// Pass the service's launch settings through the input pipe before the ACK.
+func startDetached(ctx context.Context, home storage.Home, name, ref, platform string, cfg launchConfig) error {
+	args := []string{"--home", string(home), "-d", "--pull", "never"}
+	if platform != "" {
+		args = append(args, "--platform", platform)
+	}
+	action := "start"
+	var settings *launchConfig
+	if ref == "" {
+		args = append(args, name)
+	} else {
+		action = "run"
+		cfg.Detached = true
+		settings = &cfg
+		args = append(args, "--name", name, ref)
+	}
+	code, err := spawnWorker(ctx, action, args, settings, false)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("starting %s: worker exited with status %d", name, code)
+	}
+	return nil
+}
+
+func spawnWorker(ctx context.Context, action string, args []string, settings *launchConfig, printName bool) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 1, err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return 1, err
@@ -102,10 +154,10 @@ func detach(action string, args []string) (int, error) {
 	defer diagnostics.Close()
 	defer stderr.Close()
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
 	mode := "plain"
-	if progressTTY() {
+	if settings != nil {
+		mode = "compose"
+	} else if progressTTY() {
 		mode = "tty"
 	}
 	argv := append([]string{exe}, workerPrefix...)
@@ -124,6 +176,14 @@ func detach(action string, args []string) (int, error) {
 	stop := context.AfterFunc(ctx, func() { ack.Close() })
 	defer stop()
 
+	if settings != nil {
+		if err := json.NewEncoder(ack).Encode(settings); err != nil {
+			ack.Close()
+			diagnostics.Close()
+			child.Wait()
+			return 1, err
+		}
+	}
 	// Keep progress and diagnostics on stderr. Only the worker can write a
 	// readiness record on stdout, after publishing its session and ports.
 	copyErr := relayDiagnostics(diagnostics)
@@ -134,7 +194,9 @@ func detach(action string, args []string) (int, error) {
 		_, err = ack.Write([]byte{1})
 		if err == nil {
 			child.Release()
-			fmt.Println(name)
+			if printName {
+				fmt.Println(name)
+			}
 			return 0, nil
 		}
 	}

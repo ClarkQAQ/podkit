@@ -9,28 +9,32 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/ClarkQAQ/podkit/network/local"
 )
 
 // Save CLI overrides and the assigned local address. Image defaults come
 // from the pinned manifest on every launch.
 type launchConfig struct {
-	Detached       bool              `json:"detached,omitempty"`
-	Interactive    bool              `json:"interactive,omitempty"`
-	Args           []string          `json:"args,omitempty"`
-	Ports          []string          `json:"ports,omitempty"`
-	Env            map[string]string `json:"env,omitempty"`
-	Mounts         mounts            `json:"mounts,omitempty"`
-	Hostname       string            `json:"hostname,omitempty"`
-	User           string            `json:"user,omitempty"`
-	Capabilities   uint64            `json:"capabilities,omitempty"`
-	Dir            string            `json:"dir,omitempty"`
-	Network        string            `json:"network,omitempty"`
-	IPAddress      netip.Addr        `json:"ip_address,omitzero"`
-	NetworkAliases []string          `json:"network_aliases,omitempty"`
-	MemoryMiB      int               `json:"memory_mib,omitempty"`
-	CPUs           int               `json:"cpus,omitempty"`
-	Interpret      bool              `json:"interpreter,omitempty"`
-	TTY            *bool             `json:"tty,omitempty"`
+	Service        string             `json:"service,omitempty"`
+	Detached       bool               `json:"detached,omitempty"`
+	Interactive    bool               `json:"interactive,omitempty"`
+	Args           []string           `json:"args,omitzero"`
+	Ports          []string           `json:"ports,omitempty"`
+	Env            map[string]string  `json:"env,omitempty"`
+	Mounts         mounts             `json:"mounts,omitempty"`
+	Hostname       string             `json:"hostname,omitempty"`
+	User           string             `json:"user,omitempty"`
+	Capabilities   uint64             `json:"capabilities,omitempty"`
+	Dir            string             `json:"dir,omitempty"`
+	Network        string             `json:"network,omitempty"`
+	IPAddress      netip.Addr         `json:"ip_address,omitzero"`
+	NetworkAliases []string           `json:"network_aliases,omitempty"`
+	Networks       []local.Attachment `json:"networks,omitempty"`
+	MemoryMiB      int                `json:"memory_mib,omitempty"`
+	CPUs           int                `json:"cpus,omitempty"`
+	Interpret      bool               `json:"interpreter,omitempty"`
+	TTY            *bool              `json:"tty,omitempty"`
 }
 
 func (cfg *launchConfig) addCapability(name string) error {

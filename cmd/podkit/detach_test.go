@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"net/http"
@@ -16,6 +17,21 @@ import (
 )
 
 func init() { workerPrefix = []string{"podkit"} }
+
+func TestWorkerSettingsFrame(t *testing.T) {
+	const prefix = `{"service":"`
+	for _, size := range []int{512, 1536, 8180, 16384} {
+		service := strings.Repeat("a", size-len(prefix)-2)
+		reader := bufio.NewReader(strings.NewReader(prefix + service + "\"}\n\x01"))
+		cfg, err := readWorkerSettings(reader)
+		if err != nil || cfg.Service != service {
+			t.Fatalf("settings length %d: %v", size, err)
+		}
+		if ack, err := reader.ReadByte(); err != nil || ack != 1 {
+			t.Fatalf("settings length %d: ACK %d, %v", size, ack, err)
+		}
+	}
+}
 
 func TestDetachedWorker(t *testing.T) {
 	home := storage.Home(t.TempDir())
