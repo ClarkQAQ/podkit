@@ -110,7 +110,7 @@ func (t *task) closefd(fd int) int64 {
 	delete(t.fds, fd)
 	delete(t.clo, fd)
 	if f.mq != nil && f.mq.PID == t.Group {
-		f.mq.PID = 0
+		f.mq.finishNotify(2)
 	}
 	f.refs--
 	if len(t.locks.Records) != 0 && f.node != nil {

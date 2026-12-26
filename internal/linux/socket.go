@@ -244,7 +244,10 @@ func socketError(e tcpip.Error) int64 {
 }
 
 func (t *task) newSocket(family, kind, proto int) (*socket, int64) {
-	s := &socket{family: family, kind: kind & 15, protocol: proto, pid: t.ID, uid: t.UID, gid: t.GID}
+	if kind & ^(15|cloexec|nonblock) != 0 {
+		return nil, -22
+	}
+	s := &socket{family: family, kind: kind & 15, protocol: proto, pid: t.tgid(), uid: t.UID, gid: t.GID}
 	s.landlock = t.Landlock
 	switch family {
 	case afInet, afInet6:
@@ -291,6 +294,10 @@ func (t *task) newSocket(family, kind, proto int) (*socket, int64) {
 			return nil, -93
 		}
 	case afUnix:
+		if proto != 0 && proto != afUnix {
+			return nil, -93
+		}
+		s.protocol = 0
 		if s.kind != sockStream && s.kind != sockDgram && s.kind != sockSeqPacket {
 			return nil, -94
 		}
@@ -390,7 +397,7 @@ func (s *socket) poll(events uint16) uint16 {
 	if len(s.messages) > 0 || s.shutRead || s.rx != nil && s.rx.ready() {
 		ready |= events & 1
 	}
-	if s.peer != nil && (s.peer.closed || s.peer.shutWrite) {
+	if s.kind != sockDgram && s.peer != nil && (s.peer.closed || s.peer.shutWrite) {
 		ready |= events & (1 | 0x2000)
 		if s.peer.closed {
 			ready |= 16
@@ -484,8 +491,27 @@ func (t *task) putSockAddr(addr, length uint64, b []byte) int64 {
 	if addr == 0 {
 		return 0
 	}
+	return t.putSockValue(addr, length, b, true)
+}
+
+func (t *task) putSockValue(addr, length uint64, b []byte, address bool) int64 {
 	var n [4]byte
-	if !t.Read(length, n[:]) || !t.Write(addr, b[:min(int(le.Uint32(n[:])), len(b))]) || !t.Put32(length, uint32(len(b))) {
+	if !t.Read(length, n[:]) {
+		return -14
+	}
+	limit := int32(le.Uint32(n[:]))
+	if limit < 0 {
+		return -22
+	}
+	copied := min(int(limit), len(b))
+	// Socket addresses report their untruncated length, options report bytes copied.
+	if address && !t.Put32(length, uint32(len(b))) {
+		return -14
+	}
+	if copied > 0 && !t.Write(addr, b[:copied]) {
+		return -14
+	}
+	if !address && !t.Put32(length, uint32(copied)) {
 		return -14
 	}
 	return 0
@@ -747,18 +773,19 @@ func (t *task) acceptSocket(f *file, addr, size, flags uint64) int64 {
 func (t *task) socketcall(num uint64, args [6]uint64) int64 {
 	a, b, c, d, e, g := args[0], args[1], args[2], args[3], args[4], args[5]
 	if num == 198 || num == 199 {
-		if num == 199 && a != afUnix {
-			return -97
-		}
-		s, err := t.newSocket(int(a), int(b), int(c))
+		s, err := t.newSocket(int(int32(a)), int(int32(b)), int(int32(c)))
 		if err != 0 {
 			return err
+		}
+		if num == 199 && s.family != afUnix {
+			s.close()
+			return -95
 		}
 		fd := t.sockFD(s, int(b))
 		if num == 198 || fd < 0 {
 			return fd
 		}
-		other, _ := t.newSocket(int(a), int(b), int(c))
+		other, _ := t.newSocket(s.family, s.kind, s.protocol)
 		s.peer, other.peer = other, s
 		fd2 := t.sockFD(other, int(b))
 		if fd2 < 0 {
@@ -816,7 +843,7 @@ func (t *task) socketcall(num uint64, args [6]uint64) int64 {
 		if err != 0 {
 			return err
 		}
-		return t.putSockAddr(b, c, addr)
+		return t.putSockValue(b, c, addr, true)
 	case 206, 207:
 		return t.socketBuffer(f, b, c, d, e, g, num == 206)
 	case 208, 209:
@@ -1072,8 +1099,15 @@ func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64
 		if peer == nil {
 			return -107
 		}
+		if peer.closed && s.kind == sockDgram {
+			s.peer, s.remote = nil, nil
+			return -111
+		}
 		if peer.closed || peer.shutRead {
 			return -32
+		}
+		if s.kind == sockStream && len(msg.data) == 0 {
+			return 0
 		}
 		for _, r := range msg.rights {
 			r.refs++
@@ -1131,20 +1165,19 @@ func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
 		}
 		msg.data = b[:n]
 		msg.from = s.remote
+	case len(s.messages) > 0 && s.kind == sockStream:
+		msg = s.recvStream(b, peek)
 	case len(s.messages) > 0:
 		front := &s.messages[0]
 		msg = *front
 		total := len(msg.data)
 		n := copy(b, msg.data)
-		msg.truncated = s.kind != sockStream && n < total
+		msg.truncated = n < total
 		msg.data = b[:n]
 		if peek {
 			for _, r := range msg.rights {
 				r.refs++
 			}
-		} else if n < len(front.data) && s.kind == sockStream {
-			front.data = front.data[n:]
-			front.rights = nil
 		} else {
 			*front = message{}
 			s.messages = s.messages[1:]
@@ -1152,7 +1185,7 @@ func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
 		if flags&msgTrunc != 0 && msg.truncated {
 			return msg, int64(total)
 		}
-	case s.peer != nil && (s.peer.closed || s.peer.shutWrite):
+	case s.kind != sockDgram && s.peer != nil && (s.peer.closed || s.peer.shutWrite):
 		return msg, 0
 	case s.peer == nil && s.kind != sockDgram && s.family != afNetlink:
 		return msg, -107
@@ -1160,6 +1193,37 @@ func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
 		return msg, t.sockWait(f, flags, false)
 	}
 	return msg, int64(len(msg.data))
+}
+
+// Unix streams cross send boundaries, but a recvmsg stops at the first
+// SCM_RIGHTS record. A partial read consumes its rights only once.
+func (s *socket) recvStream(b []byte, peek bool) message {
+	msg := message{from: s.messages[0].from}
+	copied, consumed := 0, 0
+	for i := range s.messages {
+		front := &s.messages[i]
+		n := copy(b[copied:], front.data)
+		copied += n
+		msg.rights = front.rights
+		if peek {
+			for _, r := range msg.rights {
+				r.refs++
+			}
+		} else {
+			front.rights = nil
+			front.data = front.data[n:]
+			if len(front.data) == 0 {
+				*front = message{}
+				consumed++
+			}
+		}
+		if copied == len(b) || len(msg.rights) != 0 {
+			break
+		}
+	}
+	s.messages = s.messages[consumed:]
+	msg.data = b[:copied]
+	return msg
 }
 
 func (t *task) socketMessage(f *file, h, flags uint64, write bool) int64 {
@@ -1315,6 +1379,10 @@ func (t *task) socketMessage(f *file, h, flags uint64, write bool) int64 {
 }
 
 func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write bool) int64 {
+	const soRightsNoTrunc = 85 // Last SOL_SOCKET option in Linux 7.3.
+	if level == 1 && (key == 0 || key > soRightsNoTrunc) {
+		return -92 // ENOPROTOOPT
+	}
 	if level == 1 && (key == 66 || key == 67) { // *_TIMEO_NEW and *_TIMEO_OLD share the arm64 timeval layout.
 		key -= 46
 	}
@@ -1336,7 +1404,7 @@ func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write boo
 		for i, v := range filter.DenyType {
 			le.PutUint32(data[4*i:], v)
 		}
-		return t.putSockAddr(ptr, length, data[:])
+		return t.putSockValue(ptr, length, data[:], false)
 	}
 	id := [2]uint64{level, key}
 	var b [16]byte
@@ -1348,6 +1416,24 @@ func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write boo
 			return -14
 		}
 		val := int(le.Uint32(b[:]))
+		if level == 1 {
+			switch key {
+			case 3, 4, 17, 19, 30, 38, 39: // read-only SOL_SOCKET options
+				return -92
+			case 7, 8: // SO_SNDBUF, SO_RCVBUF include kernel bookkeeping.
+				const maxRequest = 4 << 20 // Linux 7.3 reference wmem_max and rmem_max.
+				minimum := 2304            // TCP_SKB_MIN_TRUESIZE on both reference kernels.
+				if key == 7 {
+					minimum *= 2
+				}
+				val = max(minimum, 2*min(val, maxRequest))
+			case 18: // SO_RCVLOWAT
+				val = max(1, min(val, 1<<31-1))
+				if size := s.options[[2]uint64{1, 8}]; s.ep != nil && s.kind == sockStream && size != 0 {
+					val = min(val, size/2)
+				}
+			}
+		}
 		if s.options == nil {
 			s.options = map[[2]uint64]int{}
 		}
@@ -1372,6 +1458,10 @@ func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write boo
 				opts.SetReuseAddress(val != 0)
 			case [2]uint64{1, 6}:
 				opts.SetBroadcast(val != 0)
+			case [2]uint64{1, 7}:
+				opts.SetSendBufferSize(int64(val), true)
+			case [2]uint64{1, 8}:
+				opts.SetReceiveBufferSize(int64(val), true)
 			case [2]uint64{1, 9}:
 				opts.SetKeepAlive(val != 0)
 			case [2]uint64{1, 15}:
@@ -1406,12 +1496,14 @@ func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write boo
 				le.PutUint32(b[4:], peer.uid)
 				le.PutUint32(b[8:], peer.gid)
 			}
-			return t.putSockAddr(ptr, length, b[:12])
+			return t.putSockValue(ptr, length, b[:12], false)
+		case 18, 19:
+			val = max(1, val)
 		case 20, 21:
 			d := s.timeout[key-20]
 			le.PutUint64(b[:], uint64(d/time.Second))
 			le.PutUint64(b[8:], uint64(d%time.Second/time.Microsecond))
-			return t.putSockAddr(ptr, length, b[:])
+			return t.putSockValue(ptr, length, b[:], false)
 		case 30:
 			if s.listening {
 				val = 1
@@ -1423,7 +1515,7 @@ func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write boo
 		}
 	}
 	le.PutUint32(b[:], uint32(val))
-	return t.putSockAddr(ptr, length, b[:4])
+	return t.putSockValue(ptr, length, b[:4], false)
 }
 
 type vsPort uint32

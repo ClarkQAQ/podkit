@@ -176,3 +176,30 @@ ipcs`
 		t.Fatalf("exit=%+v err=%v stdout=%q stderr=%q", result, err, out, stderr)
 	}
 }
+
+func TestSysVControlLayouts(t *testing.T) {
+	for _, test := range []struct {
+		platform             string
+		created, count, size uint64
+	}{
+		{"linux/arm64", 56, 64, 88},
+		{"linux/amd64", 64, 80, 104},
+	} {
+		t.Run(test.platform, func(t *testing.T) {
+			p := notificationTask(t)
+			p.Platform = test.platform
+			checkCall(t, p, 1, 190, 0, 3, 0600)
+			checkCall(t, p, -22, 191, 1, 0, 0x102, 0x1200)
+			p.ipc.Objects[1].Created = 12345
+			p.Put64(0x1200+test.size, 42)
+			checkCall(t, p, 0, 191, 1, 0, 2, 0x1200)
+			if p.Uint64(0x1200+test.created) != 12345 || p.Uint64(0x1200+test.count) != 3 || p.Uint64(0x1200+test.size) != 42 {
+				t.Fatal("wrong semid64_ds layout")
+			}
+			checkCall(t, p, 2, 186, 0, 0600)
+			checkCall(t, p, -22, 187, 2, 0x102, 0x1200)
+			checkCall(t, p, 3, 194, 0, 4096, 0600)
+			checkCall(t, p, -22, 195, 3, 0x102, 0x1200)
+		})
+	}
+}

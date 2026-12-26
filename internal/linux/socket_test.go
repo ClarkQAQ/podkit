@@ -176,6 +176,78 @@ func TestUnixSCMRights(t *testing.T) {
 	}
 }
 
+func TestUnixStreamRightsBoundary(t *testing.T) {
+	p := socketTask(t, nil)
+	checkCall(t, p, 0, 199, afUnix, sockStream|nonblock, 0, 0x1000)
+	checkCall(t, p, 0, 206, 0, 0x1000, 0)
+	checkCall(t, p, -11, 207, 1, 0x1100, 8)
+	r := p.fds[0]
+	for _, msg := range []message{
+		{data: []byte("ab")}, {data: []byte("cd")},
+		{data: []byte("efgh"), rights: []*file{r}}, {data: []byte("ij")},
+	} {
+		if n := p.sendSocket(r, msg, nil, 0); n != int64(len(msg.data)) {
+			t.Fatalf("send %s = %d", msg.data, n)
+		}
+	}
+	read := func(size int, flags uint64, want string, rights int) {
+		t.Helper()
+		msg, n := p.recvSocket(p.fds[1], make([]byte, size), flags)
+		defer releaseRights(msg.rights)
+		if n != int64(len(want)) || string(msg.data) != want || len(msg.rights) != rights {
+			t.Fatalf("recv %d bytes = %d, %q, %d rights", size, n, msg.data, len(msg.rights))
+		}
+	}
+	read(10, msgPeek, "abcdefgh", 1)
+	read(6, 0, "abcdef", 1)
+	read(10, 0, "ghij", 0)
+	if r.refs != 1 {
+		t.Fatalf("descriptor references = %d", r.refs)
+	}
+}
+
+func TestUnixDatagramShutdown(t *testing.T) {
+	p := socketTask(t, nil)
+	checkCall(t, p, 0, 199, afUnix, sockDgram|nonblock, 0, 0x1000)
+	checkCall(t, p, 0, 206, 0, 0x1000, 0)
+	checkCall(t, p, 0, 207, 1, 0x1100, 8)
+	checkCall(t, p, 0, 210, 0, 1)
+	checkCall(t, p, -11, 207, 1, 0x1100, 8)
+	checkCall(t, p, 0, 57, 0)
+	if got := p.ready(1, 0x2005); got != 4 {
+		t.Fatalf("peer close poll events = %#x", got)
+	}
+	checkCall(t, p, -11, 207, 1, 0x1100, 8)
+	checkCall(t, p, -111, 206, 1, 0x1100, 1)
+	checkCall(t, p, -107, 206, 1, 0x1100, 1)
+}
+
+func TestUnixSocketOptions(t *testing.T) {
+	p := socketTask(t, nil)
+	p.ID, p.Group = 22, 17
+	checkCall(t, p, -22, 199, afUnix, sockStream|64, 0, 0x1000)
+	checkCall(t, p, -93, 199, afUnix, sockStream, 6, 0x1000)
+	checkCall(t, p, 0, 199, afUnix, sockStream, 0, 0x1000)
+	p.Put32(0x1100, 12)
+	checkCall(t, p, 0, 209, 0, 1, 17, 0x1200, 0x1100)
+	if got := uint32(p.Uint64(0x1200)); got != 17 {
+		t.Fatalf("SO_PEERCRED pid = %d", got)
+	}
+	checkCall(t, p, -92, 209, 0, 1, 9999, 0x1200, 0x1100)
+	checkCall(t, p, -92, 208, 0, 1, 3, 0x1200, 4)
+	for _, test := range []struct{ option, value, want uint32 }{
+		{7, 0, 4608}, {7, 8192, 16384}, {8, 0, 2304}, {8, 8192, 16384},
+		{7, 1 << 28, 8 << 20}, {8, 1 << 28, 8 << 20}, {18, 0, 1}, {18, 8, 8},
+	} {
+		p.Put32(0x1200, test.value)
+		checkCall(t, p, 0, 208, 0, 1, uint64(test.option), 0x1200, 4)
+		checkCall(t, p, 0, 209, 0, 1, uint64(test.option), 0x1200, 0x1100)
+		if got := uint32(p.Uint64(0x1200)); got != test.want {
+			t.Fatalf("option %d set %d = %d, want %d", test.option, test.value, got, test.want)
+		}
+	}
+}
+
 func TestUnixConnect(t *testing.T) {
 	p := asyncSocketTask(t)
 	name := append([]byte{afUnix, 0}, []byte("/tmp/guest.sock\x00")...)
@@ -308,4 +380,51 @@ func TestGuestUDP(t *testing.T) {
 			t.Fatalf("eth0 %s = %q", counter, value)
 		}
 	}
+}
+
+func TestSocketOutputLength(t *testing.T) {
+	p := notificationTask(t)
+	checkCall(t, p, 0, 198, afUnix, sockDgram, 0)
+	checkCall(t, p, -14, 204, 0, 0, 0)
+	p.Put32(0x1100, ^uint32(0))
+	checkCall(t, p, -22, 204, 0, 0x1200, 0x1100)
+	checkCall(t, p, -22, 209, 0, 1, 3, 0x1200, 0x1100)
+	p.Put32(0x1100, 1)
+	checkCall(t, p, 0, 204, 0, 0x1200, 0x1100)
+	if p.Uint64(0x1100) != 2 || p.Uint64(0x1200) != afUnix {
+		t.Fatal("truncated socket name lost full length")
+	}
+	p.Put32(0x1100, 1)
+	checkCall(t, p, 0, 209, 0, 1, 3, 0x1200, 0x1100)
+	if p.Uint64(0x1100) != 1 || p.Uint64(0x1200) != sockDgram {
+		t.Fatal("truncated SO_TYPE should report one byte")
+	}
+}
+
+func TestMQThreadNotification(t *testing.T) {
+	p := notificationTask(t)
+	p.Write(0x1000, []byte("queue\x00"))
+	checkCall(t, p, 0, 180, 0x1000, 0x42, 0600)
+	checkCall(t, p, 1, 198, afNetlink, sockRaw|nonblock, 0)
+	p.words(0x1100, 0, 255<<32)
+	checkCall(t, p, -22, 184, 0, 0x1100)
+	p.words(0x1100, 0, 2<<32|1)
+	checkCall(t, p, -14, 184, 0, 0x1100)
+	p.Put64(0x1100, 0x1200)
+	p.Put64(0x1200, 42)
+	checkCall(t, p, 0, 184, 0, 0x1100)
+	checkCall(t, p, -16, 184, 0, 0x1100)
+	p.Put64(0x1200, 43)
+	checkCall(t, p, 0, 182, 0, 0x1200, 1, 0)
+	checkCall(t, p, 32, 63, 1, 0x1300, 32)
+	if p.Uint64(0x1300) != 42 || p.Uint64(0x1318) != 1<<56 {
+		t.Fatal("missing NOTIFY_WOKENUP cookie")
+	}
+	checkCall(t, p, 0, 184, 0, 0x1100)
+	checkCall(t, p, 0, 57, 0)
+	checkCall(t, p, 32, 63, 1, 0x1300, 32)
+	if p.Uint64(0x1300) != 43 || p.Uint64(0x1318) != 2<<56 {
+		t.Fatal("missing NOTIFY_REMOVED cookie")
+	}
+	checkCall(t, p, -11, 63, 1, 0x1300, 32)
 }

@@ -17,6 +17,8 @@ type messageQueue struct {
 	Messages    []queuedMessage
 	PID, Signal int
 	Value       uint64
+	notify      *socket
+	cookie      [32]byte
 }
 
 func (q *messageQueue) ready(events uint16) uint16 {
@@ -97,10 +99,22 @@ func (t *task) mqName(ptr, flags, attr uint64, unlink bool) int64 {
 	return t.addfd(&file{name: "/dev/mqueue/" + name, flags: int(flags) & (3 | nonblock), mq: q}, 0, true)
 }
 
-func (t *task) mqNotify(q *messageQueue, ptr uint64) int64 {
+func (q *messageQueue) finishNotify(code byte) {
+	if s := q.notify; s != nil && !s.closed {
+		cookie := q.cookie
+		cookie[len(cookie)-1] = code
+		s.messages = append(s.messages, message{data: cookie[:], from: netlinkAddr(0)})
+	}
+	q.notify, q.PID = nil, 0
+}
+
+func (t *task) mqNotify(f *file, ptr uint64) int64 {
 	if ptr == 0 {
-		if q.PID == t.Group {
-			q.PID = 0
+		if f == nil || f.mq == nil {
+			return -9
+		}
+		if f.mq.PID == t.Group {
+			f.mq.finishNotify(2)
 		}
 		return 0
 	}
@@ -108,6 +122,8 @@ func (t *task) mqNotify(q *messageQueue, ptr uint64) int64 {
 	if !t.Read(ptr, data[:]) {
 		return -14
 	}
+	var notify *socket
+	var cookie [32]byte
 	sig := int(le.Uint32(data[8:]))
 	switch le.Uint32(data[12:]) {
 	case 0:
@@ -116,12 +132,32 @@ func (t *task) mqNotify(q *messageQueue, ptr uint64) int64 {
 		}
 	case 1:
 		sig = 0
+	case 2: // SIGEV_THREAD uses a netlink socket and a 32-byte cookie.
+		if !t.Read(le.Uint64(data[:]), cookie[:]) {
+			return -14
+		}
+		target := t.fds[sig]
+		if target == nil {
+			return -9
+		}
+		if target.sock == nil {
+			return -88
+		}
+		if target.sock.family != afNetlink {
+			return -22
+		}
+		notify, sig = target.sock, 0
 	default:
-		return -95
+		return -22
 	}
+	if f == nil || f.mq == nil {
+		return -9
+	}
+	q := f.mq
 	if q.PID != 0 {
 		return -16
 	}
+	q.notify, q.cookie = notify, cookie
 	q.PID, q.Signal, q.Value = t.Group, sig, le.Uint64(data[:])
 	return 0
 }
@@ -131,41 +167,34 @@ func (t *task) mqueue(num uint64, args [6]uint64) int64 {
 	if num == 180 || num == 181 {
 		return t.mqName(fd, ptr, prio, num == 181)
 	}
-	f := t.fds[int(fd)]
-	if f == nil || f.mq == nil {
-		return -9
+	f := t.fds[int(int32(fd))]
+	if num == 184 {
+		return t.mqNotify(f, ptr)
 	}
-	q := f.mq
-	switch num {
-	case 184:
-		return t.mqNotify(q, ptr)
-	case 185:
-		old := f.flags & nonblock
+	if num == 185 {
+		var flags uint64
 		if ptr != 0 {
 			var data [64]byte
 			if !t.Read(ptr, data[:]) {
 				return -14
 			}
-			flags := le.Uint64(data[:])
+			flags = le.Uint64(data[:])
 			if flags&^nonblock != 0 {
 				return -22
 			}
+		}
+		if f == nil || f.mq == nil {
+			return -9
+		}
+		old := f.flags & nonblock
+		if ptr != 0 {
 			f.flags = f.flags&^nonblock | int(flags)
 		}
 		if size == 0 {
 			return 0
 		}
+		q := f.mq
 		return t.words(size, uint64(old), q.Max, q.Size, uint64(len(q.Messages)), 0, 0, 0, 0)
-	}
-	send := num == 182
-	if send && f.flags&3 == 0 || !send && f.flags&3 == 1 {
-		return -9
-	}
-	if send && prio >= 32768 {
-		return -22
-	}
-	if send && size > q.Size || !send && size < q.Size {
-		return -90
 	}
 	expired := false
 	if timeout != 0 {
@@ -174,6 +203,24 @@ func (t *task) mqueue(num uint64, args [6]uint64) int64 {
 			return err
 		}
 		expired = int64(end) <= t.realtime()
+	}
+	send := num == 182
+	if send && uint32(prio) >= 32768 {
+		return -22
+	}
+	if f == nil || f.mq == nil || send && f.flags&3 == 0 || !send && f.flags&3 == 1 {
+		return -9
+	}
+	q := f.mq
+	if send && size > q.Size || !send && size < q.Size {
+		return -90
+	}
+	var msg queuedMessage
+	if send {
+		msg = queuedMessage{Priority: uint32(prio), Data: make([]byte, size)}
+		if !t.Read(ptr, msg.Data) {
+			return -14
+		}
 	}
 	if send && uint64(len(q.Messages)) == q.Max || !send && len(q.Messages) == 0 {
 		if f.flags&nonblock != 0 {
@@ -195,10 +242,6 @@ func (t *task) mqueue(num uint64, args [6]uint64) int64 {
 		}
 	}()
 	if send {
-		msg := queuedMessage{Priority: uint32(prio), Data: make([]byte, size)}
-		if !t.Read(ptr, msg.Data) {
-			return -14
-		}
 		index := len(q.Messages)
 		for index > 0 && q.Messages[index-1].Priority < msg.Priority {
 			index--
@@ -208,15 +251,15 @@ func (t *task) mqueue(num uint64, args [6]uint64) int64 {
 			if p := t.tasks[q.PID]; p != nil && q.Signal != 0 {
 				p.signalTarget(q.Signal).queueSignal(q.Signal, signalInfo{Code: -3, PID: uint32(t.Group), UID: t.UID, Value: q.Value})
 			}
-			q.PID = 0
+			q.finishNotify(1)
 		}
 		return 0
 	}
-	msg := q.Messages[0]
-	if !t.Write(ptr, msg.Data) || prio != 0 && !t.Put32(prio, msg.Priority) {
-		return -14
-	}
+	msg = q.Messages[0]
 	q.Messages[0] = queuedMessage{}
 	q.Messages = q.Messages[1:]
+	if prio != 0 && !t.Put32(prio, msg.Priority) || !t.Write(ptr, msg.Data) {
+		return -14
+	}
 	return int64(len(msg.Data))
 }

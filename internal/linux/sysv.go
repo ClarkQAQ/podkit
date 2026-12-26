@@ -77,7 +77,7 @@ func (t *task) sysvIPC(num uint64, args [6]uint64) int64 {
 		if kind == ipcSEM {
 			b, c = c, d
 		}
-		cmd := int(b) &^ 256
+		cmd := int(int32(b))
 		if cmd == 3 || kind == ipcMSG && cmd == 12 || kind == ipcSEM && cmd == 19 || kind == ipcSHM && cmd == 14 {
 			return t.ipcInfo(kind, cmd, c)
 		}
@@ -165,6 +165,9 @@ func (t *task) controlIPC(id int, obj *ipcObject, cmd int, ptr uint64, num int) 
 		return 0
 	}
 	size := map[uint64]int{ipcMSG: 120, ipcSEM: 88, ipcSHM: 112}[obj.Kind]
+	if obj.Kind == ipcSEM && t.isX86() {
+		size = 104
+	}
 	var b [120]byte
 	switch cmd {
 	case 0: // IPC_RMID
@@ -203,8 +206,14 @@ func (t *task) controlIPC(id int, obj *ipcObject, cmd int, ptr uint64, num int) 
 		le.PutUint32(b[100:], uint32(obj.Receiver))
 	case ipcSEM:
 		le.PutUint64(b[48:], obj.Sent)
-		le.PutUint64(b[56:], obj.Created)
-		le.PutUint64(b[64:], obj.Size)
+		// x86_64 semid64_ds pads both timestamps with an extra word.
+		if t.isX86() {
+			le.PutUint64(b[64:], obj.Created)
+			le.PutUint64(b[80:], obj.Size)
+		} else {
+			le.PutUint64(b[56:], obj.Created)
+			le.PutUint64(b[64:], obj.Size)
+		}
 	case ipcSHM:
 		for i, v := range []uint64{obj.Size, obj.Sent, obj.Received, obj.Created} {
 			le.PutUint64(b[48+8*i:], v)
@@ -340,13 +349,13 @@ func (t *task) receiveMsg(id int, q *ipcObject, ptr, size uint64, typ int64, fla
 		return -7
 	}
 	n := min(size, uint64(len(m.Data)))
-	if !t.Put64(ptr, uint64(m.Type)) || !t.Write(ptr+8, m.Data[:n]) {
-		return -14
-	}
 	if !peek {
 		q.Messages = slices.Delete(q.Messages, index, index+1)
 		q.Bytes -= uint64(len(m.Data))
 		q.Received, q.Receiver = t.ipcTime(), t.Group
+	}
+	if !t.Put64(ptr, uint64(m.Type)) || !t.Write(ptr+8, m.Data[:n]) {
+		return -14
 	}
 	return int64(n)
 }
