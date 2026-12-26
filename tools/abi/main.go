@@ -15,6 +15,7 @@ import (
 
 	"github.com/ClarkQAQ/podkit/internal/linux"
 	"github.com/ClarkQAQ/podkit/internal/vfs"
+	"github.com/ClarkQAQ/podkit/tools/abi/internal/diff"
 	"github.com/ClarkQAQ/podkit/tools/abi/internal/report"
 )
 
@@ -127,7 +128,7 @@ func (o options) collect(ctx context.Context, arch string) error {
 		return err
 	}
 	fmt.Printf("%s %s: %d observations, uname release %q, Linux %s target=%t, no native comparison\n",
-		r.Platform, r.Source, len(r.Checks), r.Checks["kernel.release"].Value, target, onTarget(r))
+		r.Platform, r.Source, len(r.Checks), r.Checks["kernel.release"].Value, diff.Target, diff.OnTarget(r))
 	return nil
 }
 
@@ -171,7 +172,7 @@ func decodeProbe(data, code []byte, source, platform string) (report.Report, err
 	if r.Source != source || r.Platform != platform || r.ProbeSHA256 != fmt.Sprintf("%x", sha256.Sum256(code)) {
 		return r, errors.New("unexpected probe source, platform or ELF hash")
 	}
-	return r, validate(r)
+	return r, diff.Validate(r)
 }
 
 func writeJSON(path string, data any) error {

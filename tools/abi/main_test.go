@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClarkQAQ/podkit/tools/abi/internal/diff"
 	"github.com/ClarkQAQ/podkit/tools/abi/internal/report"
 )
 
@@ -18,11 +19,16 @@ func sample(source string) report.Report {
 		Schema: report.Schema, Platform: "linux/amd64", Source: source,
 		ProbeSHA256: strings.Repeat("a", 64), Checks: make(map[string]report.Result),
 	}
-	for _, key := range requiredChecks {
+	for _, key := range diff.RequiredChecks {
 		r.Checks[key] = report.Result{}
 	}
 	r.Checks["kernel.sysname"] = report.Result{Value: "Linux"}
 	r.Checks["kernel.release"] = report.Result{Value: "7.3.0"}
+	r.Checks["kernel.proc_release"] = r.Checks["kernel.release"]
+	r.Checks["kernel.machine"] = report.Result{Value: "x86_64"}
+	r.Checks["kernel.proc_ostype"] = r.Checks["kernel.sysname"]
+	r.Checks["kernel.proc_version_matches"] = report.Result{Value: "true"}
+	r.Checks["kernel.proc_build_matches"] = report.Result{Value: "true"}
 	return r
 }
 
@@ -33,7 +39,7 @@ func TestCompare(t *testing.T) {
 	g.Checks["file.extra"] = report.Result{}
 	n.Checks["file.absent"] = report.Result{}
 	n.Checks["context.uid"] = report.Result{Value: "1000"}
-	c, err := compare(g, n)
+	c, err := diff.Compare(g, n)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +70,25 @@ func TestCompare(t *testing.T) {
 	}
 }
 
+func TestLocalVersionDifferences(t *testing.T) {
+	g, n := sample("podkit-jit"), sample("linux")
+	n.Checks["kernel.release"] = report.Result{Value: "7.3.0-070300-generic"}
+	n.Checks["kernel.proc_release"] = n.Checks["kernel.release"]
+	c, err := diff.Compare(g, n)
+	if err != nil || c.Differences != 2 || c.LocalVersionDifferences != 2 {
+		t.Fatalf("lost release differences: %+v %v", c, err)
+	}
+	for _, name := range []string{"kernel.proc_release", "kernel.proc_version_matches", "kernel.proc_build_matches", "kernel.machine"} {
+		saved := n.Checks[name]
+		n.Checks[name] = report.Result{Value: "wrong"}
+		c, err = diff.Compare(g, n)
+		n.Checks[name] = saved
+		if err != nil || c.NativeOnTarget || c.LocalVersionDifferences != 0 {
+			t.Fatalf("inconsistent %s counted as release suffix: %+v %v", name, c, err)
+		}
+	}
+}
+
 func TestInvalidReference(t *testing.T) {
 	for name, edit := range map[string]func(*report.Report){
 		"guest":   func(r *report.Report) { r.Source = "podkit-jit" },
@@ -77,7 +102,7 @@ func TestInvalidReference(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n := sample("linux")
 			edit(&n)
-			if _, err := compare(sample("podkit-jit"), n); err == nil {
+			if _, err := diff.Compare(sample("podkit-jit"), n); err == nil {
 				t.Fatal("invalid native report accepted")
 			}
 		})
@@ -97,6 +122,7 @@ func TestComparisonExit(t *testing.T) {
 			for dir, source := range map[string]string{o.out: "podkit-jit", o.reference: "linux"} {
 				r := sample(source)
 				r.Checks["kernel.release"] = report.Result{Value: tc.release}
+				r.Checks["kernel.proc_release"] = r.Checks["kernel.release"]
 				if err := writeJSON(filepath.Join(dir, "amd64.json"), r); err != nil {
 					t.Fatal(err)
 				}
@@ -108,7 +134,7 @@ func TestComparisonExit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var c comparison
+			var c diff.Comparison
 			if err := json.Unmarshal(b, &c); err != nil {
 				t.Fatal(err)
 			}
@@ -145,7 +171,7 @@ func TestGuestProbes(t *testing.T) {
 					t.Fatal("probe requires a dynamic linker")
 				}
 			}
-			r, err := readReport(o.out, tc.arch)
+			r, err := diff.Read(o.out, tc.arch)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -1,4 +1,4 @@
-# Linux 7.3 user-space ABI comparison
+# Linux 7.3.0 user-space ABI comparison
 
 Run from the repository root. The runner builds one static, cgo-free Linux probe per architecture, installs it in an empty in-memory filesystem, and executes it with two guest CPUs. No container image is required.
 
@@ -11,11 +11,26 @@ CGO_ENABLED=0 go run ./tools/abi -out /tmp/podkit-abi/interpreter -interpreter
 
 Each directory contains `probe-arm64`, `arm64.json`, `probe-amd64` and `amd64.json`. Use `-arch arm64` or `-arch amd64` for a single platform. `-timeout 2m` sets a two-minute build and execution deadline per platform. Use fresh directories for each run. The source label identifies the requested engine mode. JIT mode allows interpreter fallback.
 
-Collection succeeds when the probes run and their reports validate. It prints the observed `uname` release and whether it belongs to the requested 7.3 series. Collection alone does not verify compatibility.
+Collection prints the observed `uname` release. The target check requires Linux 7.3.0, the requested machine type and consistent procfs identity. A distribution suffix such as `-070300-generic` is accepted for target identification. Release candidates and other patch levels fail. Collection alone does not verify compatibility.
 
 ## Collect Linux references
 
-Copy each probe unchanged to a native Linux 7.3 machine with the matching CPU architecture. Run it by path with no arguments. It needs a readable copy of its executable and a writable temporary directory. Use a normal procfs mount and record the reference machine's kernel, identity, CPU affinity and filesystem configuration with the results.
+### Boot a reference kernel with QEMU
+
+Supply a Linux 7.3.0 arm64 `Image` and amd64 `vmlinuz` as `$KERNELS/arm64/Image` and `$KERNELS/amd64/vmlinuz`. Put `qemu-system-aarch64` and `qemu-system-x86_64` on `PATH`. The kernels must support an uncompressed initramfs, serial console, procfs, sysfs, devtmpfs and tmpfs.
+
+```sh
+go run ./tools/abi -out /tmp/podkit-abi/guest \
+  -compare /tmp/podkit-abi/native -kernel-dir "$KERNELS" -timeout 2m
+```
+
+The runner boots each kernel with two CPUs and no network devices. A temporary initramfs contains the exact ELF from `-out`. The probe runs with UID 0, an empty capability bounding set and a private tmpfs at `/tmp`. The runner retains the serial log and reference JSON in `-compare`, then performs the strict comparison. It uses HVF for arm64 on Apple Silicon and QEMU TCG elsewhere. TCG executes the target kernel with an emulated CPU. For a hardware-native comparison, run the ELF directly on matching hardware.
+
+Match the BPF policy on both sides. A reference with `kernel.unprivileged_bpf_disabled=2` pairs with `-unprivileged-bpf-disabled 2` during guest collection. To exercise map operations with the guest's usual policy, use a fresh reference directory and pass `-append 'sysctl.kernel.unprivileged_bpf_disabled=0'` when booting the disposable reference kernels. Inspect `context.unprivileged_bpf_disabled` in both reports.
+
+### Run directly on Linux
+
+Copy each probe unchanged to a native Linux 7.3.0 machine with the matching CPU architecture. Run it by path with no arguments. It needs a readable copy of its executable and a writable temporary directory. Use a normal procfs mount and record the reference machine's kernel, identity, CPU affinity and filesystem configuration with the results.
 
 On arm64 Linux run
 
@@ -40,11 +55,11 @@ CGO_ENABLED=0 go run ./tools/abi -out /tmp/podkit-abi/guest -compare /tmp/podkit
 CGO_ENABLED=0 go run ./tools/abi -out /tmp/podkit-abi/interpreter -compare /tmp/podkit-abi/native
 ```
 
-Comparison reads the existing reports without rebuilding or executing anything. It rejects missing or invalid reports, a guest used as a native reference, and platform or SHA-256 mismatches. For each valid pair it writes `<arch>.diff.json` under `-out`. It tries both platforms even if the first fails.
+Without `-kernel-dir`, comparison reads the existing reports without rebuilding or executing anything. It rejects missing or invalid reports, a guest used as a native reference, and platform or SHA-256 mismatches. For each valid pair it writes `<arch>.diff.json` under `-out`. It tries both platforms even if the first fails.
 
 Each row compares a value and numeric Linux `errno`. A successful call has `errno` zero. A failed prerequisite can prevent dependent observations. The sorted union of keys distinguishes `missing_guest` and `missing_native` from `different` and `equal`. The report preserves release strings and errno differences even when either release is outside the target series.
 
-The command exits nonzero if any row differs or either `uname` release falls outside Linux 7.3, including release candidates. The summary counts `context.*` differences separately. These include IDs, group membership, capability and seccomp fields, CPU affinity size, page size and kernel build string. Account for machine configuration when interpreting those rows. They still affect the exit status.
+The command exits nonzero if any row differs or either target check fails. `local_version_differences` counts the subset of raw differences caused by release suffixes when both target checks pass. The summary counts `context.*` differences separately. These include IDs, group membership, capability and seccomp fields, CPU affinity size, page size and kernel build string. Account for machine configuration when interpreting those rows. They still affect the exit status.
 
 ## Scope
 
