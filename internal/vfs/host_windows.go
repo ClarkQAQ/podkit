@@ -9,6 +9,16 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func setHostAppend(*os.File, bool) error { return nil }
+
+func appendHost(file *os.File, b []byte) (int, error) {
+	// A byte offset of -1 appends atomically on a synchronous disk handle.
+	at := windows.Overlapped{Offset: ^uint32(0), OffsetHigh: ^uint32(0)}
+	var written uint32
+	err := windows.WriteFile(windows.Handle(file.Fd()), b, &written, &at)
+	return int(written), err
+}
+
 func hostInfo(i os.FileInfo, file *os.File) Info {
 	typ := uint32(Regular)
 	if i.IsDir() {

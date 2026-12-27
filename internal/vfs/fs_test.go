@@ -575,3 +575,20 @@ func TestRenameAt2(t *testing.T) {
 		t.Fatal("open whiteout", err)
 	}
 }
+
+func TestAppendThroughLookup(t *testing.T) {
+	f := New()
+	defer f.Close()
+	check(t, f.Mount(t.TempDir(), "/data", false))
+	check(t, f.WriteFile("/data/file", []byte("abc"), 0600))
+	n, err := f.Lookup("/data/file", true)
+	check(t, err)
+	check(t, n.SetAppend(true))
+	var pos int64
+	_, err = n.WriteAs([]byte("X"), &pos, false)
+	check(t, err)
+	if pos != 4 {
+		t.Fatalf("append position = %d, want 4", pos)
+	}
+	checkFile(t, f, "/data/file", "abcX")
+}

@@ -5,7 +5,26 @@ package vfs
 import (
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
+
+func setHostAppend(file *os.File, on bool) error {
+	flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+	if err != nil {
+		return err
+	}
+	flags &^= unix.O_APPEND
+	if on {
+		flags |= unix.O_APPEND
+	}
+	_, err = unix.FcntlInt(file.Fd(), unix.F_SETFL, flags)
+	return err
+}
+
+func appendHost(file *os.File, b []byte) (int, error) {
+	return file.Write(b)
+}
 
 func hostInfo(i os.FileInfo, _ *os.File) Info {
 	s := i.Sys().(*syscall.Stat_t)

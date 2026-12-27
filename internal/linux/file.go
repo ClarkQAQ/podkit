@@ -543,9 +543,6 @@ func (t *task) openFile(name string, flags int, mode uint32, anonymous bool) int
 				}
 			}
 		}
-		if flags&1024 != 0 {
-			f.offset = n.Stat().Size
-		}
 		if f.name == "/dev/tty" || f.name == "/dev/console" {
 			if !t.Cmd.PTY {
 				n.Close()
@@ -827,10 +824,11 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 		case f.name == "/dev/null" || f.name == "/dev/zero" || f.name == "/dev/random" || f.name == "/dev/urandom":
 			n = len(b)
 		case f.node != nil:
-			if f.seals()&sealWrites != 0 || f.seals()&sealGrow != 0 && *offset+int64(len(b)) > f.node.Stat().Size {
+			if f.seals()&sealWrites != 0 || f.seals()&sealGrow != 0 && (f.flags&0x400 != 0 || *offset+int64(len(b)) > f.node.Stat().Size) {
 				return -1
 			}
-			n, err = f.node.WriteAtAs(b, *offset, t.hasCapability(capSysResource))
+			n, err = f.node.WriteAs(b, offset, t.hasCapability(capSysResource))
+			offset = nil // WriteAs already advanced the position, including O_APPEND.
 		default:
 			return -9
 		}
@@ -885,7 +883,9 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 			}
 			t.inodeEvent(f.node, f.node.Path(), mask, 0)
 		}
-		*offset += int64(n)
+		if offset != nil {
+			*offset += int64(n)
+		}
 		return int64(n)
 	}
 	if err == io.ErrClosedPipe && f.output != nil && f.output.pipe {
@@ -1031,9 +1031,7 @@ func (s commandStream) Write(buf []byte) (int, error) {
 	if f.node == nil {
 		return 0, io.ErrClosedPipe
 	}
-	n, err := f.node.WriteAtAs(buf, f.offset, s.t.hasCapability(capSysResource))
-	f.offset += int64(n)
-	return n, err
+	return f.node.WriteAs(buf, &f.offset, s.t.hasCapability(capSysResource))
 }
 
 func (f *file) resize(size int64) int64 {

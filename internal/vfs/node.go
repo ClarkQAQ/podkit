@@ -267,11 +267,35 @@ func (n *Node) WriteAt(b []byte, off int64) (int, error) {
 }
 
 func (n *Node) WriteAtAs(b []byte, off int64, exempt bool) (int, error) {
+	return n.WriteAs(b, &off, exempt)
+}
+
+func (n *Node) SetAppend(on bool) error {
+	n.fs.mu.Lock()
+	defer n.fs.mu.Unlock()
+	if n.closed {
+		return syscall.EBADF
+	}
+	if n.file != nil {
+		if err := setHostAppend(n.file, on); err != nil {
+			return err
+		}
+	}
+	n.flags &^= oAppend
+	if on {
+		n.flags |= oAppend
+	}
+	return nil
+}
+
+// WriteAs updates the caller's position under the same lock as the append.
+func (n *Node) WriteAs(b []byte, pos *int64, exempt bool) (int, error) {
 	n.fs.mu.Lock()
 	defer n.fs.mu.Unlock()
 	if err := n.writableFile(); err != nil {
 		return 0, err
 	}
+	off := *pos
 	if off < 0 {
 		return 0, syscall.EINVAL
 	}
@@ -282,16 +306,30 @@ func (n *Node) WriteAtAs(b []byte, off int64, exempt bool) (int, error) {
 		file := n.file
 		if file == nil {
 			var err error
-			file, err = n.host.root.OpenFile(n.relative(), os.O_WRONLY, 0)
+			flags := os.O_WRONLY
+			if n.flags&oAppend != 0 {
+				flags |= os.O_APPEND
+			}
+			file, err = n.host.root.OpenFile(n.relative(), flags, 0)
 			if err != nil {
 				return 0, err
 			}
 			defer file.Close()
 		}
 		if n.flags&oAppend != 0 {
-			return file.Write(b)
+			count, err := appendHost(file, b)
+			if count > 0 {
+				end, seekErr := file.Seek(0, io.SeekCurrent)
+				if seekErr != nil {
+					return count, seekErr
+				}
+				*pos = end
+			}
+			return count, err
 		}
-		return file.WriteAt(b, off)
+		count, err := file.WriteAt(b, off)
+		*pos += int64(count)
+		return count, err
 	}
 	if n.flags&oAppend != 0 {
 		off = n.inode.Size
@@ -315,6 +353,7 @@ func (n *Node) WriteAtAs(b []byte, off int64, exempt bool) (int, error) {
 		written := copy(n.inode.page(base)[off-base:], b)
 		b, off = b[written:], off+int64(written)
 	}
+	*pos = end
 	return count, err
 }
 

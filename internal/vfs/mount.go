@@ -99,14 +99,16 @@ func (n *Node) openHost(mode uint32) error {
 	if n.flags&oTrunc != 0 {
 		flags |= os.O_TRUNC
 	}
-	if n.flags&oAppend != 0 {
-		flags |= os.O_APPEND
-	}
+	// os.File rejects WriteAt forever if opened with O_APPEND. The guest
+	// can switch append mode off again on the same open description.
 	file, err := n.host.root.OpenFile(n.relative(), flags, os.FileMode(mode&0777))
 	if err != nil {
 		return err
 	}
 	info, err := file.Stat()
+	if err == nil && n.flags&oAppend != 0 {
+		err = setHostAppend(file, true)
+	}
 	if err != nil {
 		file.Close()
 		return err

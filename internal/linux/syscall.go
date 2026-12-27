@@ -832,6 +832,11 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			if f.flags&0x200000 != 0 {
 				return -9
 			}
+			if f.node != nil && (f.flags^int(c))&0x400 != 0 {
+				if err := f.node.SetAppend(c&0x400 != 0); err != nil {
+					return errno(err)
+				}
+			}
 			if f.sock != nil {
 				t.setSocketAsync(f.sock, c&asyncIO != 0)
 			}

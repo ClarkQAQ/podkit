@@ -76,3 +76,51 @@ func TestPidfdSignalScope(t *testing.T) {
 		}
 	}
 }
+
+func TestSetAppendSharedPosition(t *testing.T) {
+	p := notificationTask(t)
+	if err := p.FS.Mount(t.TempDir(), "/mnt", false); err != nil {
+		t.Fatal(err)
+	}
+	if !p.Write(0x1000, []byte("XY")) {
+		t.Fatal("write buffer")
+	}
+	for _, name := range []string{"/tmp/log", "/mnt/log"} {
+		for _, flags := range []int{2, 0x402} {
+			if err := p.FS.WriteFile(name, []byte("abc"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if fd := p.open(name, flags, 0); fd != 0 {
+				t.Fatal(fd)
+			}
+			checkCall(t, p, 0, 62, 0, 0, 1)
+			checkCall(t, p, 1, 23, 0)
+			checkCall(t, p, 0, 25, 1, 4, 0x400)
+			checkCall(t, p, 0x402, 25, 0, 3)
+			checkCall(t, p, 1, 64, 0, 0x1000, 1)
+			checkCall(t, p, 4, 62, 1, 0, 1)
+			checkCall(t, p, 0, 62, 1, 0, 0)
+			// Linux pwrite appends but leaves the shared position unchanged.
+			checkCall(t, p, 1, 68, 1, 0x1001, 1, 0)
+			checkCall(t, p, 0, 62, 0, 0, 1)
+			checkCall(t, p, 0, 25, 0, 4, 0)
+			checkCall(t, p, 1, 64, 1, 0x1001, 1)
+			checkCall(t, p, 1, 62, 0, 0, 1)
+			checkCall(t, p, 0, 57, 0)
+			checkCall(t, p, 0, 57, 1)
+			if data, err := p.FS.ReadFile(name); err != nil || string(data) != "YbcXY" {
+				t.Fatalf("%s flags=%#x: %q, %v", name, flags, data, err)
+			}
+		}
+	}
+}
+
+func TestAppendRespectsGrowSeal(t *testing.T) {
+	p := notificationTask(t)
+	checkCall(t, p, 0, 279, 0x1100, 2)
+	checkCall(t, p, 0, 46, 0, 32)
+	checkCall(t, p, 0, 25, 0, 1033, sealGrow)
+	checkCall(t, p, 0, 25, 0, 4, 0x400)
+	checkCall(t, p, -1, 64, 0, 0x1000, 1)
+	checkCall(t, p, 0, 62, 0, 0, 1)
+}
