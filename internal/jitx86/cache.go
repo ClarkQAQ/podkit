@@ -40,7 +40,7 @@ func (s *Cache) compile(e *Engine, m Memory, pc uint64, b *block, visits *[4096]
 		page = page.next
 	}
 	if page == nil {
-		if s.count >= 1024 || s.arena.Full() {
+		if s.count >= pageLimit || s.arena.Full() {
 			return false
 		}
 		if s.pages == nil {

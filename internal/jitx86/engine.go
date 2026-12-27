@@ -66,6 +66,8 @@ type fastEntry struct {
 	count        uint64
 }
 
+const pageLimit = 1024
+
 // Wait for two native windows of sustained execution before emitting
 // larger memory probes. Cold code pays only for the indexed TLB.
 const (
@@ -199,12 +201,47 @@ func (e *Engine) serial(i *x.Inst) bool {
 	return false
 }
 
+func recentIndex(base uint64) uint64 { return (base>>12 ^ base>>20) & 255 }
+
+// Drop only page metadata under pressure. Native links and fast entries
+// still refer to immutable code until Close retires the entire arena.
+func (e *Engine) evictPage() *codePage {
+	var victim, prev *codePage
+	var base uint64
+	// Sample a bounded number of versions, preferring untranslated pages.
+	left := 8
+sample:
+	for addr, head := range e.pages {
+		var parent *codePage
+		for p := head; p != nil; p = p.next {
+			victim, prev, base = p, parent, addr
+			left--
+			if p.offsets == nil && p.split == nil || left == 0 {
+				break sample
+			}
+			parent = p
+		}
+	}
+	if prev != nil {
+		prev.next = victim.next
+	} else if victim.next != nil {
+		e.pages[base] = victim.next
+	} else {
+		delete(e.pages, base)
+	}
+	if cached := &e.recent[recentIndex(base)]; cached.page == victim {
+		cached.page = nil
+	}
+	clear(victim.visits[:])
+	return victim
+}
+
 func (e *Engine) lookup(m Memory, pc, identity uint64) (block, bool) {
-	if e.pageCount >= 1024 || e.arena.Full() {
+	if e.arena.Full() {
 		e.Close()
 	}
 	base := pc &^ 4095
-	cached := &e.recent[(base>>12^base>>20)&255]
+	cached := &e.recent[recentIndex(base)]
 	if cached.base != base || cached.identity != identity || cached.page == nil {
 		src := m.FetchPage(base)
 		if src == nil {
@@ -215,12 +252,17 @@ func (e *Engine) lookup(m Memory, pc, identity uint64) (block, bool) {
 			page = page.next
 		}
 		if page == nil {
-			if e.pages == nil {
-				e.pages = make(map[uint64]*codePage)
+			if e.pageCount == pageLimit {
+				page = e.evictPage()
+			} else {
+				if e.pages == nil {
+					e.pages = make(map[uint64]*codePage)
+				}
+				page = &codePage{visits: new([4096]uint8)}
+				e.pageCount++
 			}
-			page = &codePage{data: *src, next: e.pages[base], visits: new([4096]uint8)}
+			*page = codePage{data: *src, next: e.pages[base], visits: page.visits}
 			e.pages[base] = page
-			e.pageCount++
 		}
 		cached.base, cached.identity, cached.page = base, identity, page
 	}
