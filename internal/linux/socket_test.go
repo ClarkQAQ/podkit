@@ -176,6 +176,84 @@ func TestUnixSCMRights(t *testing.T) {
 	}
 }
 
+func TestUnixPassCredentialsWithRights(t *testing.T) {
+	p := socketTask(t, nil)
+	checkCall(t, p, 0, 199, afUnix, sockSeqPacket, 0, 0x1000)
+	p.Put32(0x1100, 1)
+	checkCall(t, p, 0, 208, 1, 1, 16, 0x1100, 4)
+
+	// A different process inherited the socket and sends a descriptor.
+	p.ID, p.Group = 23, 19
+	p.UID, p.GID = 123, 456
+	p.UserIDs = &savedIDs{Real: 101, Saved: 123}
+	p.GroupIDs = &savedIDs{Real: 202, Saved: 456}
+	p.words(0x1200, 0, 0, 0x1300, 1, 0x1400, 24, 0)
+	p.words(0x1300, 0x1500, 4)
+	p.words(0x1400, 20, 1<<32|1, 0)
+	p.Write(0x1500, []byte("ping"))
+	checkCall(t, p, 4, 211, 0, 0x1200)
+
+	p.ID, p.Group = 1, 1
+	p.UserIDs, p.GroupIDs = nil, nil
+	p.words(0x1200, 0, 0, 0x1300, 1, 0x1600, 24, 0)
+	checkCall(t, p, 4, 212, 1, 0x1200, msgPeek)
+	if p.Uint64(0x1228) != 24 || p.Uint64(0x1230) != 8 || p.Uint64(0x1600) != 24 || p.Uint64(0x1610) != 101<<32|19 {
+		t.Fatal("truncated credential or MSG_CTRUNC missing")
+	}
+	p.Put64(0x1228, 56)
+	checkCall(t, p, 4, 212, 1, 0x1200, 0x40000000)
+	if p.Uint64(0x1228) != 56 || p.Uint64(0x1230) != 0x40000000 ||
+		p.Uint64(0x1600) != 28 || p.Uint64(0x1608) != 2<<32|1 ||
+		p.Uint64(0x1610) != 101<<32|19 || uint32(p.Uint64(0x1618)) != 202 {
+		t.Fatal("expected SCM_CREDENTIALS with sender TGID and real IDs")
+	}
+	if p.Uint64(0x1620) != 20 || p.Uint64(0x1628) != 1<<32|1 || uint32(p.Uint64(0x1630)) != 2 ||
+		p.fds[2] != p.fds[0] || !p.clo[2] || p.fds[0].refs != 2 {
+		t.Fatal("SCM_RIGHTS missing after credentials")
+	}
+}
+
+func TestUnixStreamCredentials(t *testing.T) {
+	p := socketTask(t, nil)
+	checkCall(t, p, 0, 199, afUnix, sockStream, 0, 0x1000)
+	p.Put32(0x1100, 1)
+	checkCall(t, p, 0, 208, 1, 1, 16, 0x1100, 4)
+	checkCall(t, p, 2, 64, 0, 0x1500, 2)
+	p.ID = 2
+	checkCall(t, p, 3, 64, 0, 0x1500, 3)
+	p.words(0x1200, 0, 0, 0x1300, 1, 0x1400, 32, 0)
+	p.words(0x1300, 0x1500, 8)
+	for _, test := range []struct{ n, pid uint64 }{{2, 1}, {3, 2}} {
+		checkCall(t, p, int64(test.n), 212, 1, 0x1200)
+		if p.Uint64(0x1228) != 32 || p.Uint64(0x1410) != test.pid {
+			t.Fatalf("wrong credentials for PID %d", test.pid)
+		}
+	}
+}
+
+func TestUnixExplicitCredentials(t *testing.T) {
+	p := socketTask(t, nil)
+	checkCall(t, p, 0, 199, afUnix, sockDgram, 0, 0x1000)
+	p.Put32(0x1100, 1)
+	checkCall(t, p, 0, 208, 1, 1, 16, 0x1100, 4)
+	p.words(0x1200, 0, 0, 0, 0, 0x1400, 32, 0)
+	p.words(0x1400, 24, 2<<32|1, 1, 0)
+	checkCall(t, p, -22, 211, 0, 0x1200)
+	p.Put64(0x1400, 28)
+	p.Put32(0x1410, 55)
+	checkCall(t, p, -1, 211, 0, 0x1200)
+	p.Put32(0x1410, 1)
+	p.Put32(0x1414, 42)
+	checkCall(t, p, -1, 211, 0, 0x1200)
+	p.UserIDs = &savedIDs{Saved: 42}
+	checkCall(t, p, 0, 211, 0, 0x1200)
+	p.Put64(0x1410, 0)
+	checkCall(t, p, 0, 212, 1, 0x1200)
+	if p.Uint64(0x1410) != 42<<32|1 {
+		t.Fatal("missing explicit credentials on empty datagram")
+	}
+}
+
 func TestUnixStreamRightsBoundary(t *testing.T) {
 	p := socketTask(t, nil)
 	checkCall(t, p, 0, 199, afUnix, sockStream|nonblock, 0, 0x1000)
