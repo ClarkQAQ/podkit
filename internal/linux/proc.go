@@ -271,11 +271,24 @@ func (e procEntry) data() []byte {
 func (e procEntry) stats(comm string) []byte {
 	var size, resident, shared, text, data uint64
 	if e.Space != nil {
+		for _, r := range e.Reserved {
+			n := (r.End - r.Start) / memory.PageSize
+			size += n
+			if r.Prot&memory.Write != 0 {
+				data += n
+			}
+		}
 		for _, p := range e.AllPages {
-			size++
+			// Sparse mappings already include their populated pages.
+			if !p.NoReserve() {
+				size++
+			}
 			if p.Prot&memory.Exec != 0 {
 				text++
-			} else if p.Prot&memory.Write != 0 {
+				if p.NoReserve() && p.Prot&memory.Write != 0 {
+					data--
+				}
+			} else if !p.NoReserve() && p.Prot&memory.Write != 0 {
 				data++
 			}
 			if p.Data != nil {
@@ -283,13 +296,6 @@ func (e procEntry) stats(comm string) []byte {
 				if p.PrivateOwners() == 0 {
 					shared++
 				}
-			}
-		}
-		for _, r := range e.Reserved {
-			n := (r.End - r.Start) / memory.PageSize
-			size += n
-			if r.Prot&memory.Write != 0 {
-				data += n
 			}
 		}
 	}

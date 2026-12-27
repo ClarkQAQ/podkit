@@ -15,6 +15,59 @@ func (s *Space) RestoreReservations(ranges []Reservation) {
 	s.reservedPages = reservationCharge(ranges)
 }
 
+// CoalesceSparse rejoins adjacent pages restored from separate snapshot records.
+func (s *Space) CoalesceSparse() {
+	kept := s.Reserved[:0]
+	for _, r := range s.Reserved {
+		if n := len(kept); n > 0 && r.NoReserve {
+			last := &kept[n-1]
+			_, leftGuard := s.Guards[last.Start]
+			_, rightGuard := s.Guards[r.Start]
+			if last.NoReserve && last.End == r.Start && last.Prot == r.Prot &&
+				!leftGuard && !rightGuard && s.ProtectionKeys[last.Start] == s.ProtectionKeys[r.Start] {
+				last.End = r.End
+				continue
+			}
+		}
+		kept = append(kept, r)
+	}
+	s.Reserved = kept
+}
+
+// Unpopulated returns the parts of reservations not represented by AllPages.
+// Split sparse ranges only when a caller needs a disjoint view, never on fault.
+func (s *Space) Unpopulated() []Reservation {
+	if !slices.ContainsFunc(s.Reserved, func(r Reservation) bool { return r.NoReserve }) {
+		return s.Reserved
+	}
+	var resident []uint64
+	for a, p := range s.Pages {
+		if p.backing == noReserve {
+			resident = append(resident, a)
+		}
+	}
+	if len(resident) == 0 {
+		return s.Reserved
+	}
+	slices.Sort(resident)
+	out := make([]Reservation, 0, len(s.Reserved))
+	for _, r := range s.Reserved {
+		for len(resident) != 0 && resident[0] < r.End {
+			if r.Start < resident[0] {
+				gap := r
+				gap.End = resident[0]
+				out = append(out, gap)
+			}
+			r.Start = resident[0] + PageSize
+			resident = resident[1:]
+		}
+		if r.Start < r.End {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func reservationCharge(ranges []Reservation) uint64 {
 	var n uint64
 	for _, r := range ranges {
@@ -72,29 +125,4 @@ func (s *Space) release(start, end uint64) {
 		j++
 	}
 	s.Reserved = slices.Delete(s.Reserved, i, j)
-}
-
-// A large discard visits resident pages in map order. Insert its fragments
-// in one batch, then rejoin contiguous holes left by sparse faults.
-func (s *Space) mergeDiscarded(first int) {
-	if first > 0 {
-		first--
-	}
-	ranges := s.Reserved[first:]
-	slices.SortFunc(ranges, compareReservations)
-	if len(s.Guards) != 0 || len(s.ProtectionKeys) != 0 {
-		return
-	}
-	kept := ranges[:0]
-	for _, r := range ranges {
-		if n := len(kept); n > 0 && r.NoReserve {
-			last := &kept[n-1]
-			if last.NoReserve && last.End == r.Start && last.Prot == r.Prot {
-				last.End = r.End
-				continue
-			}
-		}
-		kept = append(kept, r)
-	}
-	s.Reserved = s.Reserved[:first+len(kept)]
 }

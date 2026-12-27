@@ -134,6 +134,60 @@ func TestNoReserveDontNeed(t *testing.T) {
 	}
 }
 
+func TestNoReserveSnapshotAccounting(t *testing.T) {
+	const start, page = 1 << 30, memory.PageSize
+	p := notificationTask(t)
+	checkCall(t, p, start, 222, start, 8*page, 3, 0x4022)
+	for i := range 4 {
+		if !p.Put64(start+uint64(2*i)*page, uint64(i+1)) {
+			t.Fatal("fault", i)
+		}
+	}
+	maps := p.procMaps(true)
+	check := func(p *task) {
+		t.Helper()
+		if got := string(p.virtual("/proc/self/statm")); got != "12 4 0 0 0 12 0\n" {
+			t.Fatalf("double-counted sparse pages: %q", got)
+		}
+		if !bytes.Equal(p.procMaps(true), maps) || len(p.Reserved) != 1 ||
+			!p.mappedSpan(start, start+8*page) || p.Uint64(start+6*page) != 4 {
+			t.Fatal("snapshot changed sparse mapping")
+		}
+	}
+	check(p)
+	check(restoreIPC(t, p).tasks[p.ID])
+}
+
+func TestNoReserveSnapshotBoundaries(t *testing.T) {
+	const start, page = 1 << 30, memory.PageSize
+	p := notificationTask(t)
+	if !p.MapNoReserve(start, 12*page, 3) || !p.ProtectPrefix(start, 4*page, 3, 1) ||
+		!p.SetGuard(start+8*page, start+9*page, true) {
+		t.Fatal("sparse permissions")
+	}
+	for i := range 4 {
+		if !p.Put64(start+uint64(2*i)*page, 42) {
+			t.Fatal("fault", i)
+		}
+	}
+	q := restoreIPC(t, p).tasks[p.ID]
+	if len(q.Reserved) != 4 || q.ProtectionKeys[start+3*page] != 1 || q.ProtectionKeys[start+4*page] != 0 ||
+		q.Put64(start+8*page, 1) || !q.Put64(start+9*page, 1) {
+		t.Fatalf("restored sparse ranges: %+v", q.Reserved)
+	}
+}
+
+func TestNoReserveExecutableStatm(t *testing.T) {
+	const start = 1 << 30
+	p := notificationTask(t)
+	if !p.MapNoReserve(start, 4*memory.PageSize, memory.Read|memory.Write|memory.Exec) || !p.Put64(start, 42) {
+		t.Fatal("populate executable mapping")
+	}
+	if got := string(p.virtual("/proc/self/statm")); got != "8 1 0 1 0 7 0\n" {
+		t.Fatalf("executable page counted as writable data: %q", got)
+	}
+}
+
 func TestNoReservePKeyAndGuard(t *testing.T) {
 	const start, page = 0x40000000, memory.PageSize
 	p := cpuGroup(t, Options{Platform: "linux/amd64", CPUs: 1, Interpret: true}).tasks[1]

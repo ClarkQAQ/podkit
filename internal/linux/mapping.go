@@ -131,14 +131,14 @@ func (t *task) mappedSpan(addr, end uint64) bool {
 		return true
 	}
 	left := end - addr
-	// Reservations include sparse PROT_NONE mappings that have no page objects.
+	// Sparse reservations cover both populated and untouched pages.
 	for _, r := range t.Reserved {
 		if lo, hi := max(r.Start, addr), min(r.End, end); lo < hi {
 			left -= hi - lo
 		}
 	}
-	for a := range t.AllPages {
-		if a >= addr && a < end {
+	for a, p := range t.AllPages {
+		if a >= addr && a < end && !p.NoReserve() {
 			left -= memory.PageSize
 		}
 	}

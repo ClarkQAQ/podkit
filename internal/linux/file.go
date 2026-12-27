@@ -387,7 +387,7 @@ func (t *task) procMaps(details bool) []byte {
 		}
 	}
 	// Uncommitted reservations may span many GiB.
-	for _, r := range t.Reserved {
+	for _, r := range t.Unpopulated() {
 		if !r.Committed() {
 			prot := r.Prot
 			if nominal, guarded := t.Guards[r.Start]; guarded {

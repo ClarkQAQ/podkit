@@ -75,7 +75,7 @@ func (t *task) memoryLock(num, a, b, c uint64) int64 {
 				return -12
 			}
 			// Faulting stack pages splits their reservations.
-			reserved := append([]memory.Reservation(nil), t.Reserved...)
+			reserved := append([]memory.Reservation(nil), t.Unpopulated()...)
 			for addr := range t.AllPages {
 				if err := t.lockRange(addr, memory.PageSize, true, a&4 != 0); err != 0 {
 					return err

@@ -118,3 +118,47 @@ func TestSparseDiscardAndMove(t *testing.T) {
 		t.Fatal("moving sparse ranges lost data, permissions or charges")
 	}
 }
+
+func TestSparseFaultsKeepMapping(t *testing.T) {
+	const base, count, p = 1 << 30, 2048, PageSize
+	s := New(4)
+	defer s.Release()
+	if !s.MapNoReserve(base, count*p, Read|Write) {
+		t.Fatal("map")
+	}
+	for _, i := range rand.New(rand.NewPCG(1, 2)).Perm(count / 2) {
+		if !s.Put64(base+uint64(2*i*p), uint64(i+1)) {
+			t.Fatal("fault", i)
+		}
+	}
+	if len(s.Reserved) != 1 || s.Put64(base+p, 1) || s.CommittedPages() != count/2 {
+		t.Fatalf("%d reservation fragments, %d committed pages", len(s.Reserved), s.CommittedPages())
+	}
+	child := s.Fork()
+	defer child.Release()
+	if !child.Protect(base+p, 5*p, Read) || child.Put64(base+2*p, 4) || !s.Put64(base+2*p, 5) {
+		t.Fatal("changing protection on a sparse range affected the wrong pages")
+	}
+	if child.Uint64(base+2*p) != 2 || !child.Discard(base, 6*p) || child.CommittedPages() != count/2-3 ||
+		child.Put64(base+p, 4) || child.Put64(base+2*p, 4) || !child.Put64(base, 6) {
+		t.Fatal("discard lost permissions or charged the wrong pages")
+	}
+	child.Unmap(base+2*p, p)
+	if child.Discard(base, 6*p) || !child.Free(base+2*p, p) || !child.MapAnonymous(base+2*p, p, Read|Write) ||
+		!child.Discard(base, 6*p) || child.NoReserve(base+2*p) || child.PageAt(base+2*p) == nil {
+		t.Fatal("failed to distinguish sparse, unmapped and replaced pages")
+	}
+}
+
+func TestSparsePageReplacement(t *testing.T) {
+	s := New(1)
+	defer s.Release()
+	if !s.Stack(0, 3*PageSize) || !s.MapAnonymousPage(PageSize, Read|Write, true) ||
+		!s.Put64(PageSize, 7) || s.CommittedPages() != 3 {
+		t.Fatal("replacing a committed reservation charged twice")
+	}
+	if !s.Discard(0, 3*PageSize) || s.CommittedPages() != 2 || !s.NoReserve(PageSize) ||
+		!s.Protect(PageSize, PageSize, 0) || s.Put64(PageSize, 1) {
+		t.Fatal("standalone sparse page lost its mapping on discard")
+	}
+}

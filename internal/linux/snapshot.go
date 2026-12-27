@@ -299,7 +299,7 @@ func (k *Kernel) Snapshot(ctx context.Context, shared *shm.Device, keys func() (
 			saved.Opening = saveFile(t.opening)
 		}
 		if t.Space != nil && spaces[t.Space] == 0 {
-			s := spaceImage{Reserved: t.Reserved, Heap: t.Heap, Brk: t.Brk, Next: t.Next, Pages: map[uint64]mapping{}}
+			s := spaceImage{Reserved: t.Unpopulated(), Heap: t.Heap, Brk: t.Brk, Next: t.Next, Pages: map[uint64]mapping{}}
 			s.Sealed = t.Sealed
 			s.Memfd = t.Memfd
 			s.AIO = k.aio[t.Space]
@@ -333,7 +333,7 @@ func (k *Kernel) Snapshot(ctx context.Context, shared *shm.Device, keys func() (
 			s.Segments = k.ipc.attached[t.Space]
 			for addr, p := range t.AllPages {
 				m := mapping{Prot: p.Prot, Shared: p.Shared, Anonymous: p.Anonymous(), Dirty: p.Dirty}
-				m.NoReserve = m.Anonymous && t.NoReserve(addr)
+				m.NoReserve = p.NoReserve()
 				m.Index = savePage(p.Data)
 				s.Pages[addr] = m
 			}
@@ -590,7 +590,15 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 			}
 			k.ipc.setAttachments(m, s.Segments)
 		}
-		m.RestoreReservations(s.Reserved)
+		// The snapshot stores holes and populated pages separately. Restore
+		// the full sparse ranges in one batch before installing the pages.
+		ranges := slices.Clone(s.Reserved)
+		for addr, r := range s.Pages {
+			if r.Anonymous && r.NoReserve {
+				ranges = append(ranges, memory.Reservation{Start: addr, End: addr + memory.PageSize, Prot: r.Prot, NoReserve: true})
+			}
+		}
+		m.RestoreReservations(ranges)
 		m.Heap = s.Heap
 		m.Brk = s.Brk
 		m.Next = s.Next
@@ -621,6 +629,7 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 		m.ReadExec = k.Platform == "linux/amd64"
 		m.ProtectionKeys = s.ProtectionKeys
 		m.Guards, m.DontFork, m.WipeOnFork = s.Guards, s.DontFork, s.WipeOnFork
+		m.CoalesceSparse()
 		m.Barriers = s.Barriers
 		if len(s.SharedAnon) != 0 {
 			m.SharedAnon = make(map[uint64]memory.SharedOffset, len(s.SharedAnon))
