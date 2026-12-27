@@ -634,9 +634,17 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 	if b == 0 && !shared {
 		return -22
 	}
-	mapAnonymous := t.MapAnonymous
-	if t.NoReserve(a) {
-		mapAnonymous = t.MapNoReserve
+	noReserve := t.NoReserve(a)
+	page := t.PageAt(a)
+	anonymous := page == nil || page.Anonymous()
+	mapAnonymous := func(addr, n uint64) bool {
+		if noReserve {
+			return t.MapNoReserve(addr, n, prot)
+		}
+		if prot == 0 {
+			return t.Reserve(addr, n)
+		}
+		return t.MapAnonymous(addr, n, prot)
 	}
 	key := t.ProtectionKeys[a]
 	inheritKey := func(addr, n uint64) {
@@ -650,12 +658,15 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 		var mapped bool
 		if f, off := t.SecretAt(a); f != nil {
 			mapped = t.MapSecret(f, addr, n, off+offset, prot)
-		} else if p := t.PageAt(a); p == nil || p.Anonymous() {
-			mapped = mapAnonymous(addr, n, prot)
+		} else if anonymous {
+			mapped = mapAnonymous(addr, n)
 		} else {
 			mapped = t.Map(addr, n, prot, shared)
 		}
 		if mapped {
+			if d&fixed != 0 {
+				t.ClearPolicy(addr, n)
+			}
 			inheritKey(addr, n)
 		}
 		return mapped
@@ -685,8 +696,26 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 			}
 		}
 	}
-	if e == 0 || !mapRange(e, c, 0) {
+	// A move transfers existing pages and reservations without charging
+	// them twice. Only growth and mappings that retain the source need
+	// fresh backing.
+	if e == 0 {
 		return -12
+	}
+	if alias || d&dontUnmap != 0 {
+		if !mapRange(e, c, 0) {
+			return -12
+		}
+	} else if c > b {
+		if !anonymous || !noReserve && prot != 0 {
+			if !t.CanReplace(e, c, c-b) {
+				return -12
+			}
+			t.Unmap(e, b)
+		}
+		if !mapRange(e+b, c-b, b) {
+			return -12
+		}
 	}
 	if alias {
 		if f, _ := t.SecretAt(a); f == nil {
@@ -712,7 +741,7 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 	t.Move(a, min(b, c), e)
 	if d&dontUnmap != 0 {
 		// The original private address range faults back in as zero pages.
-		if !mapAnonymous(a, b, prot) {
+		if !mapAnonymous(a, b) {
 			return -12
 		}
 		inheritKey(a, b)

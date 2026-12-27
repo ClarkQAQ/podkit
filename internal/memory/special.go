@@ -100,8 +100,7 @@ func (s *Space) MapSecret(f *Secret, addr, n, offset uint64, prot uint8) bool {
 	return true
 }
 
-func (s *Space) removeSpecial(a uint64) {
-	delete(s.Memfd, a)
+func (s *Space) removeTrap(a uint64) {
 	if tr, ok := s.Traps[a]; ok {
 		delete(s.Traps, a)
 		if len(s.Traps) == 0 {
@@ -109,6 +108,11 @@ func (s *Space) removeSpecial(a uint64) {
 		}
 		tr.Owner.Unmapped(a)
 	}
+}
+
+func (s *Space) removeSpecial(a uint64) {
+	delete(s.Memfd, a)
+	s.removeTrap(a)
 	if m, ok := s.secrets[a]; ok {
 		delete(s.secrets, a)
 		if len(s.secrets) == 0 {

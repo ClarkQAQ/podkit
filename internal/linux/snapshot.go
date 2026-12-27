@@ -590,7 +590,7 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 			}
 			k.ipc.setAttachments(m, s.Segments)
 		}
-		m.Reserved = s.Reserved
+		m.RestoreReservations(s.Reserved)
 		m.Heap = s.Heap
 		m.Brk = s.Brk
 		m.Next = s.Next

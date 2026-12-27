@@ -338,7 +338,7 @@ func (t *task) fillFault(u *userfault, out, start, src, n, mode uint64, copyPage
 			result = -22
 			break
 		}
-		if s.PageAt(a).Data != nil {
+		if p := s.PageAt(a); p != nil && p.Data != nil {
 			result = -17
 			break
 		}

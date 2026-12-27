@@ -154,3 +154,116 @@ func TestNoReservePKeyAndGuard(t *testing.T) {
 		t.Fatal("guard removal failed to restore sparse mapping")
 	}
 }
+
+func TestProtNoneExecuteOnly(t *testing.T) {
+	const addr, page = 0x40000000, memory.PageSize
+	p := cpuGroup(t, Options{Platform: "linux/amd64", CPUs: 1, Interpret: true}).tasks[1]
+	before := p.CommittedPages()
+	checkCall(t, p, addr, 222, addr, page, 0, 0x22)
+	checkCall(t, p, 0, 226, addr, page, 0)
+	checkCall(t, p, -12, 226, addr+page, page, memory.Exec)
+	if p.ExecuteKey >= 0 || p.CommittedPages() != before {
+		t.Fatal("empty protection or an adjacent hole consumed a key or page")
+	}
+	checkCall(t, p, 0, 226, addr, page, memory.Exec)
+	if p.ExecuteKey < 0 || p.ProtectionKeys[addr] != uint8(p.ExecuteKey) ||
+		p.CommittedPages() != before+1 || p.Pointer(addr, 1, false) != 0 {
+		t.Fatal("execute-only reservation did not acquire an implicit protection key")
+	}
+}
+
+func TestProtNoneRemap(t *testing.T) {
+	const addr, dst, size, page = 1 << 30, 1 << 36, 1 << 28, memory.PageSize
+	p := notificationTask(t)
+	before := p.CommittedPages()
+	p.MaxPages = before + 1
+	checkCall(t, p, addr, 222, addr, size, 0, 0x22)
+	checkCall(t, p, addr, 216, addr, size, 2*size, 0)
+	checkCall(t, p, 0, 226, addr+size, page, memory.Read|memory.Write)
+	if !p.Put64(addr+size, 42) {
+		t.Fatal("write to expanded reservation")
+	}
+	checkCall(t, p, dst, 216, addr, 2*size, 3*size, 3, dst)
+	if !p.Free(addr, 2*size) || !p.mappedSpan(dst, dst+3*size) || p.NoReserve(dst) ||
+		p.Uint64(dst+size) != 42 || p.CommittedPages() != before+1 {
+		t.Fatal("moving a reservation lost coverage, charging policy or resident data")
+	}
+	checkCall(t, p, -12, 226, dst+2*size, page, memory.Read)
+}
+
+func TestRemapGuardedReservation(t *testing.T) {
+	const src, dst, page = 1 << 30, 1 << 32, memory.PageSize
+	p := notificationTask(t)
+	before := p.CommittedPages()
+	checkCall(t, p, src, 222, src, page, 0, 0x22)
+	checkCall(t, p, 0, 233, src, page, 102)
+	checkCall(t, p, 0, 226, src, page, 3)
+	checkCall(t, p, dst, 216, src, page, 2*page, 3, dst)
+	if p.Put64(dst, 42) || !p.Put64(dst+page, 43) || p.CommittedPages() != before+1 {
+		t.Fatal("remap must move the guard and use the nominal permissions only for growth")
+	}
+	checkCall(t, p, 0, 233, dst, page, 103)
+	if !p.Put64(dst, 42) || p.CommittedPages() != before+2 {
+		t.Fatal("guard removal failed to restore write access")
+	}
+}
+
+func TestRemapMixedReservationAtLimit(t *testing.T) {
+	const src, dst, page = 1 << 30, 1 << 32, memory.PageSize
+	p := notificationTask(t)
+	p.MaxPages = p.CommittedPages() + 1
+	checkCall(t, p, src, 222, src, 2*page, 0, 0x22)
+	checkCall(t, p, 0, 226, src, page, 3)
+	if !p.Put64(src, 42) {
+		t.Fatal("initial write")
+	}
+	checkCall(t, p, dst, 216, src, 2*page, 2*page, 3, dst)
+	if p.Uint64(dst) != 42 || p.Put64(dst+page, 1) || !p.Free(src, 2*page) || p.CommittedPages() != p.MaxPages {
+		t.Fatal("remap lost the resident page or changed the sparse tail")
+	}
+}
+
+func TestRemapReplacesSparseUserfault(t *testing.T) {
+	const src, dst, page = 1 << 30, 1 << 32, memory.PageSize
+	p := notificationTask(t)
+	setupUserFault(t, p, 1|nonblock, uffdFlagWP|uffdUnpopulated)
+	checkCall(t, p, src, 222, src, page, 3, 0x22)
+	checkCall(t, p, dst, 222, dst, 2*page, 3, 0x4022)
+	if !p.Put64(dst, 66) || !p.Put64(dst+page, 77) {
+		t.Fatal("initial write")
+	}
+	p.words(0x1000, dst, 2*page, 1)
+	checkCall(t, p, 0, 29, 0, uffdRegister, 0x1000)
+	checkCall(t, p, 0, 233, dst, 2*page, 4)
+	p.words(0x1000, dst, page, 0, 0)
+	checkCall(t, p, 0, 29, 0, uffdZero, 0x1000)
+	if p.Uint64(0x1018) != page || p.Uint64(dst) != 0 {
+		t.Fatal("userfault did not repopulate a discarded page")
+	}
+	checkCall(t, p, 0, 233, dst, 2*page, 4)
+	checkCall(t, p, dst, 216, src, page, 2*page, 3, dst)
+	for _, addr := range []uint64{dst, dst + page} {
+		if p.Traps[addr].Owner != nil || !p.Put64(addr, 42) {
+			t.Fatalf("replacement inherited a discarded page's userfault registration at %#x", addr)
+		}
+	}
+}
+
+func TestRemapReusesDestinationBudget(t *testing.T) {
+	const src, dst, page = 1 << 30, 1 << 32, memory.PageSize
+	p := notificationTask(t)
+	p.MaxPages = p.CommittedPages() + 2
+	checkCall(t, p, src, 222, src, page, 3, 0x22)
+	checkCall(t, p, dst, 222, dst, page, 3, 0x22)
+	if !p.Put64(src, 1) || !p.Put64(dst, 2) {
+		t.Fatal("initial writes")
+	}
+	checkCall(t, p, -12, 216, src, page, 3*page, 3, dst)
+	if p.Uint64(src) != 1 || p.Uint64(dst) != 2 {
+		t.Fatal("failed move modified a mapping")
+	}
+	checkCall(t, p, dst, 216, src, page, 2*page, 3, dst)
+	if p.Uint64(dst) != 1 || !p.Put64(dst+page, 42) || p.CommittedPages() != p.MaxPages {
+		t.Fatal("move did not use the replaced page's budget")
+	}
+}

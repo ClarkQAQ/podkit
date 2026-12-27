@@ -56,6 +56,7 @@ func (s *Space) SetGuard(start, end uint64, install bool) bool {
 			if a >= start && a < end {
 				delete(s.Guards, a)
 				if !s.Protect(a, PageSize, prot) {
+					s.Guards[a] = prot
 					return false
 				}
 			}
