@@ -244,7 +244,7 @@ func (k *Kernel) Snapshot(ctx context.Context, shared *shm.Device, keys func() (
 			if id := files[f]; id != 0 {
 				return id
 			}
-			r := fileImage{MemoryFile: f.memoryFile, Seals: f.seals, PT: f.pt, Master: f.master, Lock: f.lock, Event: f.event, Name: f.name, Input: streamID(f.input), Output: streamID(f.output), Flags: f.flags, Offset: f.offset, TTY: f.tty, Data: f.data}
+			r := fileImage{MemoryFile: f.memfd != nil, Seals: f.seals(), PT: f.pt, Master: f.master, Lock: f.lock, Event: f.event, Name: f.name, Input: streamID(f.input), Output: streamID(f.output), Flags: f.flags, Offset: f.offset, TTY: f.tty, Data: f.data}
 			r.NS = f.ns
 			r.Ruleset, r.Denied = f.ruleset, f.denied
 			r.Timer, r.Signals = f.timer, f.signals
@@ -426,11 +426,12 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 	}
 	terminals := map[int]*terminal{}
 	files := make([]*file, len(img.Files)+1)
+	memfds := make(map[uint64]*uint64)
 	for i, r := range img.Files {
 		if uint(r.Input) >= uint(len(streams)) || uint(r.Output) >= uint(len(streams)) {
 			return bad
 		}
-		f := &file{memoryFile: r.MemoryFile, seals: r.Seals, pt: r.PT, master: r.Master, lock: r.Lock, event: r.Event, name: r.Name, input: streams[r.Input], output: streams[r.Output], offset: r.Offset, flags: r.Flags, tty: r.TTY, data: r.Data}
+		f := &file{pt: r.PT, master: r.Master, lock: r.Lock, event: r.Event, name: r.Name, input: streams[r.Input], output: streams[r.Output], offset: r.Offset, flags: r.Flags, tty: r.TTY, data: r.Data}
 		if r.Watches != nil || r.Epoll != nil {
 			f.watches = make(map[watchKey]*watch)
 		}
@@ -470,6 +471,12 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 			f.node, err = fs.Reopen(r.Name, r.Inode, r.Flags)
 			if err != nil {
 				return err
+			}
+			if r.MemoryFile {
+				if memfds[r.Inode] == nil {
+					memfds[r.Inode] = new(r.Seals)
+				}
+				f.memfd = memfds[r.Inode]
 			}
 			if len(r.Name) == 8 && r.Name[:7] == "/dev/vd" && int(r.Name[7]-'a') < len(k.Disks) {
 				f.disk = k.Disks[r.Name[7]-'a']

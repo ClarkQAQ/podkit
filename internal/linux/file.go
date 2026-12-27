@@ -70,8 +70,7 @@ type file struct {
 	locks         *lockTable
 	fifoGen       uint64
 	pidfd         int
-	seals         uint64
-	memoryFile    bool
+	memfd         *uint64 // Seals belong to the inode, including across procfs reopens.
 	pt            *terminal
 	master        bool
 	lock          uint64
@@ -465,8 +464,11 @@ func (t *task) openFile(name string, flags int, mode uint32, anonymous bool) int
 			return t.addfd(&file{name: e.link, ns: e.ns, flags: flags}, 0, flags&cloexec != 0)
 		}
 		if e.fd != nil {
-			if len(t.Landlock) != 0 && e.fd.node != nil && !e.fd.memoryFile {
+			if len(t.Landlock) != 0 && e.fd.node != nil && e.fd.memfd == nil {
 				return t.open(e.fd.node.Path(), flags, mode)
+			}
+			if e.fd.node != nil && e.fd.info().Mode&vfs.TypeMask == vfs.Regular {
+				return t.reopenRegular(e.fd, flags, denied)
 			}
 			return t.addfd(e.fd, 0, flags&0x80000 != 0)
 		}
@@ -560,6 +562,29 @@ func (t *task) openFile(name string, flags int, mode uint32, anonymous bool) int
 	}
 	return t.addfd(f, 0, flags&0x80000 != 0)
 }
+
+// Opening a procfs descriptor link creates an independent file description.
+// The inode and its seals remain shared, but offsets and access modes do not.
+func (t *task) reopenRegular(src *file, flags int, denied uint64) int64 {
+	fd := t.freeFD(0)
+	if fd < 0 {
+		return int64(fd)
+	}
+	const create, excl, trunc, pathOnly = 0x40, 0x80, 0x200, 0x200000
+	if flags&pathOnly != 0 {
+		flags &= pathOnly | 0x4000 | 0x8000 | cloexec
+	}
+	if flags&trunc != 0 && src.seals()&sealShrink != 0 && src.node.Stat().Size > 0 {
+		return -1
+	}
+	n, err := src.node.Reopen(flags)
+	if err != nil {
+		return errno(err)
+	}
+	f := &file{name: n.Path(), node: n, flags: flags &^ (create | excl | trunc), memfd: src.memfd, denied: denied}
+	return t.addfd(f, fd, flags&cloexec != 0)
+}
+
 func (f *file) info() vfs.Info {
 	i := vfs.Info{Mode: 0100666, Nlink: 1, Size: int64(len(f.data)), Ino: 1}
 	if f.secret != nil {
@@ -802,7 +827,7 @@ func (t *task) io(f *file, addr, size uint64, write bool, offset *int64) int64 {
 		case f.name == "/dev/null" || f.name == "/dev/zero" || f.name == "/dev/random" || f.name == "/dev/urandom":
 			n = len(b)
 		case f.node != nil:
-			if f.seals&sealWrites != 0 || f.seals&sealGrow != 0 && *offset+int64(len(b)) > f.node.Stat().Size {
+			if f.seals()&sealWrites != 0 || f.seals()&sealGrow != 0 && *offset+int64(len(b)) > f.node.Stat().Size {
 				return -1
 			}
 			n, err = f.node.WriteAtAs(b, *offset, t.hasCapability(capSysResource))
@@ -1013,7 +1038,7 @@ func (s commandStream) Write(buf []byte) (int, error) {
 
 func (f *file) resize(size int64) int64 {
 	old := f.node.Stat().Size
-	if size < old && f.seals&sealShrink != 0 || size > old && f.seals&sealGrow != 0 {
+	if size < old && f.seals()&sealShrink != 0 || size > old && f.seals()&sealGrow != 0 {
 		return -1
 	}
 	return errno(f.node.Truncate(size))
@@ -1027,7 +1052,7 @@ func (f *file) allocate(mode, off, length uint64, exempt bool) int64 {
 	}
 	if mode <= 1 && f.node.QuotaTypes() != 0 {
 		end := int64(off + length)
-		if mode == 0 && f.seals&sealGrow != 0 && end > f.node.Stat().Size {
+		if mode == 0 && f.seals()&sealGrow != 0 && end > f.node.Stat().Size {
 			return -1
 		}
 		return errno(f.node.Preallocate(int64(off), end, mode == 1, exempt))
@@ -1041,7 +1066,7 @@ func (f *file) allocate(mode, off, length uint64, exempt bool) int64 {
 	case 1:
 		return 0
 	case 3:
-		if f.seals&sealWrites != 0 {
+		if f.seals()&sealWrites != 0 {
 			return -1
 		}
 		return errno(f.node.PunchHole(int64(off), int64(length)))

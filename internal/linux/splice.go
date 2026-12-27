@@ -209,7 +209,7 @@ func (t *task) splice(num uint64, in, out *file, src, dst, size, flags uint64) i
 		n, err = t.writeOutput(out, buf)
 	case out.name == "/dev/null":
 	case out.node != nil:
-		if out.seals&sealWrites != 0 || out.seals&sealGrow != 0 && positions[1]+int64(n) > out.node.Stat().Size {
+		if out.seals()&sealWrites != 0 || out.seals()&sealGrow != 0 && positions[1]+int64(n) > out.node.Stat().Size {
 			return -1
 		}
 		n, err = out.node.WriteAtAs(buf, positions[1], t.hasCapability(capSysResource))

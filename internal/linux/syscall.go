@@ -543,7 +543,7 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 		if f.flags&3 == 0 {
 			return -13
 		}
-		if f.seals&sealWrites != 0 {
+		if f.seals()&sealWrites != 0 {
 			return -1
 		}
 	}
@@ -581,11 +581,11 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 	if flags&33 == 33 {
 		t.BindAnonymous(addr, n)
 	}
-	if flags&32 == 0 && flags&1 != 0 && f.memoryFile {
+	if flags&32 == 0 && flags&1 != 0 && f.memfd != nil {
 		if t.Memfd == nil {
 			t.Memfd = make(map[uint64]memory.MemfdPage)
 		}
-		m := memory.MemfdPage{Inode: f.node.Stat().Ino, MayWrite: f.flags&3 != 0 && f.seals&sealWrites == 0}
+		m := memory.MemfdPage{Inode: f.node.Stat().Ino, MayWrite: f.flags&3 != 0 && f.seals()&sealWrites == 0}
 		for a := addr; a < addr+n; a += memory.PageSize {
 			t.Memfd[a] = m
 		}
@@ -805,10 +805,10 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		case 1033:
 			return t.addSeals(f, uint64(uint32(c)))
 		case 1034:
-			if !f.memoryFile {
+			if f.memfd == nil {
 				return -22
 			}
-			return int64(f.seals)
+			return int64(f.seals())
 		case 0, 1030:
 			if c >= t.limit(7)[0] {
 				return -22
@@ -1060,7 +1060,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 			t.setDirectory(n.Path())
 			return 0
 		case 52:
-			if f.seals&sealExec != 0 && (n.Stat().Mode^uint32(b))&0111 != 0 {
+			if f.seals()&sealExec != 0 && (n.Stat().Mode^uint32(b))&0111 != 0 {
 				return -1
 			}
 			return t.pathResult(n.Path(), inAttrib, n.Chmod(uint32(b)))
@@ -1710,6 +1710,20 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 				return -13
 			}
 			name = node.Path()
+		} else if entry, ok := t.lookupProc(name); ok && (entry.leaf == "exe" || entry.fd != nil) {
+			if flags&atNoFollow != 0 {
+				return -40
+			}
+			if !t.landlockTrace(entry.task) {
+				return -13
+			}
+			name = entry.link
+			if entry.fd != nil {
+				node = entry.fd.node
+				if node == nil {
+					return -13
+				}
+			}
 		}
 		if flags&atNoFollow != 0 {
 			n := node
@@ -1844,11 +1858,12 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		}
 		t.fs().Remove(name, false)
 		m := t.fds[int(fd)]
-		m.memoryFile = true
+		m.memfd = new(uint64)
+		m.flags = 2
 		if b&8 != 0 {
-			m.seals = sealExec
+			*m.memfd = sealExec
 		} else if b&2 == 0 {
-			m.seals = sealSeal
+			*m.memfd = sealSeal
 		}
 		t.clo[int(fd)] = b&1 != 0
 		return fd

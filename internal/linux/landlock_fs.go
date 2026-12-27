@@ -26,7 +26,7 @@ func landlockNode(n *vfs.Node) landlockObject {
 }
 
 func (t *task) landlockAnchor(f *file) (landlockObject, uint32, bool) {
-	if f.node != nil && !f.memoryFile {
+	if f.node != nil && f.memfd == nil {
 		return landlockNode(f.node), f.node.Stat().Mode, true
 	}
 	if e, ok := t.lookupProc(f.name); ok {

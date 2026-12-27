@@ -12,6 +12,61 @@ import (
 
 const pageSize = 4096
 
+// Reopen creates another handle for a regular file. Guest inodes remain
+// accessible after unlink. Host mounts must still resolve to the same file.
+func (n *Node) Reopen(flags int) (*Node, error) {
+	f := n.fs
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n.closed {
+		return nil, syscall.EBADF
+	}
+	if flags&oPath != 0 {
+		flags &= oPath | oDirectory | oNoFollow
+	}
+	if flags&oDirectory != 0 {
+		return nil, syscall.ENOTDIR
+	}
+	if flags&(oCreate|oExcl) == oCreate|oExcl {
+		return nil, syscall.EEXIST
+	}
+	if flags&(3|oTrunc) != 0 {
+		if err := n.writable(); err != nil {
+			return nil, err
+		}
+	}
+	r := *n
+	flags &^= oCreate | oExcl
+	r.flags = flags &^ oTrunc
+	if n.host != nil {
+		r.file = nil
+		// Verify the identity before truncating a possibly replaced host path.
+		if flags&oTrunc != 0 && flags&3 == 0 {
+			r.flags |= 2
+		}
+		if err := r.openHost(0); err != nil {
+			return nil, err
+		}
+		if r.inode.Ino != n.inode.Ino {
+			if r.file != nil {
+				r.file.Close()
+			}
+			return nil, syscall.ESTALE
+		}
+		if flags&oTrunc != 0 {
+			if err := r.file.Truncate(0); err != nil {
+				r.file.Close()
+				return nil, err
+			}
+			r.flags = flags &^ oTrunc
+		}
+	} else if flags&oTrunc != 0 {
+		r.truncate(0)
+	}
+	f.opened[&r] = true
+	return &r, nil
+}
+
 func (n *Node) Close() error {
 	n.fs.mu.Lock()
 	defer n.fs.mu.Unlock()

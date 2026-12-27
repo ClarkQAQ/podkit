@@ -668,6 +668,11 @@ func (t *task) execFile(name string, args, env []string, node *vfs.Node) error {
 	}
 	t.unshare(0x400)
 	t.Exe = img.Path
+	if node == nil && t.Root == "" {
+		if n, err := t.fs().Lookup(img.Path, true); err == nil {
+			t.Exe = n.Path()
+		}
+	}
 	t.KeepCaps = false
 	t.Comm = [16]byte{}
 	copy(t.Comm[:15], path.Base(img.Path))

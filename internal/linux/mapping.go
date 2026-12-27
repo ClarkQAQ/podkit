@@ -12,18 +12,25 @@ const (
 	sealWrites = sealWrite | sealFutureWrite
 )
 
+func (f *file) seals() uint64 {
+	if f.memfd == nil {
+		return 0
+	}
+	return *f.memfd
+}
+
 func (t *task) addSeals(f *file, seals uint64) int64 {
-	if !f.memoryFile || seals&^(sealSeal|sealShrink|sealGrow|sealWrites|sealExec) != 0 {
+	if f.memfd == nil || seals&^(sealSeal|sealShrink|sealGrow|sealWrites|sealExec) != 0 {
 		return -22
 	}
-	if f.seals&sealSeal != 0 {
+	if f.flags&3 == 0 || f.seals()&sealSeal != 0 {
 		return -1
 	}
 	info := f.node.Stat()
 	if seals&sealExec != 0 && info.Mode&0111 != 0 {
 		seals |= sealShrink | sealGrow | sealWrites
 	}
-	if seals&sealWrite != 0 && f.seals&sealWrite == 0 {
+	if seals&sealWrite != 0 && f.seals()&sealWrite == 0 {
 		for _, p := range t.tasks {
 			if p.Space == nil {
 				continue
@@ -35,7 +42,7 @@ func (t *task) addSeals(f *file, seals uint64) int64 {
 			}
 		}
 	}
-	f.seals |= seals
+	*f.memfd |= seals
 	return 0
 }
 
