@@ -65,6 +65,14 @@ func (c *CPU) wide(op uint32, num, size int) error {
 	return nil
 }
 
+func (c *CPU) doubleMulHigh(a, b uint64, w uint32, round bool) uint64 {
+	product := int64(sext(a, w)) * int64(sext(b, w))
+	if round {
+		product += 1 << (w - 2)
+	}
+	return c.saturate(uint64(product>>(w-1)), w, false, false)
+}
+
 // Multiply by a single element of a SIMD register.
 func (c *CPU) element(op uint32) error {
 	d, n, m := op&31, op>>5&31, op>>16&31
@@ -79,10 +87,13 @@ func (c *CPU) element(op uint32) error {
 		return ErrIllegal
 	}
 	kind := op >> 12 & 15
-	if kind > 10 || kind&3 == 3 {
+	if kind > 13 || kind&3 == 3 {
 		return ErrIllegal
 	}
 	u := op>>29&1 != 0
+	if kind >= 12 && (u || size == 8) {
+		return ErrIllegal
+	}
 	half, dstSize := 0, size
 	if kind&3 == 2 {
 		if size == 8 {
@@ -98,7 +109,9 @@ func (c *CPU) element(op uint32) error {
 		a := get(lane(&c.V[n], half+i*size, size))
 		acc := get(lane(&c.V[d], i*dstSize, dstSize))
 		var value uint64
-		if kind&3 == 1 {
+		if kind >= 12 { // SQDMULH, SQRDMULH
+			value = c.doubleMulHigh(a, b, uint32(size*8), kind == 13)
+		} else if kind&3 == 1 {
 			if size == 2 {
 				return ErrIllegal
 			}

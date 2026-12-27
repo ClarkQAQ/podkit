@@ -194,6 +194,24 @@ func vecInt(x uint64, w uint32, u bool) uint64 {
 	return sext(x, w)
 }
 
+func (c *CPU) saturate(x uint64, w uint32, unsignedIn, unsignedOut bool) uint64 {
+	lo, hi := int64(0), int64(mask(w))
+	if !unsignedOut {
+		hi >>= 1
+		lo = ^hi
+	}
+	var result uint64
+	if unsignedIn {
+		result = min(x, uint64(hi))
+	} else {
+		result = uint64(min(max(int64(x), lo), hi))
+	}
+	if result != x {
+		c.FPSR |= 1 << 27 // QC
+	}
+	return result
+}
+
 func (c *CPU) vectorShift(op uint32, num int) error {
 	d, n := op&31, op>>5&31
 	imm := int(op >> 16 & 127)
@@ -213,14 +231,14 @@ func (c *CPU) vectorShift(op uint32, num int) error {
 		}
 		start, num, dstSize = num-8, 8, size*2
 	case 16, 17, 18, 19: // narrowing
-		if size > 4 {
+		if size > 4 || num < 8 && kind < 18 && !u {
 			return ErrIllegal
 		}
 		if num == 16 {
 			copy(out[:8], c.V[d][:8])
 			dest = 8
 		}
-		num, srcSize = 8, size*2
+		num, srcSize = min(num, 8), size*2
 	}
 	for i := 0; i < num/size; i++ {
 		x := get(lane(&c.V[n], start+i*srcSize, srcSize))
@@ -229,7 +247,8 @@ func (c *CPU) vectorShift(op uint32, num int) error {
 		var result uint64
 		switch kind {
 		case 0, 2, 4, 6, 8, 16, 17, 18, 19:
-			if u || kind >= 16 {
+			unsigned := u && (kind < 16 || kind >= 18)
+			if unsigned {
 				result = x >> right
 			} else {
 				result = uint64(int64(sext(x, w)) >> right)
@@ -244,7 +263,7 @@ func (c *CPU) vectorShift(op uint32, num int) error {
 				result |= prev &^ mask(w-uint32(right))
 			}
 			if kind >= 16 && (kind >= 18 || u) {
-				return ErrIllegal
+				result = c.saturate(result, w/2, unsigned, u)
 			}
 		case 10:
 			result = x << left
@@ -268,6 +287,14 @@ func (c *CPU) vectorShift(op uint32, num int) error {
 
 func (c *CPU) reduce(op uint32, num, size int) error {
 	d, n := op&31, op>>5&31
+	if op&0xffbffc00 == 0x7e30d800 { // FADDP scalar
+		size *= 4
+		a := fpValue(get(c.V[n][:size]), size)
+		b := fpValue(get(lane(&c.V[n], size, size)), size)
+		c.V[d] = [16]byte{}
+		set(c.V[d][:size], fpBits(a+b, size))
+		return nil
+	}
 	kind := op >> 12 & 31
 	u := op&(1<<29) != 0
 	var value uint64

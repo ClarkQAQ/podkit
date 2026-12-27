@@ -9,6 +9,44 @@ func fpValue(v uint64, size int) float64 {
 	return math.Float64frombits(v)
 }
 
+func (c *CPU) reciprocalEstimate(x float64, size int, sqrt bool) float64 {
+	switch {
+	case math.IsNaN(x):
+		return x
+	case x == 0:
+		c.FPSR |= 2
+		return math.Copysign(math.Inf(1), x)
+	case sqrt && x < 0:
+		c.FPSR |= 1
+		return math.NaN()
+	case math.IsInf(x, 0):
+		return math.Copysign(0, x)
+	}
+	// FRECPE and FRSQRTE sample the midpoint of a mantissa bucket
+	// and return an eight-bit estimate for Newton refinement.
+	m, e := math.Frexp(math.Abs(x))
+	var estimate float64
+	if sqrt {
+		if e&1 != 0 {
+			m *= 0.5
+			e++
+		}
+		scale := 256.0
+		if m < 0.5 {
+			scale = 512
+		}
+		estimate = math.Sqrt(scale / (math.Floor(m*scale) + 0.5))
+		e /= 2
+	} else {
+		if size == 4 && e < -127 || e < -1023 {
+			c.FPSR |= 4 | 16
+			return math.Copysign(math.Inf(1), x)
+		}
+		estimate = 512 / (math.Floor(m*512) + 0.5)
+	}
+	return math.Copysign(math.Ldexp(math.Round(estimate*256), -e-8), x)
+}
+
 func fpBits(v float64, size int) uint64 {
 	if size == 4 {
 		return uint64(math.Float32bits(float32(v)))

@@ -65,15 +65,23 @@ func (c *CPU) vectorUnary(op uint32, num, size int) error {
 		for i := 0; i < 8; i += size {
 			copy(lane(&out, i*2+size, size), lane(&c.V[n], num-8+i, size))
 		}
-	case 18: // XTN
-		if size == 8 || num < 8 || u {
+	case 18, 20: // XTN, SQXTUN, SQXTN, UQXTN
+		if size == 8 || num < 8 && kind == 18 && !u {
 			return ErrIllegal
 		}
+		offset := 0
 		if num == 16 {
 			copy(out[:8], c.V[d][:8])
+			offset = 8
 		}
-		for i := 0; i < 8; i += size {
-			copy(lane(&out, num-8+i, size), lane(&c.V[n], i*2, size))
+		unsigned := kind == 20 && u
+		for i := 0; i < min(num, 8); i += size {
+			x := get(lane(&c.V[n], 2*i, 2*size))
+			if kind == 20 || u {
+				x = vecInt(x, uint32(16*size), unsigned)
+				x = c.saturate(x, uint32(8*size), unsigned, u)
+			}
+			set(lane(&out, offset+i, size), x)
 		}
 	case 22, 23: // FCVTN, FCVTN2, FCVTL, FCVTL2
 		if u || size != 2 || num < 8 {
@@ -124,6 +132,28 @@ func (c *CPU) vectorUnary(op uint32, num, size int) error {
 				if u || s < 0 {
 					v = -a
 				}
+			case 12, 13, 14: // FCMGT, FCMGE, FCMEQ, FCMLE, FCMLT against zero
+				if size < 4 || kind == 14 && u || size == 8 && op>>30 == 0 {
+					return ErrIllegal
+				}
+				x := fpValue(a, size)
+				if math.IsNaN(x) {
+					quiet := uint64(1) << 22
+					if size == 8 {
+						quiet = 1 << 51
+					}
+					if kind != 13 || u || a&quiet == 0 {
+						c.FPSR |= 1
+					}
+				}
+				switch kind {
+				case 12:
+					v = selectMask(x > 0 || u && x == 0)
+				case 13:
+					v = selectMask(x == 0 || u && x < 0)
+				case 14:
+					v = selectMask(x < 0)
+				}
 			case 15:
 				sign := uint64(1) << (w - 1)
 				if u {
@@ -156,7 +186,11 @@ func (c *CPU) vectorUnary(op uint32, num, size int) error {
 			case 28:
 				v = c.fpInt(fpValue(a, size), w, u, 4)
 			case 29:
-				v = fpBits(intFP(a, w, u), size)
+				if op>>23&1 != 0 {
+					v = fpBits(c.reciprocalEstimate(fpValue(a, size), size, u), size)
+				} else {
+					v = fpBits(intFP(a, w, u), size)
+				}
 			case 31:
 				if !u {
 					return ErrIllegal
@@ -315,6 +349,11 @@ func (c *CPU) vectorBinary(op uint32, num, size int) error {
 				return ErrIllegal
 			}
 			v = a * b
+		case 22: // SQDMULH, SQRDMULH
+			if size != 2 && size != 4 {
+				return ErrIllegal
+			}
+			v = c.doubleMulHigh(a, b, w, u)
 		case 23:
 			v = a + b
 		default:
@@ -345,10 +384,19 @@ func (c *CPU) vectorBinary(op uint32, num, size int) error {
 					v = selectMask(x == y)
 				}
 			case 31:
-				if !u {
-					return ErrIllegal
+				switch {
+				case u:
+					f = x / y
+				case x == 0 && math.IsInf(y, 0) || y == 0 && math.IsInf(x, 0):
+					f = 2
+					if special {
+						f = 1.5
+					}
+				case special: // FRSQRTS
+					f = math.FMA(-x, y, 3) * 0.5
+				default: // FRECPS
+					f = math.FMA(-x, y, 2)
 				}
-				f = x / y
 			default:
 				return ErrIllegal
 			}
