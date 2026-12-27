@@ -63,6 +63,9 @@ func validateService(p *types.Project, s types.ServiceConfig) error {
 	if s.GetScale() != 1 {
 		return fmt.Errorf("only one replica per service is supported")
 	}
+	if _, err := StorageSizes(p, s); err != nil {
+		return err
+	}
 	if s.Restart != "" && s.Restart != "no" {
 		return fmt.Errorf("unsupported restart policy %s", s.Restart)
 	}

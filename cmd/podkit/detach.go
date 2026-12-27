@@ -108,16 +108,15 @@ func startDetached(ctx context.Context, home storage.Home, name, ref, platform s
 		args = append(args, "--platform", platform)
 	}
 	action := "start"
-	var settings *launchConfig
 	if ref == "" {
 		args = append(args, name)
+		cfg = launchConfig{StorageSizes: cfg.StorageSizes}
 	} else {
 		action = "run"
 		cfg.Detached = true
-		settings = &cfg
 		args = append(args, "--name", name, ref)
 	}
-	code, err := spawnWorker(ctx, action, args, settings, false)
+	code, err := spawnWorker(ctx, action, args, &cfg, false)
 	if err != nil {
 		return err
 	}

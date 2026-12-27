@@ -193,10 +193,15 @@ func (n *Node) QuotaTypes() uint8 {
 	return n.guest.QuotaTypes
 }
 
-// RootBlocks counts each regular file once, excluding separate tmpfs volumes.
-func (f *FS) RootBlocks() uint64 {
+// RootBlocks reports 4 KiB blocks. With no limit the default virtual disk
+// also counts the read-only image. A limit covers only writable pages.
+func (f *FS) RootBlocks() (total, free uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if q := f.rootQuota; q != nil {
+		return q.limit / pageSize, q.remaining() / pageSize
+	}
+	total = 1 << 24 // 64 GiB
 	var blocks uint64
 	seen := make(map[*inode]bool)
 	for name, n := range f.files {
@@ -212,7 +217,7 @@ func (f *FS) RootBlocks() uint64 {
 		allocated, _ := n.cachePages(0, 0, false)
 		blocks += allocated
 	}
-	return blocks
+	return total, total - min(total, blocks)
 }
 
 func (f *FS) GuestUsage(m GuestMount) int64 {

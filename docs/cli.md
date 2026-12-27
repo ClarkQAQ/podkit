@@ -40,6 +40,9 @@ Place PodKit flags before the image. Arguments after the image replace its `Cmd`
 | `--dir PATH` | Choose a working directory inside the guest. |
 | `--cap-add NAME` | Grant a guest capability. Use `SYS_ADMIN` for guest mount operations or `SYS_CHROOT` for changing the root directory. Repeat to grant both. |
 | `--mount HOST:/GUEST[:ro]` | Mount a host directory. Append `:ro` for read-only access. Repeat for multiple mounts. |
+| `--volume NAME:/GUEST[:ro]` | Create or reuse a named volume under the current home. |
+| `--rootfs-size SIZE` | Limit the container's writable layer in 4 KiB pages. |
+| `--mount-size /GUEST=SIZE` | Set a host mount or named volume limit by guest path. Repeat for multiple mounts. |
 | `--platform PLATFORM` | Select `linux/arm64` or `linux/amd64`. The short forms `arm64` and `amd64` also work. |
 | `--memory MIB` | Set the guest address-space budget in MiB. The default is 256. |
 | `--cpus N` | Set the guest CPU count. New VMs default to Go's available parallelism (`GOMAXPROCS`). See [CPU scheduling](runtime.md#cpu-memory-and-code-reuse). |
@@ -48,6 +51,20 @@ Place PodKit flags before the image. Arguments after the image replace its `Cmd`
 | `--interpreter` | Use the reference interpreter instead of the JIT. |
 
 For an interactive shell, run `podkit run -it --name tools alpine:3.22 sh`. PodKit supplies `LANG=C.UTF-8` unless the image or command sets it. You can install terminal tools such as `btop`, `htop` and `nano` with `apk add --no-cache btop htop nano`. Monitoring tools see guest processes and network counters. CPU time is an estimate based on scheduled guest work.
+
+## Limit storage
+
+```sh
+mkdir -p work
+podkit run -d --name worker --rootfs-size 1GiB \
+  --mount "$PWD/work:/work" --mount-size /work=500MiB \
+  --volume data:/data --mount-size /data=10GiB alpine:3.22 sleep infinity
+podkit restart -d --rootfs-size 2GiB worker
+```
+
+Use bytes or a unit such as `MiB` or `GiB`. Pass `0` to clear a limit. Set limits on `run`, `start` or `restart`. Changing the writable layer's size takes effect on the next start and preserves its files.
+
+The writable layer, each host mount and each named volume have independent budgets. A named volume keeps its limit across containers. A host directory takes the limit of each mount. Existing files count toward the mount's limit. See [storage accounting](runtime.md#storage-accounting).
 
 ## Manage containers
 

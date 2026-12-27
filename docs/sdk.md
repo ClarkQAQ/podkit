@@ -92,6 +92,45 @@ To reopen an existing container by name, pass an empty image reference to `oci.O
 
 For an unnamed VM, choose `Config.DataFile` or `Config.DataDir` to persist writes. Leaving both empty gives the VM a temporary writable layer.
 
+## Set storage limits
+
+Pass byte counts to `podkit.Open` or `oci.Open`. This configuration gives the writable layer 1 GiB, the host directory 500 MiB and the shared volume 10 GiB.
+
+```go
+cfg := podkit.Config{
+	RootFSSizeBytes: new(int64(1 << 30)),
+	Mounts: []podkit.Mount{{
+		HostPath: "./work", GuestPath: "/work", SizeBytes: new(int64(500 << 20)),
+	}},
+	Volumes: []podkit.Volume{{
+		Dir: "./volumes/data", GuestPath: "/data", SizeBytes: new(int64(10 << 30)),
+	}},
+}
+```
+
+Create `./work` before opening the VM. PodKit manages the volume's data and metadata under `Volume.Dir`. All VMs using that volume share its limit. Each host directory mount has its own limit, including mounts added through `vm.Mount`. Supply the mounts again when reopening a VM.
+
+A nil limit inherits the writable disk or named volume's stored setting. New storage and host mounts with no limit are unrestricted. Pass a pointer to zero to clear a limit. Change the writable layer's limit when reopening the VM. See [storage accounting](runtime.md#storage-accounting) for page sizes, existing files and external writes.
+
+## Access guest files
+
+Use `vm.Files` with absolute guest paths before starting a command, while it runs or after it exits. To access a stopped persistent container, reopen it and use the returned VM. The [persistence example](../examples/persist/main.go) does this without starting a second guest command.
+
+```go
+func UpdateConfig(ctx context.Context, vm *podkit.VM, data []byte) error {
+	if err := vm.Files.MkdirAll(ctx, "/data/app", 0o755); err != nil {
+		return err
+	}
+	return vm.Files.WriteFile(ctx, "/data/app/config.json", data, 0o644)
+}
+```
+
+- `ReadFile` and `WriteFile` transfer complete files. If a replacement exceeds the PodKit quota, `WriteFile` returns an error matching `syscall.ENOSPC` and preserves the previous contents.
+- `Open` and `OpenFile` return a `*podkit.File` for streaming with `io.Copy`. Pass Go's `os.O_*` flags to `OpenFile`. A stream can write a prefix and return the number of bytes written with an error. `os.O_TRUNC` truncates when the file opens.
+- `ReadDir` and `Stat` return standard Go directory entries and file information. Use `Mkdir`, `MkdirAll`, `Rename`, `Remove` and `Chmod` to manage paths. `Remove` accepts files and empty directories.
+
+File operations use the VM's default mount namespace and respect read-only mounts. Close handles when finished. Closing the VM invalidates remaining handles.
+
 ## Control processes
 
 - `vm.Exec(ctx, cmd, stdin)` sends an optional byte slice, closes standard input and waits. It returns `Stdout`, `Stderr`, `ExitCode` and `Signal`. Check the exit code even when the Go error is nil.

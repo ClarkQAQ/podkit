@@ -1070,7 +1070,7 @@ func (f *file) allocate(mode, off, length uint64, exempt bool) int64 {
 	if int64(off) < 0 || int64(length) <= 0 || int64(off+length) < 0 {
 		return -22
 	}
-	if mode <= 1 && f.node.QuotaTypes() != 0 {
+	if mode <= 1 && f.node.HasPageQuota() {
 		end := int64(off + length)
 		if mode == 0 && f.seals()&sealGrow != 0 && end > f.node.Stat().Size {
 			return -1

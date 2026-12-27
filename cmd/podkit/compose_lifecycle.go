@@ -7,6 +7,8 @@ import (
 	"maps"
 	"math"
 	"os"
+	"path"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -90,12 +92,15 @@ func (c *composeCLI) apply(ctx context.Context, key string, img composeImage, cf
 	name := compose.Container(c.Name, c.Services[key])
 	force := c.force && (len(c.selected) == 0 || slices.Contains(c.selected, key))
 	changed := old.ConfigHash != cfg.ConfigHash || current.Digest != img.digest || current.Name != name
-	if current.Name != "" && !c.noRecreate && (force || changed) {
-		if current.Running {
-			if err := stopContainer(current, c.stopTimeout(key)); err != nil {
-				return err
-			}
+	recreate := current.Name != "" && !c.noRecreate && (force || changed)
+	resize := !c.noRecreate && !maps.Equal(old.StorageSizes, cfg.StorageSizes)
+	if current.Running && (recreate || resize) {
+		if err := stopContainer(current, c.stopTimeout(key)); err != nil {
+			return err
 		}
+		current.Running = false
+	}
+	if recreate {
 		if err := oci.RemoveContainer(c.home, current.Name); err != nil {
 			return err
 		}
@@ -113,9 +118,12 @@ func (c *composeCLI) apply(ctx context.Context, key string, img composeImage, cf
 			return err
 		}
 	} else {
+		if resize {
+			old.StorageSizes = cfg.StorageSizes
+		}
 		name, cfg = current.Name, old
 		if !current.Running {
-			if err := startDetached(ctx, c.home, name, "", "", launchConfig{}); err != nil {
+			if err := startDetached(ctx, c.home, name, "", "", cfg); err != nil {
 				return err
 			}
 		}
@@ -192,7 +200,63 @@ func (c *composeCLI) wait(ctx context.Context, dep, condition string) error {
 	}
 }
 
+// Start and restart reuse the saved mounts. A new size must apply to the
+// same source, even when the new configuration reuses its guest path.
+func (c *composeCLI) checkStorageSources(s types.ServiceConfig, sizes storageSizes, saved launchConfig) error {
+	// Include aliases from the saved mounts. A changed source can itself
+	// cause a size conflict, so report the source mismatch first.
+	resolveErr := sizes.resolve(saved)
+	binds, volumes := map[string]string{}, map[string]string{}
+	for _, m := range saved.Mounts {
+		binds[path.Clean(m.GuestPath)] = filepath.Clean(m.HostPath)
+	}
+	for _, v := range saved.Volumes {
+		volumes[path.Clean(v.Target)] = v.Name
+	}
+	for _, m := range s.Volumes {
+		target := path.Clean(m.Target)
+		if _, ok := sizes[target]; !ok {
+			continue
+		}
+		switch m.Type {
+		case types.VolumeTypeBind:
+			if binds[target] == filepath.Clean(m.Source) {
+				continue
+			}
+		case types.VolumeTypeVolume:
+			if name, ok := volumes[target]; ok && name == c.Volumes[m.Source].Name {
+				continue
+			}
+		}
+		return fmt.Errorf("mount source changed at %s", target)
+	}
+	return resolveErr
+}
+
 func (c *composeCLI) lifecycle(ctx context.Context) error {
+	sizes := map[string]storageSizes{}
+	if c.action == "start" || c.action == "restart" {
+		for _, key := range c.order {
+			limits, err := compose.StorageSizes(c.Project, c.Services[key])
+			if err != nil {
+				return fmt.Errorf("service %s: %w", key, err)
+			}
+			info, saved, err := c.existing(key)
+			if err != nil {
+				return err
+			}
+			if info.Name == "" {
+				return fmt.Errorf("service %s has no container, use compose up", key)
+			}
+			sizes[key] = limits
+			if len(limits) == 0 {
+				continue
+			}
+			if err := c.checkStorageSources(c.Services[key], limits, saved); err != nil {
+				return fmt.Errorf("service %s: %w, use compose up", key, err)
+			}
+		}
+	}
 	if c.action != "start" {
 		for _, key := range slices.Backward(c.order) {
 			if err := ctx.Err(); err != nil {
@@ -241,7 +305,8 @@ func (c *composeCLI) lifecycle(ctx context.Context) error {
 			if err := c.waitDependencies(ctx, key); err != nil {
 				return err
 			}
-			if err := startDetached(ctx, c.home, info.Name, "", "", launchConfig{}); err != nil {
+			settings := launchConfig{StorageSizes: sizes[key]}
+			if err := startDetached(ctx, c.home, info.Name, "", "", settings); err != nil {
 				return err
 			}
 			fmt.Fprintln(os.Stderr, info.Name)

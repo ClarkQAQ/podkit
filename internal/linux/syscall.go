@@ -584,16 +584,27 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 		}
 	}
 	if flags&32 == 0 {
+		var shared []*[memory.PageSize]byte
+		var mapping *vfs.FileMapping
+		if flags&1 != 0 {
+			shared = make([]*[memory.PageSize]byte, memory.Up(n)/memory.PageSize)
+			count, err := f.node.MapShared(int64(off), shared, false, t.hasCapability(capSysResource))
+			if err != nil && errno(err) != -19 {
+				t.Unmap(addr, n)
+				return errno(err)
+			}
+			if count > 0 {
+				mapping = t.fs().HoldMapping(f.node.Stat().Ino, int64(off), count)
+			}
+		}
 		for i := uint64(0); i < n; i += memory.PageSize {
 			p := t.PageAt(addr + i)
-			if p.Shared {
-				if page, err := f.node.SharedPageAs(int64(off+i), t.hasCapability(capSysResource)); err == nil {
-					p.Data = page
-					continue
-				} else if errno(err) == -122 {
-					t.Unmap(addr, n)
-					return -122
+			if p.Shared && shared[i/memory.PageSize] != nil {
+				p.Data = shared[i/memory.PageSize]
+				if mapping != nil {
+					t.BindFile(addr+i, mapping, int64(off+i))
 				}
+				continue
 			}
 			p.Data = new([4096]byte)
 			_, err := f.node.ReadAt(p.Data[:], int64(off+i))
@@ -718,6 +729,7 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 					src.Data = new([memory.PageSize]byte)
 				}
 				dst.Data, dst.Prot = src.Data, src.Prot
+				t.AliasFile(a+off, e+off)
 				if ref, ok := t.SharedAnon[a+off]; ok {
 					t.SharedAnon[e+off] = ref
 				}
@@ -969,24 +981,41 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		return t.mountCall(num, args)
 	case 43, 44:
 		var name string
+		var node *vfs.Node
 		if num == 43 {
 			var code int64
 			name, code = t.resolvePath(atCWD, a, true)
 			if code != 0 {
 				return code
 			}
-			if _, err := t.fs().Lookup(name, true); err != nil && t.virtual(name) == nil {
+			var err error
+			node, err = t.fs().Lookup(name, true)
+			if err != nil && t.virtual(name) == nil {
 				return errno(err)
 			}
 		} else {
 			if f == nil {
 				return -9
 			}
-			name = f.name
+			name, node = f.name, f.node
 		}
 		m := mountFor(t.mountTable(), name)
 		v := make([]byte, 120)
-		total, free := t.mountBlocks(m)
+		var total, free uint64
+		if node != nil && node.IsHost() {
+			limit, used, err := node.HostUsage()
+			if err != nil {
+				return errno(err)
+			}
+			// An unlimited host directory is independent of the root budget.
+			total, free = 1<<24, 1<<24
+			if limit > 0 {
+				total = (uint64(limit) + 4095) / 4096
+				free = uint64(max(0, limit-used)) / 4096
+			}
+		} else {
+			total, free = t.mountBlocks(m)
+		}
 		for i, x := range []uint64{mountMagic(m), 4096, total, free, free, 1 << 20, freeInodes, 1, 255, 4096, m.Flags & 15} {
 			le.PutUint64(v[i*8:], x)
 		}

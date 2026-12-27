@@ -1,5 +1,31 @@
 package memory
 
+// FileMapping tracks only files whose storage depends on live aliases.
+type FileMapping interface {
+	RetainPage(int64)
+	ReleasePage(int64)
+}
+
+type fileMapping struct {
+	file   FileMapping
+	offset int64
+}
+
+// BindFile takes ownership of one reference to a file page.
+func (s *Space) BindFile(addr uint64, file FileMapping, offset int64) {
+	if s.fileMappings == nil {
+		s.fileMappings = make(map[uint64]fileMapping)
+	}
+	s.fileMappings[addr] = fileMapping{file, offset}
+}
+
+func (s *Space) AliasFile(src, dst uint64) {
+	if m, ok := s.fileMappings[src]; ok {
+		m.file.RetainPage(m.offset)
+		s.fileMappings[dst] = m
+	}
+}
+
 // A shared anonymous VMA has file offsets even when no file descriptor
 // exists. Remapping or unmapping one alias must preserve the backing pages.
 type SharedFile struct{ Pages []*Page }

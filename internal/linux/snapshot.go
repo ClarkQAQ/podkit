@@ -620,6 +620,10 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 				if !r.Shared {
 					copyPage := *data
 					data = &copyPage
+				} else if ref := img.Pages[r.Index-1].Ref; ref.Ino != 0 {
+					if mapping := k.FS.HoldMapping(ref.Ino, ref.Offset, 1); mapping != nil {
+						m.BindFile(addr, mapping, ref.Offset)
+					}
 				}
 				p.Data = data
 			}
@@ -790,6 +794,7 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 			}
 		}
 	}
+	k.FS.ReleaseRootOrphans()
 	for _, t := range pending {
 		if t.Exited {
 			k.tasks[t.ID] = t

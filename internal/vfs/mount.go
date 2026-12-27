@@ -11,9 +11,11 @@ import (
 
 type mount struct {
 	root     *os.Root
+	refs     int // One per open handle plus one while mounted, under the filesystem lock.
 	at       string
 	readonly bool
 	owners   string
+	usage    hostUsage
 }
 
 type hostDirectory struct {
@@ -23,30 +25,48 @@ type hostDirectory struct {
 }
 
 func (f *FS) Mount(host, guest string, readonly bool) error {
-	return f.mount(host, guest, readonly, "")
+	return f.MountWithSize(host, guest, readonly, nil)
 }
 
-func (f *FS) mount(host, guest string, readonly bool, owners string) error {
+func (f *FS) MountWithSize(host, guest string, readonly bool, size *int64) error {
 	root, err := os.OpenRoot(host)
 	if err != nil {
 		return err
 	}
-	if err = f.MkdirAll(guest, 0755); err != nil {
-		root.Close()
+	m := &mount{root: root, readonly: readonly}
+	return f.mount(guest, m, size, m.scanUsage)
+}
+
+func (f *FS) mount(guest string, m *mount, size *int64, init func() error) (err error) {
+	defer func() {
+		if err != nil && m.root != nil {
+			m.root.Close()
+		}
+	}()
+	if size != nil {
+		if *size < 0 {
+			return syscall.EINVAL
+		}
+		m.usage.limit = *size
+	}
+	if err := f.MkdirAll(guest, 0755); err != nil {
 		return err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n, err := f.resolve(guest, true)
 	if err != nil {
-		root.Close()
 		return err
 	}
 	if f.busy(n.name) {
-		root.Close()
 		return syscall.EBUSY
 	}
-	f.mounts[n.name] = &mount{root: root, at: n.name, readonly: readonly, owners: owners}
+	m.at = n.name
+	if err := init(); err != nil {
+		return err
+	}
+	m.refs = 1
+	f.mounts[n.name] = m
 	return nil
 }
 
@@ -67,6 +87,15 @@ func (f *FS) Unmount(guest string) error {
 		}
 	}
 	delete(f.mounts, n.name)
+	return m.release()
+}
+
+// Detached handles still need the original root to refresh their quota.
+func (m *mount) release() error {
+	m.refs--
+	if m.refs != 0 {
+		return nil
+	}
 	return m.root.Close()
 }
 
@@ -95,17 +124,24 @@ func (n *Node) hostPath() (*os.Root, string) {
 }
 
 func (n *Node) closeHost() error {
+	var err error
 	if n.hostDir != nil {
 		n.hostDir.names = nil
-		return n.hostDir.root.Close()
+		err = n.hostDir.root.Close()
+	} else if n.file != nil {
+		err = n.file.Close()
+	} else if n.host == nil || n.flags&oPath == 0 {
+		return nil // A lookup borrows the mount without opening it.
 	}
-	if n.file != nil {
-		return n.file.Close()
-	}
-	return nil
+	return errors.Join(err, n.host.release())
 }
 
-func (n *Node) openHost(mode uint32) error {
+func (n *Node) openHost(mode uint32) (err error) {
+	defer func() {
+		if err == nil {
+			n.host.refs++
+		}
+	}()
 	if n.flags&oPath != 0 {
 		return nil
 	}
@@ -143,8 +179,23 @@ func (n *Node) openHost(mode uint32) error {
 	}
 	// os.File rejects WriteAt forever if opened with O_APPEND. The guest
 	// can switch append mode off again on the same open description.
-	file, err := n.host.root.OpenFile(n.relative(), flags, os.FileMode(mode&0777))
+	var file *os.File
+	open := func() error {
+		var err error
+		file, err = n.host.root.OpenFile(n.relative(), flags, os.FileMode(mode&0777))
+		return err
+	}
+	if flags&os.O_TRUNC != 0 {
+		err = n.resizeHost(nil, 0, open)
+	} else if flags&os.O_CREATE != 0 && n.host.owners != "" {
+		err = n.host.withUsage(false, open)
+	} else {
+		err = open()
+	}
 	if err != nil {
+		if file != nil {
+			file.Close()
+		}
 		return err
 	}
 	info, err := file.Stat()

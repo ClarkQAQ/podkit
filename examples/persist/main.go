@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -24,32 +25,29 @@ func main() {
 func run(ctx context.Context, home storage.Home) error {
 	opts := oci.Options{Home: home, Name: "sdk-counter"}
 	opts.Args = []string{"sh", "-c", "echo visit >> /root/visits"}
-	if _, err := execute(ctx, "alpine:3.22", opts); err != nil {
-		return err
-	}
-
-	// An empty reference reopens the named container at its pinned image digest.
-	opts.Pull = oci.PullNever
-	opts.Args = []string{"sh", "-c", "wc -l < /root/visits"}
-	count, err := execute(ctx, "", opts)
+	cfg := podkit.Config{RootFSSizeBytes: new(int64(1 << 30))}
+	vm, cmd, err := oci.Open(ctx, "alpine:3.22", opts, cfg)
 	if err != nil {
 		return err
-	}
-	fmt.Printf("visits=%s", count)
-	return nil
-}
-
-func execute(ctx context.Context, ref string, opts oci.Options) ([]byte, error) {
-	vm, cmd, err := oci.Open(ctx, ref, opts, podkit.Config{})
-	if err != nil {
-		return nil, err
 	}
 	result, err := vm.Exec(ctx, cmd, nil)
 	if err = errors.Join(err, vm.Close()); err != nil {
-		return nil, err
+		return err
 	}
 	if result.ExitCode != 0 {
-		return nil, fmt.Errorf("guest exited with status %d: %s", result.ExitCode, result.Stderr)
+		return fmt.Errorf("guest exited with status %d: %s", result.ExitCode, result.Stderr)
 	}
-	return result.Stdout, nil
+
+	// Reopen the same disk and read the file without starting a guest command.
+	opts.Pull, opts.Args = oci.PullNever, nil
+	vm, _, err = oci.Open(ctx, "", opts, podkit.Config{})
+	if err != nil {
+		return err
+	}
+	data, err := vm.Files.ReadFile(ctx, "/root/visits")
+	if err = errors.Join(err, vm.Close()); err != nil {
+		return err
+	}
+	fmt.Printf("visits=%d\n", bytes.Count(data, []byte("\n")))
+	return nil
 }

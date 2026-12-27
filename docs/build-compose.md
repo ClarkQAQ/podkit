@@ -77,7 +77,7 @@ The project name comes from `-p`, `COMPOSE_PROJECT_NAME`, the top-level `name`, 
 
 These are the default rules for `up`. Use `pull` to update explicit image references. Source edits take effect after `build` followed by `up`, or in one step with `up --build`. Use `--no-build` to require a local image for buildable services.
 
-PodKit prepares all requested images before stopping any service. A build failure leaves running services in place. On success, `up` reuses unchanged containers, starts stopped ones and replaces containers whose launch settings or image digest changed. Replacement discards the container's writable layer. Keep persistent data on a volume or in a host directory. A startup failure can leave a partially started project. Fix the cause and rerun `up`.
+PodKit prepares all requested images before stopping any service. A build failure leaves running services in place. On success, `up` reuses unchanged containers and starts stopped ones. Changing only [storage limits](#storage-limits) restarts the affected containers with their files intact. Other launch settings or image digest changes trigger replacement, which discards the container's writable layer. Keep persistent data on a volume or in a host directory. A startup failure can leave a partially started project. Fix the cause and rerun `up`.
 
 ### Commands
 
@@ -124,6 +124,31 @@ Static IPs require a declared IPAM subnet or an existing external network. Use `
 Volumes accept host directories and named volumes, including read-only mounts. On first use, a named volume receives the image directory's contents unless `volume.nocopy` is set. Guest ownership is stored separately from the host account. Cross-process file locking and shared memory mappings on host-backed volumes are unverified. Use the same [`--home`](cli.md#choose-where-data-lives) for every command in a project.
 
 PodKit supports one container per service. Replica scaling, automatic restart policies and single-file bind mounts are outside this release. The example uses Nginx in single-process mode because the guest runtime currently lacks part of its worker-process setup.
+
+### Storage limits
+
+Set `x-podkit-size` on a service for its writable layer, on a long-form bind mount for a host directory or on a top-level named volume for all its users.
+
+```yaml
+services:
+  worker:
+    image: alpine:3.22
+    command: [sleep, infinity]
+    x-podkit-size: 1GiB
+    volumes:
+      - type: bind
+        source: ./work
+        target: /work
+        x-podkit-size: 500MiB
+      - data:/data
+volumes:
+  data:
+    x-podkit-size: 10GiB
+```
+
+Create `./work` before starting the project. Omit the field to inherit a stored writable layer or volume limit. Set it to `0` to clear the limit. A bind mount with no limit can still add files to a directory used by another service with a limit. See [storage accounting](runtime.md#storage-accounting).
+
+`compose start` and `compose restart` apply size changes to existing mounts. If a mount's source also changes, use `compose up` to apply the new mount. This replaces the container and discards its writable layer.
 
 ## Verification
 

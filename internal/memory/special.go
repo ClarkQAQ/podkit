@@ -113,6 +113,10 @@ func (s *Space) removeTrap(a uint64) {
 func (s *Space) removeSpecial(a uint64) {
 	delete(s.Memfd, a)
 	s.removeTrap(a)
+	if m, ok := s.fileMappings[a]; ok {
+		delete(s.fileMappings, a)
+		m.file.ReleasePage(m.offset)
+	}
 	if m, ok := s.secrets[a]; ok {
 		delete(s.secrets, a)
 		if len(s.secrets) == 0 {

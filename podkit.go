@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/ClarkQAQ/podkit/device"
@@ -23,12 +25,63 @@ import (
 type Mount struct {
 	HostPath, GuestPath string
 	ReadOnly            bool
+	SizeBytes           *int64 `json:",omitempty"` // Limits this mount. Nil and zero are unlimited.
 }
 
 // Volume stores named guest data separately from a container's writable layer.
 type Volume struct {
 	Dir, GuestPath   string
 	ReadOnly, NoCopy bool
+	SizeBytes        *int64 `json:",omitempty"` // Shared by the volume. Nil inherits, zero removes the limit.
+}
+
+// Pin the volume and its sidecars to the same directory even if the host
+// changes working directory. A new volume may have a symlinked parent.
+func volumePath(dir string) (string, error) {
+	if dir == "" {
+		return "", errors.New("missing volume directory")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	for p := abs; ; p = filepath.Dir(p) {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err == nil {
+			return filepath.Join(resolved, abs[len(p):]), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(p) == p {
+			return "", err
+		}
+	}
+}
+
+// Resolve aliases before the first mount seeds a new volume.
+func mountVolumes(fs *vfs.FS, volumes []Volume) error {
+	limits := make(map[string]*int64)
+	dirs := make([]string, len(volumes))
+	for i, v := range volumes {
+		dir, err := volumePath(v.Dir)
+		if err != nil {
+			return err
+		}
+		dirs[i] = dir
+		if v.SizeBytes == nil {
+			continue
+		}
+		if prev := limits[dir]; prev != nil && *prev != *v.SizeBytes {
+			return fmt.Errorf("conflicting sizes for volume %q", v.Dir)
+		}
+		limits[dir] = v.SizeBytes
+	}
+	for i, v := range volumes {
+		dir := dirs[i]
+		if err := fs.MountVolumeWithSize(dir, v.GuestPath, v.ReadOnly, v.NoCopy, limits[dir]); err != nil {
+			return err
+		}
+		delete(limits, dir)
+	}
+	return nil
 }
 
 type Device interface {
@@ -61,10 +114,13 @@ type Config struct {
 	Interpret         bool
 	Trace             io.Writer
 	DataFile, DataDir string
-	Mounts            []Mount
-	Volumes           []Volume
-	Network           *network.Config
-	Commands          map[string]hostcmd.Handler
+	// RootFSSizeBytes limits the writable layer in 4 KiB pages. Nil inherits
+	// the stored limit and zero removes it.
+	RootFSSizeBytes *int64
+	Mounts          []Mount
+	Volumes         []Volume
+	Network         *network.Config
+	Commands        map[string]hostcmd.Handler
 	// Open takes ownership of Devices on success. Disks remain caller-owned.
 	Devices []Device
 	Disks   []disk.Device
@@ -83,6 +139,7 @@ type VM struct {
 	k       *linux.Kernel
 	image   Image
 	SHM     *shm.Device
+	Files   *Files
 	devices []Device
 	once    sync.Once
 	err     error
@@ -172,6 +229,7 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 	v := &VM{devices: c.Devices, image: c.Image}
 	defer func() {
 		if err != nil {
+			fs.AbortOpen()
 			if v.SHM != nil {
 				v.SHM.Close()
 			}
@@ -185,13 +243,14 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 	if err = fs.PersistPlatform(c.DataFile, c.DataDir, c.Platform); err != nil {
 		return nil, err
 	}
-	for _, vol := range c.Volumes {
-		if err = fs.MountVolume(vol.Dir, vol.GuestPath, vol.ReadOnly, vol.NoCopy); err != nil {
-			return nil, err
-		}
+	if err = fs.SetRootFSSize(c.RootFSSizeBytes); err != nil {
+		return nil, err
+	}
+	if err = mountVolumes(fs, c.Volumes); err != nil {
+		return nil, err
 	}
 	for _, m := range c.Mounts {
-		if err = fs.Mount(m.HostPath, m.GuestPath, m.ReadOnly); err != nil {
+		if err = fs.MountWithSize(m.HostPath, m.GuestPath, m.ReadOnly, m.SizeBytes); err != nil {
 			return nil, err
 		}
 	}
@@ -209,6 +268,7 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 		return nil, err
 	}
 	v.SHM = shm.NewSynchronized(fs, v.k.MemoryLock())
+	v.Files = &Files{access: v.k.MemoryLock(), fs: fs}
 	if img != nil {
 		if err = v.SHM.Restore(img.Shared); err != nil {
 			return nil, err
@@ -258,16 +318,14 @@ func (v *VM) SetCommands(ctx context.Context, cmds map[string]hostcmd.Handler) e
 	return v.k.SetCommands(cmds)
 }
 func (v *VM) Mount(ctx context.Context, m Mount) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return v.k.FS.Mount(m.HostPath, m.GuestPath, m.ReadOnly)
+	return v.Files.do(ctx, "mount", m.GuestPath, func(fs *vfs.FS) error {
+		return fs.MountWithSize(m.HostPath, m.GuestPath, m.ReadOnly, m.SizeBytes)
+	})
 }
 func (v *VM) Unmount(ctx context.Context, path string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return v.k.FS.Unmount(path)
+	return v.Files.do(ctx, "unmount", path, func(fs *vfs.FS) error {
+		return fs.Unmount(path)
+	})
 }
 func (v *VM) DialVsock(ctx context.Context, port uint32) (net.Conn, error) {
 	return v.k.DialVsock(ctx, port)
@@ -302,6 +360,7 @@ func (v *VM) Sync(ctx context.Context) error {
 }
 func (v *VM) Close() error {
 	v.once.Do(func() {
+		v.Files.close()
 		v.err = errors.Join(v.k.Close(), v.SHM.Close())
 		for _, d := range v.devices {
 			v.err = errors.Join(v.err, d.Close())

@@ -51,8 +51,8 @@ func (n *Node) Reopen(flags int) (*Node, error) {
 			return nil, syscall.ESTALE
 		}
 		if flags&oTrunc != 0 {
-			if err := r.file.Truncate(0); err != nil {
-				r.file.Close()
+			if err := r.truncateHost(r.file, 0); err != nil {
+				r.closeHost()
 				return nil, err
 			}
 			r.flags = flags &^ oTrunc
@@ -73,10 +73,10 @@ func (n *Node) Close() error {
 	n.closed = true
 	tracked := n.fs.opened[n]
 	delete(n.fs.opened, n)
+	if tracked && n.inode.Nlink == 0 {
+		n.releaseInode()
+	}
 	if tracked && n.guest != nil && n.guest.tempBase() != "" {
-		if n.guest.QuotaTypes != 0 {
-			n.releaseInode()
-		}
 		if n.fs.views[n.fs.namespace] == nil || n.fs.detached[n.guest] != nil {
 			n.fs.discardTempRoots()
 		}
@@ -116,7 +116,7 @@ func (n *Node) Immutable() []byte {
 }
 
 func (i *inode) immutable() []byte {
-	if i.original && i.Mode&TypeMask == Regular && len(i.pages) == 0 && i.Size == int64(len(i.data)) {
+	if i.original && i.Mode&TypeMask == Regular && len(i.pages) == 0 && len(i.holes) == 0 && i.Size == int64(len(i.data)) {
 		return i.data
 	}
 	return nil
@@ -165,7 +165,7 @@ func (i *inode) ReadAt(b []byte, off int64) (int, error) {
 		dst := left[:size]
 		if p := i.pages[base]; p != nil {
 			copy(dst, p[pos:])
-		} else if off < int64(len(i.data)) {
+		} else if off < int64(len(i.data)) && !i.holes[base] {
 			clear(dst[copy(dst, i.data[off:]):])
 		} else {
 			clear(dst)
@@ -188,6 +188,11 @@ func (n *Node) resize(size int64) {
 	delete(n.fs.disk.current.byInode, i.Ino)
 	if size < i.Size {
 		i.data = i.data[:min(size, int64(len(i.data)))]
+		for base := range i.holes {
+			if base >= size {
+				delete(i.holes, base)
+			}
+		}
 		for base, p := range i.pages {
 			if base >= size {
 				if _, mapped := n.fs.shared[i][base]; mapped {
@@ -222,7 +227,9 @@ func (i *inode) page(base int64) []byte {
 		return p
 	}
 	p := make([]byte, pageSize)
-	if base < int64(len(i.data)) {
+	if i.holes[base] {
+		delete(i.holes, base)
+	} else if base < int64(len(i.data)) {
 		copy(p, i.data[base:])
 	}
 	if i.pages == nil {
@@ -239,21 +246,39 @@ func (n *Node) SharedPage(off int64) (*[pageSize]byte, error) {
 }
 
 func (n *Node) SharedPageAs(off int64, exempt bool) (*[pageSize]byte, error) {
+	var pages [1]*[pageSize]byte
+	_, err := n.MapShared(off, pages[:], true, exempt)
+	return pages[0], err
+}
+
+// MapShared admits all pages before allocating the first one. mmap may
+// extend past EOF; remap_file_pages requires every page to exist.
+func (n *Node) MapShared(off int64, pages []*[pageSize]byte, exact, exempt bool) (int, error) {
 	n.fs.mu.Lock()
 	defer n.fs.mu.Unlock()
 	if n.closed || n.flags&oPath != 0 || n.flags&3 == 1 {
-		return nil, syscall.EBADF
+		return 0, syscall.EBADF
 	}
 	if n.host != nil || n.inode.Mode&TypeMask != Regular {
-		return nil, syscall.ENODEV
+		return 0, syscall.ENODEV
 	}
-	if off < 0 || off%pageSize != 0 || off >= n.inode.Size {
-		return nil, syscall.EINVAL
+	if off < 0 || off%pageSize != 0 {
+		return 0, syscall.EINVAL
 	}
-	if _, err := n.reserve(off, off+1, false, exempt); err != nil {
-		return nil, err
+	count := min(int64(len(pages)), rootPages(max(0, n.inode.Size-off)))
+	if exact && count != int64(len(pages)) {
+		return 0, syscall.EINVAL
 	}
-	return n.fs.share(n.inode, off), nil
+	if count == 0 {
+		return 0, nil
+	}
+	if _, err := n.reserve(off, off+(count-1)*pageSize+1, false, exempt); err != nil {
+		return 0, err
+	}
+	for j := range count {
+		pages[j] = n.fs.share(n.inode, off+j*pageSize)
+	}
+	return int(count), nil
 }
 
 func (n *Node) writableFile() error {
@@ -320,20 +345,7 @@ func (n *Node) WriteAs(b []byte, pos *int64, exempt bool) (int, error) {
 			}
 			defer file.Close()
 		}
-		if n.flags&oAppend != 0 {
-			count, err := appendHost(file, b)
-			if count > 0 {
-				end, seekErr := file.Seek(0, io.SeekCurrent)
-				if seekErr != nil {
-					return count, seekErr
-				}
-				*pos = end
-			}
-			return count, err
-		}
-		count, err := file.WriteAt(b, off)
-		*pos += int64(count)
-		return count, err
+		return n.writeHost(file, b, pos)
 	}
 	if n.flags&oAppend != 0 {
 		off = n.inode.Size
@@ -345,20 +357,23 @@ func (n *Node) WriteAs(b []byte, pos *int64, exempt bool) (int, error) {
 	if !n.available(end) {
 		return 0, syscall.ENOSPC
 	}
-	end, err := n.reserve(off, end, true, exempt)
+	end, err := n.reserveGrowth(off, end, true, exempt)
 	if end == off {
 		return 0, err
 	}
 	b = b[:end-off]
 	n.resize(max(n.inode.Size, end))
-	count := len(b)
+	n.writePages(b, off)
+	*pos = end
+	return len(b), err
+}
+
+func (n *Node) writePages(b []byte, off int64) {
 	for len(b) > 0 {
 		base := off &^ (pageSize - 1)
 		written := copy(n.inode.page(base)[off-base:], b)
 		b, off = b[written:], off+int64(written)
 	}
-	*pos = end
-	return count, err
 }
 
 func (n *Node) Truncate(size int64) error {
@@ -372,17 +387,20 @@ func (n *Node) Truncate(size int64) error {
 	}
 	if n.host != nil {
 		if n.file != nil {
-			return n.file.Truncate(size)
+			return n.truncateHost(n.file, size)
 		}
 		file, err := n.host.root.OpenFile(n.relative(), os.O_WRONLY, 0)
 		if err != nil {
 			return err
 		}
 		defer file.Close()
-		return file.Truncate(size)
+		return n.truncateHost(file, size)
 	}
 	if !n.available(size) {
 		return syscall.ENOSPC
+	}
+	if _, err := n.reserveGrowth(size, size, false, false); err != nil {
+		return err
 	}
 	n.truncate(size)
 	return nil
@@ -524,6 +542,10 @@ func (f *FS) RestorePage(ref PageRef) (*[pageSize]byte, error) {
 }
 
 func (f *FS) share(i *inode, off int64) *[pageSize]byte {
+	if f.rootQuota != nil && i.pages[off] == nil {
+		delete(f.disk.current.byInode, i.Ino)
+		f.dirty = true
+	}
 	p := i.page(off)
 	if f.shared == nil {
 		f.shared = make(map[*inode]map[int64][32]byte)
@@ -540,21 +562,30 @@ func (f *FS) share(i *inode, off int64) *[pageSize]byte {
 // Writes through MAP_SHARED bypass Node.WriteAt. Detect changes at sync time
 // without advancing the persistent generation for read-only mappings.
 func (f *FS) checkShared() {
-	for i, offsets := range f.shared {
-		for off, previous := range offsets {
-			data := i.pages[off]
-			if data == nil {
-				delete(offsets, off)
-				continue
-			}
-			if sum := sha256.Sum256(data); sum != previous {
-				offsets[off] = sum
-				delete(f.disk.current.byInode, i.Ino)
-				i.Ctime = time.Now().UnixNano()
-				i.Mtime = i.Ctime
-				f.dirty = true
-			}
-		}
+	for i := range f.shared {
+		f.checkSharedFile(i)
+	}
+}
+
+func (f *FS) checkSharedFile(i *inode) {
+	for off := range f.shared[i] {
+		f.checkSharedPage(i, off)
+	}
+}
+
+func (f *FS) checkSharedPage(i *inode, off int64) {
+	offsets := f.shared[i]
+	data := i.pages[off]
+	if data == nil {
+		delete(offsets, off)
+		return
+	}
+	if sum := sha256.Sum256(data); sum != offsets[off] {
+		offsets[off] = sum
+		delete(f.disk.current.byInode, i.Ino)
+		i.Ctime = time.Now().UnixNano()
+		i.Mtime = i.Ctime
+		f.dirty = true
 	}
 }
 
@@ -587,19 +618,28 @@ func (n *Node) PunchHole(start, length int64) error {
 	if n.host != nil {
 		return syscall.ENOTSUP
 	}
-	n.freePages(int64((uint64(start)+pageSize-1)/pageSize), (start+length)/pageSize)
+	first, last := rootPages(start), (start+length)/pageSize
 	end := min(n.inode.Size, start+length)
+	i := n.inode
+	if q := n.fs.rootQuota; q != nil && n.isRootFile() {
+		if err := n.punchRoot(start, end, first, last); err != nil {
+			return err
+		}
+	} else {
+		n.freePages(first, last)
+	}
 	if end <= start {
 		return nil
 	}
-	i := n.inode
 	delete(n.fs.disk.current.byInode, i.Ino)
 	for base := start &^ (pageSize - 1); base < min(end, int64(len(i.data))); base += pageSize {
-		i.page(base)
+		if !i.holes[base] {
+			i.page(base)
+		}
 	}
 	for base, p := range i.pages {
 		if base < end && base+pageSize > start {
-			if _, shared := n.fs.shared[i][base]; !shared && n.guest != nil && n.guest.QuotaTypes != 0 && base >= start && base+pageSize <= start+length {
+			if _, shared := n.fs.shared[i][base]; !shared && n.pageQuota() != nil && base/pageSize >= first && base/pageSize < last {
 				delete(i.pages, base)
 				continue
 			}

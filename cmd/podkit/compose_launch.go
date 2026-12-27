@@ -155,5 +155,10 @@ func (c *composeCLI) launch(s types.ServiceConfig, img composeImage) (launchConf
 	}
 	cfg.ConfigHash = fmt.Sprintf("%x", sha256.Sum256(raw))
 	cfg.ImageDigest = img.digest
-	return cfg, nil
+	// Size changes restart the same disk and must not trigger recreation.
+	cfg.StorageSizes, err = compose.StorageSizes(c.Project, s)
+	if err == nil {
+		err = cfg.StorageSizes.resolve(cfg)
+	}
+	return cfg, err
 }

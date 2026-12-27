@@ -55,13 +55,15 @@ type directory struct {
 type inode struct {
 	attrs FileAttrs
 	Info
-	dir      *directory
-	quota    *quotaState
-	xattrs   map[string][]byte
-	data     []byte // unmodified archive bytes or a symlink's target
-	pages    map[int64][]byte
-	original bool
-	linkable bool // O_TMPFILE without O_EXCL, until the first successful link
+	dir        *directory
+	quota      *quotaState
+	xattrs     map[string][]byte
+	data       []byte // unmodified archive bytes or a symlink's target
+	pages      map[int64][]byte
+	holes      map[int64]bool // punched pages masking immutable archive data
+	original   bool
+	rootOrphan bool // unlinked writable-layer file retained by a descriptor or mapping
+	linkable   bool // O_TMPFILE without O_EXCL, until the first successful link
 }
 
 type FS struct {
@@ -75,6 +77,7 @@ type FS struct {
 type detachedMounts map[*GuestMount]map[uint64]string
 
 type volume struct {
+	rootQuota  *quotaState
 	quotaClock func() int64
 	views      map[uint64]*FS
 	mountID    uint64
@@ -386,6 +389,25 @@ func (f *FS) Open(name string, flags int, mode uint32) (*Node, error) {
 	return f.OpenAs(name, flags, mode, 0, 0)
 }
 
+// OpenFile translates the SDK's os flags to guest flags. In particular,
+// macOS O_CREATE has the same numeric value as Linux O_TRUNC.
+func (f *FS) OpenFile(name string, flag int, mode uint32) (*Node, error) {
+	flags := flag & (os.O_WRONLY | os.O_RDWR)
+	if flag&os.O_CREATE != 0 {
+		flags |= oCreate
+	}
+	if flag&os.O_EXCL != 0 {
+		flags |= oExcl
+	}
+	if flag&os.O_TRUNC != 0 {
+		flags |= oTrunc
+	}
+	if flag&os.O_APPEND != 0 {
+		flags |= oAppend
+	}
+	return f.Open(name, flags, mode)
+}
+
 // OpenAs applies the caller's filesystem IDs only to newly created files.
 func (f *FS) OpenAs(name string, flags int, mode, uid, gid uint32) (*Node, error) {
 	return f.As(uid, gid, false).Open(name, flags, mode)
@@ -408,11 +430,7 @@ func (c Creator) Open(name string, flags int, mode uint32) (*Node, error) {
 	return c.open(name, flags, mode)
 }
 
-func (c Creator) open(name string, flags int, mode uint32) (*Node, error) {
-	f, uid, gid := c.fs, c.uid, c.gid
-	if flags&oPath != 0 {
-		flags &= oPath | oDirectory | oNoFollow
-	}
+func (f *FS) openTarget(name string, flags int) (*Node, error) {
 	excl := flags&(oCreate|oExcl) == oCreate|oExcl
 	n, err := f.resolve(name, !excl && flags&oNoFollow == 0)
 	if err != nil {
@@ -443,6 +461,18 @@ func (c Creator) open(name string, flags int, mode uint32) (*Node, error) {
 			return nil, err
 		}
 	}
+	return n, nil
+}
+
+func (c Creator) open(name string, flags int, mode uint32) (*Node, error) {
+	f, uid, gid := c.fs, c.uid, c.gid
+	if flags&oPath != 0 {
+		flags &= oPath | oDirectory | oNoFollow
+	}
+	n, err := f.openTarget(name, flags)
+	if err != nil {
+		return nil, err
+	}
 	if n.inode == nil || flags&oTmpfile != 0 {
 		if err := n.chargeInode(uid, gid, false, c.exempt); err != nil {
 			return nil, err
@@ -455,6 +485,7 @@ func (c Creator) open(name string, flags int, mode uint32) (*Node, error) {
 		n.inode = f.newInode(Regular|mode&07777, nil)
 		n.inode.UID, n.inode.GID = uid, gid
 		n.inode.linkable = flags&oExcl == 0
+		n.inode.rootOrphan = n.isRootFile()
 		// The descriptor has a display path but no directory entry.
 		base := "#" + strconv.FormatUint(n.inode.Ino, 10)
 		n.name = path.Join(n.name, base)
@@ -468,7 +499,7 @@ func (c Creator) open(name string, flags int, mode uint32) (*Node, error) {
 		}
 		if created && n.host.owners != "" && (uid != 0 || gid != 0) {
 			if err := n.host.setOwner(n.inode.Ino, uid, gid); err != nil {
-				n.file.Close()
+				n.closeHost()
 				return nil, err
 			}
 			n.inode.UID, n.inode.GID = uid, gid
@@ -504,12 +535,49 @@ func (n *Node) readFile() ([]byte, error) {
 }
 
 func (f *FS) WriteFile(name string, b []byte, mode uint32) error {
-	n, err := f.Open(name, oCreate|oTrunc|1, mode)
+	// Check the net change under the same lock as the replacement. Opening
+	// with O_TRUNC first would destroy the old contents on quota failure.
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, err := f.openTarget(name, oCreate|1)
 	if err != nil {
 		return err
 	}
-	_, err = n.WriteAt(b, 0)
-	return errors.Join(err, n.Close())
+	if n.host != nil {
+		return n.writeHostFile(b, mode)
+	}
+	size := int64(len(b))
+	root := n.isRootFile()
+	if root {
+		if err := n.checkRootReplace(size); err != nil {
+			return err
+		}
+	}
+	created := n.inode == nil
+	if created {
+		if err := n.chargeInode(0, 0, false, false); err != nil {
+			return err
+		}
+		n.inode = f.insert(n.name, Regular|mode&07777, nil)
+	}
+	if root {
+		n.replaceRoot(b)
+		return nil
+	}
+	if !n.available(size) {
+		err = syscall.ENOSPC
+	} else if size > 0 {
+		_, err = n.reserve(0, size, false, false)
+	}
+	if err != nil {
+		if created {
+			f.unlink(n)
+		}
+		return err
+	}
+	n.truncate(size)
+	n.writePages(b, 0)
+	return nil
 }
 
 func (n *Node) writable() error {
@@ -569,7 +637,9 @@ func (c Creator) Symlink(target, name string) error {
 		return err
 	}
 	if n.host != nil {
-		return n.host.root.Symlink(target, n.relative())
+		return n.host.withUsage(false, func() error {
+			return n.host.root.Symlink(target, n.relative())
+		})
 	}
 	if err := n.chargeInode(c.uid, c.gid, false, c.exempt); err != nil {
 		return err
@@ -680,13 +750,16 @@ func (f *FS) link(a *Node, name string) error {
 	if err != nil {
 		return err
 	}
-	if a.host != b.host || a.guest != b.guest {
+	if a.host != b.host || a.guest != b.guest || f.rootQuota != nil && a.isRootFile() != b.isRootFile() {
 		return syscall.EXDEV
 	}
 	if a.host != nil {
-		return a.host.root.Link(a.relative(), b.relative())
+		return a.host.withUsage(false, func() error {
+			return a.host.root.Link(a.relative(), b.relative())
+		})
 	}
 	a.inode.linkable = false
+	a.inode.rootOrphan = false
 	a.inode.Nlink++
 	a.inode.Ctime = time.Now().UnixNano()
 	f.changeEntry(b.name, a.inode, 1)
@@ -703,6 +776,7 @@ func (f *FS) unlink(n *Node) {
 		n.inode.Nlink = 0
 	} else {
 		n.inode.Nlink--
+		n.inode.rootOrphan = n.inode.Nlink == 0 && n.isRootFile()
 	}
 	n.inode.Ctime = time.Now().UnixNano()
 	f.changeEntry(n.name, n.inode, -1)
@@ -771,7 +845,9 @@ func (f *FS) Remove(name string, dir bool) error {
 		return syscall.ENOTDIR
 	}
 	if n.host != nil {
-		if err := n.host.root.Remove(n.relative()); err != nil {
+		if err := n.resizeHost(nil, 0, func() error {
+			return n.host.root.Remove(n.relative())
+		}); err != nil {
 			return err
 		}
 		n.host.forget(n.inode)
@@ -818,7 +894,7 @@ func (c Creator) RenameAt2(old, name string, flags uint32) error {
 	if !exchange && strings.HasSuffix(name, "/") && a.inode.Mode&TypeMask != Directory {
 		return syscall.ENOTDIR
 	}
-	if a.host != b.host || a.guest != b.guest {
+	if a.host != b.host || a.guest != b.guest || f.rootQuota != nil && a.isRootFile() != b.isRootFile() {
 		return syscall.EXDEV
 	}
 	if f.busy(a.name) || f.busy(b.name) || a.alias != "" && (f.busy(a.alias) || f.busy(b.alias)) {
@@ -827,7 +903,7 @@ func (c Creator) RenameAt2(old, name string, flags uint32) error {
 	if err = a.writable(); err != nil {
 		return err
 	}
-	if a.inode == b.inode {
+	if a.inode == b.inode || a.name == b.name {
 		return nil
 	}
 	if strings.HasPrefix(b.name, a.name+"/") || exchange && strings.HasPrefix(a.name, b.name+"/") {
@@ -837,10 +913,19 @@ func (c Creator) RenameAt2(old, name string, flags uint32) error {
 		if exchange || whiteout {
 			return syscall.EOPNOTSUPP
 		}
-		if err = a.host.root.Rename(a.relative(), b.relative()); err != nil {
-			return err
+		rename := func() error {
+			return a.host.root.Rename(a.relative(), b.relative())
 		}
-		if b.inode != nil && b.inode.Ino != a.inode.Ino {
+		// A case-only rename on a case-insensitive host may change the
+		// directory entry without replacing a file.
+		if b.inode != nil && a.inode.Ino == b.inode.Ino {
+			if err = a.host.withUsage(false, rename); err != nil {
+				return err
+			}
+		} else {
+			if err = b.resizeHost(nil, 0, rename); err != nil {
+				return err
+			}
 			a.host.forget(b.inode)
 		}
 	} else {
@@ -878,6 +963,9 @@ func (c Creator) RenameAt2(old, name string, flags uint32) error {
 		a.inode.Ctime = time.Now().UnixNano()
 	}
 	for n := range f.opened {
+		if n.host != a.host {
+			continue
+		}
 		switch {
 		case below(n.name, a.name):
 			n.setBacking(b.name + n.name[len(a.name):])

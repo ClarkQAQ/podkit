@@ -180,17 +180,25 @@ func (t *task) remapFilePages(addr, n, prot, offset, flags uint64) int64 {
 	}
 	defer node.Close()
 	pages := make([]*[memory.PageSize]byte, n/memory.PageSize)
-	for i := range pages {
-		pages[i], err = node.SharedPageAs(int64(offset+uint64(i))*memory.PageSize, t.hasCapability(capSysResource))
-		if err != nil {
-			return errno(err)
-		}
+	if _, err := node.MapShared(int64(offset)*memory.PageSize, pages, true, t.hasCapability(capSysResource)); err != nil {
+		return errno(err)
 	}
+	base := int64(offset) * memory.PageSize
+	mapping := t.fs().HoldMapping(ref.Ino, base, len(pages))
 	if !t.Map(addr, n, first.Prot, true) {
+		if mapping != nil {
+			for i := range pages {
+				mapping.ReleasePage(base + int64(i)*memory.PageSize)
+			}
+		}
 		return -12
 	}
 	for i, page := range pages {
-		t.PageAt(addr + uint64(i)*memory.PageSize).Data = page
+		a := addr + uint64(i)*memory.PageSize
+		t.PageAt(a).Data = page
+		if mapping != nil {
+			t.BindFile(a, mapping, base+int64(i)*memory.PageSize)
+		}
 	}
 	return 0
 }

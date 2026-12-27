@@ -32,30 +32,34 @@ type store struct {
 type fileRecord struct {
 	Attrs FileAttrs
 	Info
-	Xattrs   map[string][]byte
-	Original bool
-	Linkable bool
-	BaseSize int64
-	Data     []byte
-	Pages    map[int64][]byte
-	Extents  [][32]byte
-	Quota    *quotaState
+	Xattrs     map[string][]byte
+	Original   bool
+	Linkable   bool
+	RootOrphan bool
+	BaseSize   int64
+	Data       []byte
+	Pages      map[int64][]byte
+	Holes      map[int64]bool
+	Extents    [][32]byte
+	Quota      *quotaState
 }
 type image struct {
-	Views    map[uint64][]*GuestMount
-	Detached map[uint64]detachedMounts
-	Guests   []*GuestMount
-	MountID  uint64
-	Disk     identity
-	Next     uint64
-	Files    map[string]uint64
-	Nodes    map[uint64]fileRecord
+	RootFSSize       int64
+	RootReservations map[uint64][]quotaExtent
+	Views            map[uint64][]*GuestMount
+	Detached         map[uint64]detachedMounts
+	Guests           []*GuestMount
+	MountID          uint64
+	Disk             identity
+	Next             uint64
+	Files            map[string]uint64
+	Nodes            map[uint64]fileRecord
 }
 
 const signature = "UGFS\x02"
 
 func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
-	i := image{Disk: disk, Next: f.next, Files: map[string]uint64{}, Nodes: map[uint64]fileRecord{}}
+	i := image{Disk: disk, Next: f.next, Files: map[string]uint64{}, Nodes: map[uint64]fileRecord{}, RootFSSize: f.rootSize()}
 	if snapshot {
 		i.Guests, i.MountID = f.guests, f.mountID
 		i.Views = map[uint64][]*GuestMount{}
@@ -76,7 +80,17 @@ func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
 		rec := fileRecord{Info: n.Info, Original: n.original, BaseSize: int64(len(n.data)), Data: n.data, Pages: n.pages}
 		rec.Xattrs, rec.Attrs = n.xattrs, n.attrs
 		rec.Linkable = n.linkable
+		rec.RootOrphan = n.rootOrphan
+		rec.Holes = n.holes
 		rec.Quota = n.quota
+		if q := f.rootQuota; q != nil && len(q.Allocated[n.Ino]) != 0 {
+			if n.Nlink == 0 || len(f.shared[n]) != 0 || q.chargedBytes(n.Ino) != uint64(len(n.pages))*pageSize {
+				if i.RootReservations == nil {
+					i.RootReservations = make(map[uint64][]quotaExtent)
+				}
+				i.RootReservations[n.Ino] = q.Allocated[n.Ino]
+			}
+		}
 		if !snapshot {
 			if n.original {
 				rec.Data = nil
@@ -175,7 +189,7 @@ func (f *FS) apply(img *image, snapshot bool) error {
 				return errors.New("invalid guest page")
 			}
 		}
-		nodes[id] = &inode{quota: r.Quota, Info: r.Info, xattrs: r.Xattrs, attrs: r.Attrs, data: r.Data, pages: r.Pages, original: r.Original, linkable: r.Linkable}
+		nodes[id] = &inode{quota: r.Quota, Info: r.Info, xattrs: r.Xattrs, attrs: r.Attrs, data: r.Data, pages: r.Pages, holes: r.Holes, original: r.Original, linkable: r.Linkable, rootOrphan: r.RootOrphan}
 	}
 	for name, id := range img.Files {
 		if nodes[id] == nil || !path.IsAbs(name) || path.Clean(name) != name {
@@ -215,6 +229,9 @@ func (f *FS) apply(img *image, snapshot bool) error {
 			delete(nodes, n.Ino)
 		}
 		f.orphans = nodes
+	}
+	if img.RootFSSize > 0 {
+		f.loadRootQuota(img.RootFSSize, img.RootReservations)
 	}
 	f.disk.identity = img.Disk
 	f.dirty = false
@@ -358,6 +375,15 @@ func (f *FS) Sync() error {
 	defer f.mu.Unlock()
 	return f.sync()
 }
+
+// AbortOpen leaves the last saved disk generation intact when VM setup
+// fails. Close still owns the disk lock and all opened handles.
+func (f *FS) AbortOpen() {
+	f.mu.Lock()
+	f.disk.path = ""
+	f.mu.Unlock()
+}
+
 func (f *FS) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -376,7 +402,7 @@ func (f *FS) Close() error {
 		}
 	}
 	for _, m := range f.mounts {
-		err = errors.Join(err, m.root.Close())
+		err = errors.Join(err, m.release())
 	}
 	clear(f.mounts)
 	if f.disk.lock != nil {
@@ -442,13 +468,21 @@ func (f *FS) Reopen(name string, ino uint64, flags int) (*Node, error) {
 		}
 		if i == nil || i.Ino != ino {
 			i = f.orphans[ino]
+			if i == nil && name == "" {
+				for open := range f.opened {
+					if open.inode.Ino == ino {
+						i, backing, guest = open.inode, open.name, open.guest
+						break
+					}
+				}
+			}
 			if i == nil {
 				for current, v := range f.files {
 					if v.Ino == ino {
 						i = v
 						// A directory has a unique path even if an older
 						// snapshot recorded its name before a rename.
-						if v.Mode&TypeMask == Directory {
+						if v.Mode&TypeMask == Directory || name == "" {
 							backing = current
 							guest = f.directoryMount(name, current, guest)
 						}

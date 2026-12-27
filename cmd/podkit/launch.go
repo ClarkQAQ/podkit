@@ -32,6 +32,8 @@ type launchConfig struct {
 	Ports               []string           `json:"ports,omitempty"`
 	Env                 map[string]string  `json:"env,omitempty"`
 	Mounts              mounts             `json:"mounts,omitempty"`
+	StorageSizes        storageSizes       `json:"storage_sizes,omitempty"`
+	StoragePending      bool               `json:"storage_pending,omitempty"`
 	Hostname            string             `json:"hostname,omitempty"`
 	User                string             `json:"user,omitempty"`
 	Capabilities        uint64             `json:"capabilities,omitempty"`

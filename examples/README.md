@@ -19,7 +19,7 @@ The examples share an Alpine 3.22 image cache under `./state`. The first run pul
 | Example | What to try | Output |
 | --- | --- | --- |
 | [oci](oci/main.go) | Run `uname -sm` or pass a command after `--`. | `Linux aarch64` or `Linux x86_64` |
-| [persist](persist/main.go) | Reopen the named container `sdk-counter` and read a file written by the previous VM. | `visits=1`, then `visits=2` |
+| [persist](persist/main.go) | Limit the writable layer of `sdk-counter` to 1 GiB, reopen it and read a file with `vm.Files`. | `visits=1`, then `visits=2` |
 | [service](service/main.go) | Publish guest port 8080 on a free host TCP port and send an HTTP request. | `hello from PodKit` |
 | [network](network/main.go) | Connect two guests on a temporary network using the DNS alias `api`. | `hello` |
 | [archive](archive/main.go) | Save `alpine.tar`, run it directly and import it as `local/alpine:offline`. | `offline` |

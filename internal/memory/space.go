@@ -84,6 +84,7 @@ type Space struct {
 	Guards               map[uint64]uint8
 	DontFork, WipeOnFork []AdviceRange
 	SharedAnon           map[uint64]SharedOffset
+	fileMappings         map[uint64]fileMapping
 	immutable            []segment
 	staticPages          uint64
 	identity             uint64
@@ -576,6 +577,10 @@ func (s *Space) Move(src, n, dst uint64) {
 			s.secrets[dst+off] = m
 			delete(s.secrets, src+off)
 		}
+		if m, ok := s.fileMappings[src+off]; ok {
+			s.fileMappings[dst+off] = m
+			delete(s.fileMappings, src+off)
+		}
 		if _, ok := s.Traps[src+off]; ok {
 			s.removeSpecial(src + off)
 		}
@@ -753,6 +758,10 @@ func (s *Space) Fork() *Space {
 	child.DontFork = slices.Clone(s.DontFork)
 	child.WipeOnFork = slices.Clone(s.WipeOnFork)
 	child.SharedAnon = maps.Clone(s.SharedAnon)
+	child.fileMappings = maps.Clone(s.fileMappings)
+	for _, m := range child.fileMappings {
+		m.file.RetainPage(m.offset)
+	}
 	child.Memfd = maps.Clone(s.Memfd)
 	child.Sealed = slices.Clone(s.Sealed)
 	child.Reserved = slices.Clone(s.Reserved)
@@ -799,6 +808,9 @@ func (s *Space) ReapPrivate() {
 // Release requires the last user of this address space to have detached.
 // Private pages return to the pool once their last fork releases them.
 func (s *Space) Release() {
+	for a := range s.fileMappings {
+		s.removeSpecial(a)
+	}
 	for a := range s.Traps {
 		s.removeSpecial(a)
 	}

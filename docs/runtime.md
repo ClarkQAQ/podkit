@@ -42,8 +42,8 @@ CPU affinity restricts which slots can run a task.
 `--memory` sets a page budget for each guest address space. Private anonymous
 `MAP_NORESERVE` mappings count against the budget as pages are accessed.
 The host process also uses memory for the filesystem, generated code and Go
-runtime. For disk space checks, `statfs` reports a virtual 64 GiB root volume
-and deducts allocated file blocks. This value reserves no host storage.
+runtime. Without a writable layer limit, `statfs` reports a virtual 64 GiB
+root volume and deducts allocated file blocks. This value reserves no host storage.
 
 Processes reuse translations by guest page address, contents and entry
 point. Each execution slot keeps its own memory translations. For amd64
@@ -95,6 +95,19 @@ Supply the original mounts, devices, extra disks and callbacks.
 Extra disks must implement [`disk.SnapshotDevice`](../storage/disk/snapshot.go)
 and match the saved generation. If you reconnect a persistent writable layer,
 its generation must also match.
+
+### Storage accounting
+
+Set independent limits through the [Go SDK](sdk.md#set-storage-limits),
+[CLI](cli.md#limit-storage) or [Compose](build-compose.md#storage-limits).
+
+- The writable layer charges each allocated 4 KiB page once. Changing a byte of an image file allocates a page. Subsequent writes to that page reuse it. Original image data, sparse holes, separate mounts and tmpfs do not consume this budget. Preallocated ranges and shared file mappings can reserve pages. The limit persists with the disk and snapshots.
+- Host directories and named volumes count the logical sizes of regular files, including existing files and data copied into a new volume. Hard links to the same file count once within a mount. Each bind mount has its own limit. A named volume shares its limit and usage across processes.
+- PodKit accounts for its own writes immediately. It checks for external changes on the next quota operation after a one-second interval. A direct host write can temporarily push usage over the limit. Host writes remain under the host filesystem's control.
+
+An over-limit mount stays accessible. Reads, deletion, truncation and overwrites that do not increase usage remain available on writable mounts. Once enough space is free, writes can grow files again. A new volume whose initial copy would exceed the limit fails initialization. Increase its limit or request an empty volume with `NoCopy`.
+
+These limits measure file data. Host metadata, deduplication and temporary storage can make physical disk usage differ.
 
 ## Networking and devices
 

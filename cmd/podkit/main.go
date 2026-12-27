@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,12 +78,15 @@ func execute(action string, args []string) (int, error) {
 	var cmd podkit.Command
 	var opts oci.Options
 	var launch launchConfig
+	sizes := storageSizes{}
+	sizes.flags(fs)
 	var root, savedImage, restore, attach, pull, ref string
 	var timeout int
 	var detached, interactive bool
 	homeDir := fs.String("home", "", "base directory for images, containers, networks, data and snapshots")
 	if !resume {
 		fs.Var(&launch.Mounts, "mount", "HOST:/GUEST[:ro]")
+		fs.Func("volume", "NAME:/GUEST[:ro] (repeatable)", launch.addVolume)
 		fs.IntVar(&launch.MemoryMiB, "memory", 0, "guest memory in MiB")
 		fs.IntVar(&launch.CPUs, "cpus", 0, "guest CPUs")
 		fs.BoolVar(&launch.Interpret, "interpreter", false, "execute through the reference interpreter")
@@ -213,7 +217,29 @@ func execute(action string, args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		launch, parent = settings, input
+		parent = input
+		if resume {
+			for target, size := range settings.StorageSizes {
+				if old, ok := launch.StorageSizes[target]; !ok || old != size {
+					sizes[target] = size
+				}
+			}
+			launch.StorageSizes = settings.StorageSizes
+		} else {
+			launch, sizes = settings, settings.StorageSizes
+		}
+	}
+	if err := sizes.resolve(launch); err != nil {
+		return 2, err
+	}
+	if launch.StorageSizes == nil {
+		launch.StorageSizes = sizes
+	} else {
+		maps.Copy(launch.StorageSizes, sizes)
+	}
+	if launch.StoragePending {
+		sizes = launch.StorageSizes
+		launch.StoragePending = false
 	}
 	if launch.Detached && !isWorker() {
 		return detach(action, args)
@@ -243,9 +269,22 @@ func execute(action string, args []string) (int, error) {
 	}
 	cfg.MemoryMiB, cfg.CPUs, cfg.Interpret = launch.MemoryMiB, launch.CPUs, launch.Interpret
 	cfg.Hostname = launch.Hostname
-	cfg.Mounts = launch.Mounts
+	// Only bind mounts need their saved limit replayed. The writable layer
+	// and named volumes keep their limits across SDK and CLI opens.
+	cfg.RootFSSizeBytes = sizes.limit("/")
+	cfg.Mounts = slices.Clone(launch.Mounts)
+	for i, m := range cfg.Mounts {
+		cfg.Mounts[i].SizeBytes = launch.StorageSizes.limit(m.GuestPath)
+	}
 	if len(launch.Volumes) > 0 {
-		mounts, err := volumeMounts(home, launch.Volumes)
+		if !resume && launch.Project == "" {
+			for _, v := range launch.Volumes {
+				if err := createVolume(home, v.Name, "", false); err != nil {
+					return 1, err
+				}
+			}
+		}
+		mounts, err := volumeMounts(home, launch.Volumes, sizes)
 		if err != nil {
 			return 1, err
 		}
@@ -317,7 +356,11 @@ func execute(action string, args []string) (int, error) {
 	if launch.Project != "" {
 		opts.PinnedDigest = launch.ImageDigest
 		opts.InitContainer = func(dir string) error {
-			return writeJSON(filepath.Join(dir, "launch.json"), launch)
+			// OCI creates the container before opening the disk or seeding
+			// volumes. Retry these limits until startup saves the final launch.
+			initial := launch
+			initial.StoragePending = len(launch.StorageSizes) > 0
+			return writeJSON(filepath.Join(dir, "launch.json"), initial)
 		}
 		opts.Entrypoint = launch.Entrypoint
 		opts.ClearCmd = launch.Args != nil || launch.Entrypoint != nil

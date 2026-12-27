@@ -16,9 +16,7 @@ const freeInodes = 1 << 19
 
 func (t *task) mountBlocks(m vfs.GuestMount) (total, free uint64) {
 	if m.Type == "rootfs" && m.Size <= 0 {
-		// The virtual root volume is independent of a process's page budget.
-		total = 1 << 24 // 64 GiB in 4 KiB blocks
-		return total, total - min(total, t.fs().RootBlocks())
+		return t.fs().RootBlocks()
 	}
 	if m.Size <= 0 {
 		return t.MaxPages, t.MaxPages - min(t.MaxPages, t.CommittedPages())

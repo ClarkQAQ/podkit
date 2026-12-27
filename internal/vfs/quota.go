@@ -37,6 +37,9 @@ type QuotaLimit struct {
 type quotaState struct {
 	Domains   [2]quotaDomain
 	Allocated map[uint64][]quotaExtent
+	// The root disk has one byte limit independent of user and group quotas.
+	limit, used uint64
+	mappings    map[uint64]*FileMapping
 }
 
 type quotaDomain struct {
@@ -245,7 +248,7 @@ func (n *Node) releaseInode() {
 	if n.inode.Nlink != 0 {
 		return
 	}
-	state := n.quotas()
+	state := n.pageQuota()
 	if state == nil {
 		return
 	}
@@ -256,6 +259,11 @@ func (n *Node) releaseInode() {
 	}
 	bytes := state.chargedBytes(n.inode.Ino)
 	delete(state.Allocated, n.inode.Ino)
+	if state.limit != 0 {
+		state.used -= bytes
+		delete(n.fs.orphans, n.inode.Ino)
+		return
+	}
 	for kind, id := range [2]uint32{n.inode.UID, n.inode.GID} {
 		if d := &state.Domains[kind]; d.Accounts != nil {
 			d.release(id, bytes, 1)
@@ -276,9 +284,14 @@ func (s *quotaState) chargedBytes(ino uint64) uint64 {
 }
 
 func (n *Node) reserve(start, end int64, partial, exempt bool) (int64, error) {
-	state := n.quotas()
+	state := n.pageQuota()
 	if state == nil {
 		return end, nil
+	}
+	if state.limit != 0 {
+		end, used, err := state.allocate(n.inode.Ino, start, end, state.remaining(), partial, syscall.ENOSPC)
+		state.used += used
+		return end, err
 	}
 	now := n.fs.quotaNow()
 	ids := [2]uint32{n.inode.UID, n.inode.GID}
@@ -289,8 +302,23 @@ func (n *Node) reserve(start, end int64, partial, exempt bool) (int64, error) {
 			budget = min(budget, d.get(id).Space.available(now))
 		}
 	}
+	end, used, err := state.allocate(n.inode.Ino, start, end, budget, partial, syscall.EDQUOT)
+	if used != 0 {
+		for k, id := range ids {
+			d := &state.Domains[k]
+			if d.Accounts != nil {
+				q := d.get(id)
+				q.Space.add(used, d.Grace[0], d.Disabled, now)
+				d.store(id, q)
+			}
+		}
+	}
+	return end, err
+}
+
+func (state *quotaState) allocate(ino uint64, start, end int64, budget uint64, partial bool, full error) (int64, uint64, error) {
 	first, last := start/pageSize, (end-1)/pageSize+1
-	ranges := state.Allocated[n.inode.Ino]
+	ranges := state.Allocated[ino]
 	i, _ := slices.BinarySearchFunc(ranges, first, func(r quotaExtent, page int64) int { return cmp.Compare(r.End, page) })
 	j, cursor := i, first
 	var used uint64
@@ -304,15 +332,15 @@ func (n *Node) reserve(start, end int64, partial, exempt bool) (int64, error) {
 			want := uint64(gapEnd-cursor) * pageSize
 			if want > budget-used {
 				if !partial {
-					return start, syscall.EDQUOT
+					return start, 0, full
 				}
 				fit := (budget - used) / pageSize
 				last = cursor + int64(fit)
 				if last == first {
-					return start, syscall.EDQUOT
+					return start, 0, full
 				}
 				used += fit * pageSize
-				end, err = last*pageSize, syscall.EDQUOT
+				end, err = last*pageSize, full
 				break
 			}
 			used += want
@@ -327,21 +355,13 @@ func (n *Node) reserve(start, end int64, partial, exempt bool) (int64, error) {
 		if i < j {
 			first, last = min(first, ranges[i].Start), max(last, ranges[j-1].End)
 		}
-		state.Allocated[n.inode.Ino] = slices.Replace(ranges, i, j, quotaExtent{first, last})
-		for k, id := range ids {
-			d := &state.Domains[k]
-			if d.Accounts != nil {
-				q := d.get(id)
-				q.Space.add(used, d.Grace[0], d.Disabled, now)
-				d.store(id, q)
-			}
-		}
+		state.Allocated[ino] = slices.Replace(ranges, i, j, quotaExtent{first, last})
 	}
-	return end, err
+	return end, used, err
 }
 
 func (n *Node) freePages(first, last int64) {
-	state := n.quotas()
+	state := n.pageQuota()
 	if state == nil || first >= last || len(state.Allocated[n.inode.Ino]) == 0 {
 		return
 	}
@@ -365,6 +385,10 @@ func (n *Node) freePages(first, last int64) {
 	} else {
 		state.Allocated[n.inode.Ino] = keep
 	}
+	if state.limit != 0 {
+		state.used -= released
+		return
+	}
 	for kind, id := range [2]uint32{n.inode.UID, n.inode.GID} {
 		if d := &state.Domains[kind]; d.Accounts != nil {
 			d.release(id, released, 0)
@@ -384,8 +408,15 @@ func (n *Node) Preallocate(start, end int64, keep, exempt bool) error {
 	if !n.available(end) {
 		return syscall.ENOSPC
 	}
-	if _, err := n.reserve(start, end, false, exempt); err != nil {
+	reserve := n.reserveGrowth
+	if keep {
+		reserve = n.reserve
+	}
+	if _, err := reserve(start, end, false, exempt); err != nil {
 		return err
+	}
+	if n.fs.rootQuota != nil && n.isRootFile() {
+		n.fs.dirty = true
 	}
 	if !keep && end > n.inode.Size {
 		n.resize(end)

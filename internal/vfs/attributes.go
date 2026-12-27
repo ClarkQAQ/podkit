@@ -52,6 +52,12 @@ func (i *inode) cachePages(off, length uint64, trackDirty bool) (uint64, uint64)
 	var cached, dirty uint64
 	if archive > first {
 		cached = min(archive, last+1) - first
+		for pos := range i.holes {
+			page := uint64(pos) / pageSize
+			if page >= first && page <= last && page < archive {
+				cached--
+			}
+		}
 	}
 	for pos := range i.pages {
 		page := uint64(pos) / pageSize
