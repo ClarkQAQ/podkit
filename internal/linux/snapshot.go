@@ -260,7 +260,11 @@ func (k *Kernel) Snapshot(ctx context.Context, shared *shm.Device, keys func() (
 			}
 			if f.node != nil {
 				r.MntNS = f.node.MountNamespace()
-				r.Inode = f.node.Stat().Ino
+				info := f.node.Stat()
+				r.Inode = info.Ino
+				if info.Mode&vfs.TypeMask == vfs.Directory {
+					r.Name = f.node.Path()
+				}
 			}
 			r.FIFOGen, r.OFD = f.fifoGen, f.ofd
 			r.Mount = f.mount
@@ -471,6 +475,9 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 			f.node, err = fs.Reopen(r.Name, r.Inode, r.Flags)
 			if err != nil {
 				return err
+			}
+			if f.node.IsDir() {
+				f.name = f.node.Path()
 			}
 			if r.MemoryFile {
 				if memfds[r.Inode] == nil {

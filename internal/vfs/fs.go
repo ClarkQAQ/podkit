@@ -5,9 +5,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,9 +47,15 @@ type Entry struct {
 	Info
 }
 
+type directory struct {
+	children map[string]*inode
+	names    []string
+}
+
 type inode struct {
 	attrs FileAttrs
 	Info
+	dir      *directory
 	quota    *quotaState
 	xattrs   map[string][]byte
 	data     []byte // unmodified archive bytes or a symlink's target
@@ -109,17 +116,55 @@ func (f *FS) insert(name string, mode uint32, b []byte) *inode {
 	if mode&TypeMask == Directory {
 		n.Nlink = 2
 	}
-	f.files[name] = n
-	f.dirty = true
-	f.parentChanged(name, n, 1)
+	f.changeEntry(name, n, 1)
 	return n
 }
 
-func (f *FS) parentChanged(name string, file *inode, delta int) {
-	if name == "/" {
+func (i *inode) addChild(name string, child *inode) {
+	if i.dir == nil {
+		i.dir = &directory{children: make(map[string]*inode)}
+	}
+	i.dir.children[path.Base(name)] = child
+	i.dir.names = nil
+}
+
+// The disk root and private tmpfs roots have no visible parent entry.
+func entryParent(name string) string {
+	dir := path.Dir(name)
+	if dir == "/" && (name == "/" || strings.HasPrefix(name, tempRoot)) {
+		return ""
+	}
+	return dir
+}
+
+// Moving a subtree changes its absolute paths, but only its root changes parent.
+func (f *FS) indexTree(name string, file *inode, add bool) {
+	if add {
+		f.files[name] = file
+	} else {
+		delete(f.files, name)
+	}
+	if file.dir != nil {
+		for base, child := range file.dir.children {
+			f.indexTree(name+"/"+base, child, add)
+		}
+	}
+}
+
+func (f *FS) changeEntry(name string, file *inode, delta int) {
+	f.indexTree(name, file, delta > 0)
+	f.dirty = true
+	dir := entryParent(name)
+	if dir == "" {
 		return
 	}
-	parent := f.files[path.Dir(name)]
+	parent := f.files[dir]
+	if delta > 0 {
+		parent.addChild(name, file)
+	} else {
+		delete(parent.dir.children, path.Base(name))
+		parent.dir.names = nil
+	}
 	if file.Mode&TypeMask == Directory {
 		parent.Nlink = uint32(int(parent.Nlink) + delta)
 	}
@@ -635,22 +680,16 @@ func (f *FS) link(a *Node, name string) error {
 	if a.host != nil {
 		return a.host.root.Link(a.relative(), b.relative())
 	}
-	f.files[b.name] = a.inode
 	a.inode.linkable = false
 	a.inode.Nlink++
 	a.inode.Ctime = time.Now().UnixNano()
-	f.parentChanged(b.name, a.inode, 1)
-	f.dirty = true
+	f.changeEntry(b.name, a.inode, 1)
 	return nil
 }
 
 func (f *FS) empty(name string) bool {
-	for p := range f.files {
-		if strings.HasPrefix(p, name+"/") {
-			return false
-		}
-	}
-	return true
+	dir := f.files[name].dir
+	return dir == nil || len(dir.children) == 0
 }
 
 func (f *FS) unlink(n *Node) {
@@ -660,10 +699,8 @@ func (f *FS) unlink(n *Node) {
 		n.inode.Nlink--
 	}
 	n.inode.Ctime = time.Now().UnixNano()
-	f.parentChanged(n.name, n.inode, -1)
-	delete(f.files, n.name)
+	f.changeEntry(n.name, n.inode, -1)
 	n.releaseInode()
-	f.dirty = true
 }
 
 func (f *FS) busy(name string) bool {
@@ -801,11 +838,7 @@ func (c Creator) RenameAt2(old, name string, flags uint32) error {
 			a.host.forget(b.inode)
 		}
 	} else {
-		if exchange {
-			f.parentChanged(b.name, b.inode, -1)
-			f.parentChanged(a.name, b.inode, 1)
-			b.inode.Ctime = time.Now().UnixNano()
-		} else if b.inode != nil {
+		if !exchange && b.inode != nil {
 			if b.inode.Mode&TypeMask == Directory {
 				if a.inode.Mode&TypeMask != Directory {
 					return syscall.EISDIR
@@ -825,55 +858,44 @@ func (c Creator) RenameAt2(old, name string, flags uint32) error {
 		if !exchange && b.inode != nil {
 			f.unlink(b)
 		}
-		f.parentChanged(a.name, a.inode, -1)
-		f.parentChanged(b.name, a.inode, 1)
-		// Detach both trees before reinserting either one on exchange.
-		var other map[string]*inode
+		f.changeEntry(a.name, a.inode, -1)
 		if exchange {
-			other = make(map[string]*inode)
-			for p, n := range f.files {
-				if below(p, b.name) {
-					other[a.name+p[len(b.name):]] = n
-					delete(f.files, p)
-				}
-			}
+			f.changeEntry(b.name, b.inode, -1)
+			f.changeEntry(a.name, b.inode, 1)
+			b.inode.Ctime = time.Now().UnixNano()
 		}
-		for p, n := range f.files {
-			if below(p, a.name) {
-				f.files[b.name+p[len(a.name):]] = n
-				delete(f.files, p)
-			}
-		}
-		for p, n := range other {
-			f.files[p] = n
-		}
+		f.changeEntry(b.name, a.inode, 1)
 		if whiteout {
 			i := f.insert(a.name, 0020000, nil)
 			i.UID, i.GID, i.Whiteout = c.uid, c.gid, true
 		}
 		a.inode.Ctime = time.Now().UnixNano()
-		f.dirty = true
 	}
 	for n := range f.opened {
 		switch {
 		case below(n.name, a.name):
-			n.name = b.name + n.name[len(a.name):]
+			n.setBacking(b.name + n.name[len(a.name):])
 		case exchange && below(n.name, b.name):
-			n.name = a.name + n.name[len(b.name):]
-		default:
-			continue
-		}
-		if n.guest != nil {
-			n.alias = ""
-			if below(n.name, n.guest.Backing) {
-				n.alias = path.Join(n.guest.Target, strings.TrimPrefix(n.name, n.guest.Backing))
-			}
+			n.setBacking(a.name + n.name[len(b.name):])
 		}
 	}
 	return nil
 }
 
+func (n *Node) setBacking(name string) {
+	n.name, n.alias = name, ""
+	if n.guest != nil && below(name, n.guest.Backing) {
+		n.alias = path.Join(n.guest.Target, strings.TrimPrefix(name, n.guest.Backing))
+	}
+}
+
 func (n *Node) ReadDir() ([]Entry, error) {
+	return n.ReadDirAt(0, -1)
+}
+
+// ReadDirAt reads up to count entries starting at offset in name order.
+// A negative count reads through the end of the directory.
+func (n *Node) ReadDirAt(offset, count int64) ([]Entry, error) {
 	f := n.fs
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -883,29 +905,56 @@ func (n *Node) ReadDir() ([]Entry, error) {
 	if n.inode.Mode&TypeMask != Directory {
 		return nil, syscall.ENOTDIR
 	}
+	if offset < 0 {
+		return nil, syscall.EINVAL
+	}
+	bounds := func(length int) (int64, int64) {
+		start, end := min(offset, int64(length)), int64(length)
+		if count >= 0 {
+			end = start + min(count, end-start)
+		}
+		return start, end
+	}
+	var entries []Entry
 	if n.host != nil {
-		return n.readHostDir()
-	}
-	if n.inode.Nlink == 0 {
-		return nil, nil
-	}
-	var out []Entry
-	for p, v := range f.files {
-		if p != "/" && path.Dir(p) == n.name && !(n.name == "/" && strings.HasPrefix(p, tempRoot)) {
-			i := v.Info
-			child := path.Join(n.guestPath(), path.Base(p))
-			if f.mounts[p] != nil || f.guestAt(child) != n.guest {
-				m, err := f.node(child)
-				if err != nil {
-					return nil, err
-				}
-				i = m.inode.Info
-			}
-			out = append(out, Entry{path.Base(p), i})
+		all, err := n.readHostDir()
+		if err != nil {
+			return nil, err
+		}
+		start, end := bounds(len(all))
+		entries = all[start:end]
+	} else {
+		dir := n.inode.dir
+		if dir == nil || offset >= int64(len(dir.children)) {
+			return nil, nil
+		}
+		if dir.names == nil {
+			dir.names = slices.Sorted(maps.Keys(dir.children))
+		}
+		start, end := bounds(len(dir.names))
+		entries = make([]Entry, end-start)
+		for i, name := range dir.names[start:end] {
+			entries[i] = Entry{name, dir.children[name].Info}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, nil
+	// An open directory survives being covered by a new mount or detached.
+	// Only resolve child mounts through a path that still names this mount.
+	parent := n.guestPath()
+	if len(f.mounts) == 0 && len(f.guests) == 0 || f.guestAt(parent) != n.guest || f.mountAt(n.name) != n.host {
+		return entries, nil
+	}
+	for i, entry := range entries {
+		child := path.Join(parent, entry.Name)
+		if f.mounts[path.Join(n.name, entry.Name)] == nil && f.guestAt(child) == n.guest {
+			continue
+		}
+		m, err := f.node(child)
+		if err != nil {
+			return nil, err
+		}
+		entries[i].Info = m.inode.Info
+	}
+	return entries, nil
 }
 
 // Mknod registers a device node in the in-memory namespace.

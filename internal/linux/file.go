@@ -667,14 +667,24 @@ func (t *task) dirents(f *file, ptr, size uint64, legacy bool) int64 {
 	}
 	var entries []vfs.Entry
 	var info vfs.Info
+	var start int64
 	if f.node != nil && f.node.IsDir() {
 		var err error
-		entries, err = f.node.ReadDir()
+		name := t.fs().VirtualPath(f.name)
+		proc := name == "/proc" || name == "/proc/net"
+		if proc {
+			entries, err = f.node.ReadDir()
+		} else {
+			// The shortest aligned record is 24 bytes. Fetch one even for
+			// smaller buffers to distinguish end of directory from EINVAL.
+			start = max(f.offset-2, 0)
+			entries, err = f.node.ReadDirAt(start, max(int64(size/24), 1))
+		}
 		if err != nil {
 			return errno(err)
 		}
 		info = f.node.Stat()
-		if name := t.fs().VirtualPath(f.name); name == "/proc" || name == "/proc/net" {
+		if proc {
 			entries = t.procEntries(name, entries)
 		}
 	} else if e, ok := t.lookupProc(f.name); ok && e.mode&vfs.TypeMask == vfs.Directory {
@@ -683,10 +693,16 @@ func (t *task) dirents(f *file, ptr, size uint64, legacy bool) int64 {
 	} else {
 		return -20
 	}
-	entries = append([]vfs.Entry{{Name: ".", Info: info}, {Name: "..", Info: info}}, entries...)
+	dots := [2]vfs.Entry{{Name: ".", Info: info}, {Name: "..", Info: info}}
 	var total uint64
-	for f.offset < int64(len(entries)) {
-		de := entries[f.offset]
+	var buf []byte
+	for f.offset < 2+start+int64(len(entries)) {
+		var de vfs.Entry
+		if f.offset < 2 {
+			de = dots[f.offset]
+		} else {
+			de = entries[f.offset-2-start]
+		}
 		length := (20 + len(de.Name) + 7) &^ 7
 		if total+uint64(length) > size {
 			if total == 0 {
@@ -694,7 +710,11 @@ func (t *task) dirents(f *file, ptr, size uint64, legacy bool) int64 {
 			}
 			break
 		}
-		b := make([]byte, length)
+		if cap(buf) < length {
+			buf = make([]byte, length)
+		}
+		b := buf[:length]
+		clear(b)
 		le.PutUint64(b, de.Ino)
 		le.PutUint64(b[8:], uint64(f.offset+1))
 		le.PutUint16(b[16:], uint16(length))

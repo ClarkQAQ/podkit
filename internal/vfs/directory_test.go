@@ -1,0 +1,245 @@
+package vfs
+
+import (
+	"errors"
+	"math"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"testing"
+)
+
+func checkDirectory(t *testing.T, f *FS, name string, want ...string) {
+	t.Helper()
+	dir, err := f.Lookup(name, true)
+	check(t, err)
+	entries, err := dir.ReadDir()
+	check(t, err)
+	if len(entries) != len(want) {
+		t.Fatalf("%s: got %v, want %v", name, entries, want)
+	}
+	for i, child := range want {
+		node, err := f.Lookup(path.Join(name, child), false)
+		check(t, err)
+		if entries[i].Name != child || entries[i].Info != node.Stat() {
+			t.Fatalf("%s entry %d: got %+v, want %s %+v", name, i, entries[i], child, node.Stat())
+		}
+	}
+}
+
+func TestDirectoryIndexMutations(t *testing.T) {
+	f := New()
+	defer f.Close()
+	check(t, f.MkdirAll("/a/sub", 0755))
+	check(t, f.MkdirAll("/b/sub", 0755))
+	check(t, f.WriteFile("/a/sub/log", nil, 0644))
+	check(t, f.WriteFile("/b/sub/old", nil, 0644))
+	checkDirectory(t, f, "/a/sub", "log")
+	checkDirectory(t, f, "/b/sub", "old")
+	check(t, f.Link("/a/sub/log", "/a/sub/alias"))
+	checkDirectory(t, f, "/a/sub", "alias", "log")
+	check(t, f.WriteFile("/a/sub/log", []byte("new"), 0600))
+	checkDirectory(t, f, "/a/sub", "alias", "log")
+	dir, err := f.Open("/a/sub", oDirectory, 0)
+	check(t, err)
+	defer dir.Close()
+	check(t, f.RenameAt2("/a", "/b", RenameExchange))
+	checkDirectory(t, f, "/a/sub", "old")
+	checkDirectory(t, f, "/b/sub", "alias", "log")
+	check(t, f.Rename("/b/sub/log", "/a/sub/old"))
+	checkDirectory(t, f, "/b/sub", "alias")
+	checkFile(t, f, "/a/sub/old", "new")
+	if err := f.Remove("/b/sub", true); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatal(err)
+	}
+	check(t, f.RenameAt2("/b/sub/alias", "/a/moved", RenameWhiteout))
+	checkDirectory(t, f, "/b/sub", "alias")
+	page, err := dir.ReadDirAt(0, math.MaxInt64)
+	check(t, err)
+	if len(page) != 1 || !page[0].Whiteout {
+		t.Fatal(page)
+	}
+	check(t, f.Remove("/b/sub/alias", false))
+	check(t, f.Remove("/b/sub", true))
+	check(t, f.MkdirAll("/b/sub/new", 0755))
+	page, err = dir.ReadDir()
+	check(t, err)
+	if len(page) != 0 {
+		t.Fatalf("unlinked directory exposed replacement: %v", page)
+	}
+}
+
+func TestDirectoryIndexRestore(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "disk")
+	f := New()
+	check(t, f.Persist(file, ""))
+	check(t, f.Mkdir("/mnt", 0755))
+	check(t, f.WriteFile("/mnt/base", nil, 0600))
+	check(t, f.Link("/mnt/base", "/link"))
+	checkDirectory(t, f, "/", "link", "mnt")
+	check(t, f.MountGuest(GuestMount{Type: "tmpfs", Target: "/mnt", Mode: 0755}))
+	check(t, f.WriteFile("/mnt/tmp", nil, 0600))
+	checkDirectory(t, f, "/", "link", "mnt")
+	img, err := f.Snapshot()
+	check(t, err)
+	check(t, f.Close())
+
+	r, err := Restore(img)
+	check(t, err)
+	defer r.Close()
+	checkDirectory(t, r, "/", "link", "mnt")
+	checkDirectory(t, r, "/mnt", "tmp")
+	check(t, r.UnmountGuest("/mnt", false))
+	checkDirectory(t, r, "/", "link", "mnt")
+	checkDirectory(t, r, "/mnt", "base")
+
+	disk := New()
+	defer disk.Close()
+	check(t, disk.Persist(file, ""))
+	checkDirectory(t, disk, "/", "link", "mnt")
+	check(t, disk.Rename("/mnt", "/new"))
+	checkDirectory(t, disk, "/new", "base")
+	check(t, disk.Remove("/link", false))
+	checkDirectory(t, disk, "/new", "base")
+}
+
+func TestReopenRenamedDirectoryByInode(t *testing.T) {
+	f := New()
+	defer f.Close()
+	check(t, f.Mkdir("/mnt", 0755))
+	check(t, f.MountGuest(GuestMount{Type: "tmpfs", Target: "/mnt", Mode: 0755}))
+	check(t, f.Mkdir("/mnt/a", 0755))
+	check(t, f.WriteFile("/mnt/a/x", nil, 0600))
+	dir, err := f.Open("/mnt/a", oDirectory, 0)
+	check(t, err)
+	check(t, f.Rename("/mnt/a", "/mnt/b"))
+	check(t, f.Mkdir("/mnt/a", 0755))
+	img, err := f.Snapshot()
+	check(t, err)
+	r, err := Restore(img)
+	check(t, err)
+	defer r.Close()
+	// Older snapshots retained the path originally passed to open.
+	reopened, err := r.Reopen("/mnt/a", dir.Stat().Ino, oDirectory)
+	check(t, err)
+	entries, err := reopened.ReadDir()
+	check(t, err)
+	if reopened.Path() != "/mnt/b" || len(entries) != 1 || entries[0].Name != "x" {
+		t.Fatalf("reopened %q with entries %v", reopened.Path(), entries)
+	}
+}
+
+func TestOpenDirectoryAcrossMounts(t *testing.T) {
+	for _, target := range []string{"/source/dir", "/alias/dir"} {
+		t.Run(target, func(t *testing.T) {
+			f := New()
+			defer f.Close()
+			check(t, f.MkdirAll("/source/dir", 0755))
+			check(t, f.Mkdir("/alias", 0755))
+			check(t, f.MountGuest(GuestMount{Type: "bind", Source: "/source", Target: "/alias"}))
+			check(t, f.WriteFile(target+"/base", nil, 0600))
+			dir, err := f.Open(target, oDirectory, 0)
+			check(t, err)
+			check(t, f.MountGuest(GuestMount{Type: "tmpfs", Target: target, Mode: 0755}))
+			check(t, f.WriteFile(target+"/tmp", nil, 0600))
+			checkOpen := func(d *Node, want string) {
+				t.Helper()
+				entries, err := d.ReadDirAt(0, 1)
+				check(t, err)
+				if d.Path() != target || len(entries) != 1 || entries[0].Name != want {
+					t.Fatalf("directory %q: got %v, want %q in %q", d.Path(), entries, want, target)
+				}
+			}
+			checkOpen(dir, "base")
+			img, err := f.Snapshot()
+			check(t, err)
+			r, err := Restore(img)
+			check(t, err)
+			defer r.Close()
+			reopened, err := r.Reopen(target, dir.Stat().Ino, oDirectory)
+			check(t, err)
+			checkOpen(reopened, "base")
+			check(t, r.UnmountGuest(target, false))
+
+			tmp, err := f.Open(target, oDirectory, 0)
+			check(t, err)
+			check(t, f.UnmountGuest(target, true))
+			checkOpen(tmp, "tmp")
+			checkDirectory(t, f, target, "base")
+		})
+	}
+}
+
+func TestDirectoryIndexMounts(t *testing.T) {
+	f := New()
+	defer f.Close()
+	check(t, f.MkdirAll("/source/dir", 0755))
+	check(t, f.Mkdir("/alias", 0755))
+	check(t, f.MountGuest(GuestMount{Type: "bind", Source: "/source", Target: "/alias"}))
+	checkDirectory(t, f, "/alias", "dir")
+	f.CloneMounts(1)
+	view := f.View(1)
+	check(t, view.MountGuest(GuestMount{Type: "tmpfs", Target: "/alias/dir", Mode: 0700}))
+	checkDirectory(t, view, "/alias", "dir")
+	checkDirectory(t, f, "/alias", "dir")
+	check(t, view.UnmountGuest("/alias/dir", false))
+	host := t.TempDir()
+	check(t, f.Mount(host, "/source/dir", false))
+	checkDirectory(t, f, "/alias", "dir")
+	dir, err := f.Lookup("/alias/dir", true)
+	check(t, err)
+	for _, name := range []string{"z", "a"} {
+		check(t, os.WriteFile(filepath.Join(host, name), nil, 0600))
+		page, err := dir.ReadDirAt(0, 1)
+		check(t, err)
+		if len(page) != 1 || page[0].Name != name {
+			t.Fatalf("first host entry: %v, want %s", page, name)
+		}
+	}
+	check(t, os.Mkdir(filepath.Join(host, "child"), 0755))
+	check(t, f.MountGuest(GuestMount{Type: "tmpfs", Target: "/alias/dir/child", Mode: 0700}))
+	checkDirectory(t, f, "/alias/dir", "a", "child", "z")
+	check(t, f.UnmountGuest("/alias/dir/child", false))
+	check(t, f.Unmount("/source/dir"))
+	checkDirectory(t, f, "/alias", "dir")
+	checkDirectory(t, f, "/alias/dir")
+}
+
+func BenchmarkDirectoryIndex(b *testing.B) {
+	for _, count := range []int{100, 50000} {
+		b.Run("unrelated="+strconv.Itoa(count), func(b *testing.B) {
+			f := New()
+			defer f.Close()
+			f.insert("/other", Directory|0755, nil)
+			for i := range count {
+				f.insert("/other/"+strconv.Itoa(i), Regular|0600, nil)
+			}
+			f.insert("/dir", Directory|0755, nil)
+			for i := range 32 {
+				f.insert("/dir/"+strconv.Itoa(i), Regular|0600, nil)
+			}
+			dir, err := f.Lookup("/dir", true)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Run("read", func(b *testing.B) {
+				for b.Loop() {
+					if entries, err := dir.ReadDirAt(16, 8); err != nil || len(entries) != 8 {
+						b.Fatal(entries, err)
+					}
+				}
+			})
+			b.Run("rename", func(b *testing.B) {
+				a, z := "/dir/0", "/dir/z"
+				for b.Loop() {
+					if err := f.Rename(a, z); err != nil {
+						b.Fatal(err)
+					}
+					a, z = z, a
+				}
+			})
+		})
+	}
+}

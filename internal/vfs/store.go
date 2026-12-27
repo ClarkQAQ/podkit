@@ -175,11 +175,16 @@ func (f *FS) apply(img *image, snapshot bool) error {
 	if files["/"] == nil || files["/"].Mode&TypeMask != Directory {
 		return errors.New("missing guest root")
 	}
-	for name := range files {
-		parent := files[path.Dir(name)]
+	for name, n := range files {
+		dir := entryParent(name)
+		if dir == "" {
+			continue
+		}
+		parent := files[dir]
 		if parent == nil || parent.Mode&TypeMask != Directory {
 			return errors.New("invalid guest parent directory")
 		}
+		parent.addChild(name, n)
 	}
 	f.files, f.next = files, img.Next
 	f.guests, f.mountID = img.Guests, img.MountID
@@ -395,9 +400,15 @@ func (f *FS) Reopen(name string, ino uint64, flags int) (*Node, error) {
 		if i == nil || i.Ino != ino {
 			i = f.orphans[ino]
 			if i == nil {
-				for _, v := range f.files {
+				for current, v := range f.files {
 					if v.Ino == ino {
 						i = v
+						// A directory has a unique path even if an older
+						// snapshot recorded its name before a rename.
+						if v.Mode&TypeMask == Directory {
+							backing = current
+							guest = f.directoryMount(name, current, guest)
+						}
 						break
 					}
 				}
@@ -406,10 +417,8 @@ func (f *FS) Reopen(name string, ino uint64, flags int) (*Node, error) {
 		if i == nil {
 			return nil, syscall.ESTALE
 		}
-		n := &Node{fs: f, name: backing, inode: i, flags: flags, guest: guest}
-		if guest != nil {
-			n.alias = name
-		}
+		n := &Node{fs: f, inode: i, flags: flags, guest: guest}
+		n.setBacking(backing)
 		f.opened[n] = true
 		return n, nil
 	}

@@ -38,6 +38,21 @@ func (f *FS) guestAt(name string) *GuestMount {
 	return best
 }
 
+// A directory opened before an overmount still belongs to the mount
+// that maps its original path to the recorded inode.
+func (f *FS) directoryMount(name, backing string, fallback *GuestMount) *GuestMount {
+	if name == backing {
+		return nil
+	}
+	for _, m := range f.guests {
+		if below(name, m.Target) && m.backing(name) == backing {
+			return m
+		}
+	}
+	// Older snapshots may still name the directory's previous location.
+	return fallback
+}
+
 func (m *GuestMount) backing(name string) string {
 	if m == nil {
 		return name
