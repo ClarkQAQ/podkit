@@ -112,6 +112,23 @@ func TestUringIO(t *testing.T) {
 	checkCall(t, p, -62, 426, 0, 0, 1, 9, 0x1600, 24)
 }
 
+func TestUringWaitKeepsDeadline(t *testing.T) {
+	p := notificationTask(t)
+	testRing(t, p)
+	p.words(0x1600, 0, 0, 0x1700)
+	p.words(0x1700, 60, 0)
+	checkBlocked(t, p, 426, 0, 0, 1, 9, 0x1600, 24)
+	deadline := p.Until
+	p.Put64(0x1610, ^uint64(0))
+	checkBlocked(t, p, 426, 0, 0, 1, 9, 0x1600, 24)
+	if deadline.IsZero() || p.Until != deadline {
+		t.Fatal("io_uring_enter replaced its original deadline")
+	}
+	p.Put64(0x1610, 0)
+	p.Until = time.Now().Add(-time.Second)
+	checkCall(t, p, -62, 426, 0, 0, 1, 9, 0x1600, 24)
+}
+
 func TestAsyncSnapshot(t *testing.T) {
 	p := notificationTask(t)
 	p.CPUs = 1

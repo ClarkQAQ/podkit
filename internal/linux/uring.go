@@ -342,29 +342,35 @@ func (t *task) enterRing(f *file, submit, minComplete, flags, arg, size uint64) 
 	if flags & ^uint64(ringEnterFlags) != 0 {
 		return -22
 	}
-	var timespec uint64
-	if flags&8 != 0 {
-		var ext [24]byte
-		if size != 24 {
+	// A retry uses the deadline captured before blocking. Another thread
+	// can modify or unmap the extended argument while the caller sleeps.
+	var wait time.Duration
+	timed := !t.Until.IsZero()
+	if !timed {
+		var timespec uint64
+		if flags&8 != 0 {
+			var ext [24]byte
+			if size != 24 {
+				return -22
+			}
+			if !t.Read(arg, ext[:]) {
+				return -14
+			}
+			arg, size, timespec = le.Uint64(ext[:]), uint64(le.Uint32(ext[8:])), le.Uint64(ext[16:])
+		}
+		if arg != 0 && size != 8 {
 			return -22
 		}
-		if !t.Read(arg, ext[:]) {
-			return -14
-		}
-		arg, size, timespec = le.Uint64(ext[:]), uint64(le.Uint32(ext[8:])), le.Uint64(ext[16:])
-	}
-	if arg != 0 && size != 8 {
-		return -22
-	}
-	var wait time.Duration
-	if timespec != 0 {
-		var err int64
-		wait, err = t.readTimespec(timespec)
-		if err != 0 {
-			return err
-		}
-		if flags&32 != 0 {
-			wait -= time.Since(t.started)
+		timed = timespec != 0
+		if timed {
+			var err int64
+			wait, err = t.readTimespec(timespec)
+			if err != 0 {
+				return err
+			}
+			if flags&32 != 0 {
+				wait -= time.Since(t.started)
+			}
 		}
 	}
 	t.advanceRing(f)
@@ -399,7 +405,7 @@ func (t *task) enterRing(f *file, submit, minComplete, flags, arg, size uint64) 
 	}
 	t.updateEdges(f)
 	if flags&1 != 0 && uint64(f.cqReady()) < min(minComplete, uint64(r.CQ)) {
-		if timespec == 0 || !t.timeout(wait) {
+		if !timed || !t.timeout(wait) {
 			t.RingSubmitted = n
 			return t.block()
 		}
