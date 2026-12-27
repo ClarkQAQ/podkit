@@ -68,7 +68,11 @@ type FS struct {
 	*volume
 	namespace uint64
 	guests    []*GuestMount
+	detached  detachedMounts
 }
+
+// An unlinked inode has no directory entry to identify its detached mount.
+type detachedMounts map[*GuestMount]map[uint64]string
 
 type volume struct {
 	quotaClock func() int64

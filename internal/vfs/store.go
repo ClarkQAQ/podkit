@@ -42,13 +42,14 @@ type fileRecord struct {
 	Quota    *quotaState
 }
 type image struct {
-	Views   map[uint64][]*GuestMount
-	Guests  []*GuestMount
-	MountID uint64
-	Disk    identity
-	Next    uint64
-	Files   map[string]uint64
-	Nodes   map[uint64]fileRecord
+	Views    map[uint64][]*GuestMount
+	Detached map[uint64]detachedMounts
+	Guests   []*GuestMount
+	MountID  uint64
+	Disk     identity
+	Next     uint64
+	Files    map[string]uint64
+	Nodes    map[uint64]fileRecord
 }
 
 const signature = "UGFS\x02"
@@ -58,7 +59,14 @@ func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
 	if snapshot {
 		i.Guests, i.MountID = f.guests, f.mountID
 		i.Views = map[uint64][]*GuestMount{}
+		i.Detached = map[uint64]detachedMounts{}
 		for id, v := range f.views {
+			if len(v.detached) != 0 {
+				i.Detached[id] = make(detachedMounts)
+				for m := range v.detached {
+					i.Detached[id][m] = make(map[uint64]string)
+				}
+			}
 			if id != 0 {
 				i.Views[id] = v.guests
 			}
@@ -111,6 +119,9 @@ func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
 		for n := range f.opened {
 			if n.host == nil {
 				save(n.inode)
+				if paths := i.Detached[n.fs.namespace][n.guest]; paths != nil {
+					paths[n.inode.Ino] = n.name
+				}
 			}
 		}
 	}
@@ -194,6 +205,12 @@ func (f *FS) apply(img *image, snapshot bool) error {
 		}
 	}
 	if snapshot {
+		for id, mounts := range img.Detached {
+			if f.views[id] == nil {
+				return errors.New("missing detached mount namespace")
+			}
+			f.views[id].detached = mounts
+		}
 		for _, n := range files {
 			delete(nodes, n.Ino)
 		}
@@ -352,6 +369,12 @@ func (f *FS) Close() error {
 		n.closed = true
 	}
 	clear(f.opened)
+	for _, v := range f.views {
+		if len(v.detached) != 0 {
+			f.discardTempRoots()
+			break
+		}
+	}
 	for _, m := range f.mounts {
 		err = errors.Join(err, m.root.Close())
 	}
@@ -397,6 +420,26 @@ func (f *FS) Reopen(name string, ino uint64, flags int) (*Node, error) {
 		guest := f.guestAt(name)
 		backing := guest.backing(name)
 		i := f.files[backing]
+		if i == nil || i.Ino != ino {
+			for m, paths := range f.detached {
+				if !below(name, m.Target) {
+					continue
+				}
+				p := m.backing(name)
+				old := f.files[p]
+				if (old == nil || old.Ino != ino) && paths[ino] != "" {
+					// A rename or unlink may have invalidated the open path.
+					p, old = paths[ino], f.orphans[ino]
+					if old == nil {
+						old = f.files[p]
+					}
+				}
+				if old != nil && old.Ino == ino {
+					guest, backing, i = m, p, old
+					break
+				}
+			}
+		}
 		if i == nil || i.Ino != ino {
 			i = f.orphans[ino]
 			if i == nil {

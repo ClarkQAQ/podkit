@@ -169,7 +169,7 @@ func (m *GuestMount) tempBase() string {
 		return ""
 	}
 	root, _, _ := strings.Cut(m.Backing[1:], "/")
-	return "/" + root
+	return m.Backing[:len(root)+1]
 }
 
 func (f *FS) tempUsage(base string) int64 {
@@ -291,7 +291,7 @@ func (f *FS) MoveGuest(from, to string) error {
 		}
 	}
 	for n := range f.opened {
-		if n.fs == f && below(n.alias, from) {
+		if n.fs == f && below(n.alias, from) && f.detached[n.guest] == nil {
 			n.alias = to + n.alias[len(from):]
 		}
 	}
@@ -327,15 +327,40 @@ func (f *FS) UnmountGuest(name string, detach bool) error {
 
 func (f *FS) discardTempRoots() {
 	retained := map[string]bool{}
-	for n := range f.opened {
-		if n.guest != nil && n.guest.QuotaTypes != 0 {
-			retained[n.guest.tempBase()] = true
-		}
-	}
+	live := map[*GuestMount]bool{}
 	for _, v := range f.views {
 		for _, m := range v.guests {
 			if root := m.tempBase(); root != "" {
 				retained[root] = true
+			}
+		}
+	}
+	// Detached mounts stay accessible through their open handles. Keep
+	// their trees and mount identities out of pathname lookup on restore.
+	for n := range f.opened {
+		m := n.guest
+		if m == nil {
+			continue
+		}
+		root := m.tempBase()
+		if root == "" {
+			continue
+		}
+		retained[root] = true
+		if !slices.Contains(n.fs.guests, m) {
+			live[m] = true
+			if n.fs.detached == nil {
+				n.fs.detached = make(detachedMounts)
+			}
+			if n.fs.detached[m] == nil {
+				n.fs.detached[m] = make(map[uint64]string)
+			}
+		}
+	}
+	for _, v := range f.views {
+		for m := range v.detached {
+			if !live[m] {
+				delete(v.detached, m)
 			}
 		}
 	}
@@ -386,7 +411,7 @@ func (f *FS) PivotGuest(newRoot, putOld string) error {
 		m.Target = relocate(m.Target)
 	}
 	for n := range f.opened {
-		if n.fs != f {
+		if n.fs != f || f.detached[n.guest] != nil {
 			continue
 		}
 		n.alias = relocate(n.guestPath())

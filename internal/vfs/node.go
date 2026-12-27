@@ -5,7 +5,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"slices"
 	"syscall"
 	"time"
 )
@@ -74,9 +73,11 @@ func (n *Node) Close() error {
 	n.closed = true
 	tracked := n.fs.opened[n]
 	delete(n.fs.opened, n)
-	if tracked && n.guest != nil && n.guest.QuotaTypes != 0 {
-		n.releaseInode()
-		if n.fs.views[n.fs.namespace] == nil || !slices.Contains(n.fs.guests, n.guest) {
+	if tracked && n.guest != nil && n.guest.tempBase() != "" {
+		if n.guest.QuotaTypes != 0 {
+			n.releaseInode()
+		}
+		if n.fs.views[n.fs.namespace] == nil || n.fs.detached[n.guest] != nil {
 			n.fs.discardTempRoots()
 		}
 	}

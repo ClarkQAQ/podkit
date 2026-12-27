@@ -296,6 +296,89 @@ func TestHostDirectoryPages(t *testing.T) {
 	}
 }
 
+func TestDetachedDirectorySnapshot(t *testing.T) {
+	f := New()
+	defer f.Close()
+	check(t, f.Mkdir("/mnt", 0755))
+	f.CloneMounts(7)
+	view := f.View(7)
+	m := GuestMount{Type: "tmpfs", Target: "/mnt", Mode: 0755}
+	check(t, view.MountGuest(m))
+	check(t, view.Mkdir("/mnt/dir", 0755))
+	check(t, view.WriteFile("/mnt/dir/start", []byte("hello"), 0600))
+	file, err := view.Open("/mnt/dir/start", 0, 0)
+	check(t, err)
+	fileName, fileIno := file.Path(), file.Stat().Ino
+	check(t, view.Rename(fileName, "/mnt/dir/kept"))
+	unlinked, err := view.Open(fileName, oCreate, 0600)
+	check(t, err)
+	unlinkedIno := unlinked.Stat().Ino
+	check(t, view.Remove(fileName, false))
+	d, err := view.Open("/mnt/dir", oDirectory, 0)
+	check(t, err)
+	name, ino := d.Path(), d.Stat().Ino
+	id, backing := d.MountIdentity()
+	check(t, view.UnmountGuest("/mnt", true))
+	check(t, view.MountGuest(m))
+	check(t, view.Mkdir("/mnt/dir", 0755))
+	check(t, view.WriteFile("/mnt/dir/new", nil, 0600))
+	img, err := f.Snapshot()
+	check(t, err)
+	check(t, view.Mkdir("/moved", 0755))
+	check(t, view.MoveGuest("/mnt", "/moved"))
+	if d.Path() != name {
+		t.Fatalf("moving replacement mount changed detached path to %q", d.Path())
+	}
+	check(t, view.PivotGuest("/moved", "/moved/dir"))
+	if d.Path() != name {
+		t.Fatalf("pivoting replacement mount changed detached path to %q", d.Path())
+	}
+	check(t, file.Close())
+	check(t, unlinked.Close())
+	check(t, d.Close())
+	if f.files[backing] != nil {
+		t.Fatal("detached directory retained after last close")
+	}
+	r, err := Restore(img)
+	check(t, err)
+	defer r.Close()
+	view = r.View(7)
+	checkDirectory(t, view, "/mnt/dir", "new")
+	old, err := view.Reopen(name, ino, oDirectory)
+	check(t, err)
+	other, err := view.Reopen(name, ino, oDirectory)
+	check(t, err)
+	check(t, other.Close())
+	if got, p := old.MountIdentity(); got != id || p != backing || old.Path() != "/mnt/dir" {
+		t.Fatalf("restored mount %d %q at %q", got, p, old.Path())
+	}
+	renamed, err := view.Reopen(fileName, fileIno, 0)
+	check(t, err)
+	if got, p := renamed.MountIdentity(); got != id || p != backing+"/kept" {
+		t.Fatalf("renamed file restored at mount %d %q", got, p)
+	}
+	orphan, err := view.Reopen(fileName, unlinkedIno, 0)
+	check(t, err)
+	if got, p := orphan.MountIdentity(); got != id || p != backing+"/start" {
+		t.Fatalf("unlinked file restored at mount %d %q", got, p)
+	}
+	check(t, view.UnmountGuest("/mnt", false))
+	check(t, orphan.Close())
+	entries, err := old.ReadDir()
+	check(t, err)
+	if len(entries) != 1 || entries[0].Name != "kept" || entries[0].Size != 5 {
+		t.Fatal(entries)
+	}
+	check(t, old.Close())
+	if r.files[backing] == nil {
+		t.Fatal("closing directory discarded the open file's mount")
+	}
+	check(t, renamed.Close())
+	if len(r.files) != 2 || len(view.detached) != 0 {
+		t.Fatal("restored detached tree retained after last close")
+	}
+}
+
 func BenchmarkHostDirectoryPage(b *testing.B) {
 	for _, count := range []int{128, 2048} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {
