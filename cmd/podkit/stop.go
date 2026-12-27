@@ -49,7 +49,7 @@ func stopCommand(args []string) (int, error) {
 	}
 	var result error
 	for _, name := range fs.Args() {
-		c, err := oci.InspectContainer(storage.Home(*dir), name)
+		c, err := oci.ContainerStatus(storage.Home(*dir), name)
 		if err == nil && c.Running {
 			err = stopContainer(c, timeout)
 		}

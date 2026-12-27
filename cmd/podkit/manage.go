@@ -166,7 +166,11 @@ func (o listOptions) printImages(out io.Writer, home storage.Home) error {
 }
 
 func (o listOptions) printContainers(out io.Writer, home storage.Home) error {
-	containers, err := oci.ListContainers(home)
+	list := oci.ListContainers
+	if o.quiet {
+		list = oci.ListContainerStatuses
+	}
+	containers, err := list(home)
 	if err != nil {
 		return err
 	}

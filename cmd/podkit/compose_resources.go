@@ -51,7 +51,7 @@ func (c *composeCLI) existing(service string) (oci.ContainerInfo, launchConfig, 
 	if name == "" {
 		name = compose.Container(c.Name, c.Services[service])
 	}
-	info, err := oci.InspectContainer(c.home, name)
+	info, err := oci.ContainerStatus(c.home, name)
 	if errors.Is(err, os.ErrNotExist) {
 		return oci.ContainerInfo{}, launchConfig{}, nil
 	}

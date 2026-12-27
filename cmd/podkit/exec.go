@@ -67,7 +67,7 @@ func execCommand(args []string) (int, error) {
 		interactive, cmd.PTY = true, true
 	}
 	cmd.Path, cmd.Args = fs.Arg(1), fs.Args()[2:]
-	c, err := oci.InspectContainer(storage.Home(*home), fs.Arg(0))
+	c, err := oci.ContainerStatus(storage.Home(*home), fs.Arg(0))
 	if err != nil {
 		return 1, err
 	}

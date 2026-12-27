@@ -47,7 +47,7 @@ func (c *composeCLI) up(ctx context.Context) (map[string]string, error) {
 		configs[key] = cfg
 		name := compose.Container(c.Name, s)
 		if current.Name != name && c.state.Services[key].Name != "" {
-			if _, err := oci.InspectContainer(c.home, name); !errors.Is(err, os.ErrNotExist) {
+			if _, err := oci.ContainerStatus(c.home, name); !errors.Is(err, os.ErrNotExist) {
 				if err == nil {
 					err = fmt.Errorf("container %q already exists", name)
 				}

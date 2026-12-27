@@ -170,7 +170,7 @@ func execute(action string, args []string) (int, error) {
 			return 2, errors.New(usage)
 		}
 		opts.Name = fs.Arg(0)
-		info, err := oci.InspectContainer(home, opts.Name)
+		info, err := oci.ContainerStatus(home, opts.Name)
 		if err != nil {
 			return 1, err
 		}
@@ -361,7 +361,7 @@ func execute(action string, args []string) (int, error) {
 	defer vm.Close()
 	var containerDir string
 	if opts.Name != "" {
-		info, err := oci.InspectContainer(home, opts.Name)
+		info, err := oci.ContainerStatus(home, opts.Name)
 		if err != nil {
 			return 1, err
 		}

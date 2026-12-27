@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -27,6 +28,11 @@ func TestContainerManagement(t *testing.T) {
 	if err != nil || c.Name != "demo" || c.Reference != r.ref.Name() || c.Digest != a.Digest.String() ||
 		c.Dir != home.Path("containers/demo") || c.Created.IsZero() || !c.Running || c.Size == 0 {
 		t.Fatalf("open container: %+v, %v", c, err)
+	}
+	status, err := ContainerStatus(home, "demo")
+	c.Size = 0
+	if err != nil || status != c {
+		t.Fatalf("running status: %+v, %v", status, err)
 	}
 	if err := RemoveContainer(home, "demo"); err == nil || !strings.Contains(err.Error(), "running") {
 		t.Fatalf("removed an active disk: %v", err)
@@ -101,6 +107,11 @@ func TestContainerDiscovery(t *testing.T) {
 		list[0].Reference != "index.docker.io/library/alpine:3.22" || list[1].Size != 6 {
 		t.Fatalf("container store: %+v %v", list, err)
 	}
+	list[1].Size = 0
+	statuses, err := ListContainerStatuses(home)
+	if err != nil || len(statuses) != 2 || statuses[0] != list[0] || statuses[1] != list[1] {
+		t.Fatalf("container statuses: %+v %v", statuses, err)
+	}
 	for _, path := range []string{"oci/.store.lock", "containers/alpha/root.ugfs.uglock"} {
 		if _, err := os.Stat(home.Path(path)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unexpected %s: %v", path, err)
@@ -147,5 +158,28 @@ func TestContainerBindingVersion(t *testing.T) {
 		if _, _, err := Open(t.Context(), "", Options{Home: home, Name: "dev", Pull: PullNever}, podkit.Config{}); err == nil || errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("opened incompatible binding: %+v, %v", b, err)
 		}
+	}
+}
+
+func BenchmarkContainerStatus(b *testing.B) {
+	home := storage.Home(b.TempDir())
+	dir := home.Path("containers/test")
+	meta := binding{Version: bindingVersion, Platform: "linux/arm64", Reference: "alpine:3.22", Digest: "sha256:" + strings.Repeat("a", 64)}
+	if err := createContainer(dir, meta); err != nil {
+		b.Fatal(err)
+	}
+	for i := range 1000 {
+		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i)+".extent"), nil, 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, size := range []bool{false, true} {
+		b.Run("size="+strconv.FormatBool(size), func(b *testing.B) {
+			for b.Loop() {
+				if _, err := inspectContainer(home, "test", size); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

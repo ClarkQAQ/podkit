@@ -30,7 +30,7 @@ func logsCommand(args []string) (int, error) {
 	if fs.NArg() != 1 {
 		return 2, errors.New("usage: podkit logs [-f] NAME")
 	}
-	c, err := oci.InspectContainer(storage.Home(*dir), fs.Arg(0))
+	c, err := oci.ContainerStatus(storage.Home(*dir), fs.Arg(0))
 	if err != nil {
 		return 1, err
 	}
