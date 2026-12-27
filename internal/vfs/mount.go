@@ -1,9 +1,10 @@
 package vfs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -13,6 +14,12 @@ type mount struct {
 	at       string
 	readonly bool
 	owners   string
+}
+
+type hostDirectory struct {
+	root  *os.Root
+	names []string
+	stat  os.FileInfo
 }
 
 func (f *FS) Mount(host, guest string, readonly bool) error {
@@ -80,6 +87,24 @@ func (n *Node) relative() string {
 	return filepath.FromSlash(n.name[len(n.host.at)+1:])
 }
 
+func (n *Node) hostPath() (*os.Root, string) {
+	if n.hostDir != nil {
+		return n.hostDir.root, "."
+	}
+	return n.host.root, n.relative()
+}
+
+func (n *Node) closeHost() error {
+	if n.hostDir != nil {
+		n.hostDir.names = nil
+		return n.hostDir.root.Close()
+	}
+	if n.file != nil {
+		return n.file.Close()
+	}
+	return nil
+}
+
 func (n *Node) openHost(mode uint32) error {
 	if n.flags&oPath != 0 {
 		return nil
@@ -88,6 +113,23 @@ func (n *Node) openHost(mode uint32) error {
 		if err := n.writable(); err != nil {
 			return err
 		}
+	}
+	if n.inode != nil && n.inode.Mode&TypeMask == Directory {
+		if n.flags&(3|oTrunc) != 0 {
+			return syscall.EISDIR
+		}
+		root, err := n.host.root.OpenRoot(n.relative())
+		if err != nil {
+			return err
+		}
+		info, err := root.Stat(".")
+		if err != nil {
+			root.Close()
+			return err
+		}
+		n.hostDir = &hostDirectory{root: root}
+		n.inode = &inode{Info: n.host.infoIn(root, ".", info)}
+		return nil
 	}
 	flags := n.flags & 3
 	if n.flags&oCreate != 0 && !n.host.readonly {
@@ -118,20 +160,55 @@ func (n *Node) openHost(mode uint32) error {
 	return nil
 }
 
-func (n *Node) readHostDir() ([]Entry, error) {
-	d, err := n.host.root.Open(n.relative())
+func (n *Node) readHostDir(offset, count int64) ([]Entry, error) {
+	dir := n.hostDir
+	if dir == nil {
+		// Lookup borrows a path and owns no host descriptor.
+		root, err := n.host.root.OpenRoot(n.relative())
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		dir = &hostDirectory{root: root}
+	}
+	stat, err := dir.root.Stat(".")
 	if err != nil {
 		return nil, err
 	}
-	defer d.Close()
-	files, err := d.Readdir(-1)
-	if err != nil {
-		return nil, err
+	// Cache only names. Contents and ownership can change without a
+	// directory timestamp change. Rewinding always starts a fresh listing.
+	cached := offset != 0 && dir.names != nil && dir.stat.ModTime().Equal(stat.ModTime()) &&
+		hostInfo(dir.stat, nil).Ctime == hostInfo(stat, nil).Ctime
+	if !cached {
+		file, err := dir.root.Open(".")
+		if err != nil {
+			return nil, err
+		}
+		names, err := file.Readdirnames(-1)
+		file.Close()
+		if err != nil {
+			return nil, err
+		}
+		slices.Sort(names)
+		dir.names, dir.stat = names, stat
 	}
-	out := make([]Entry, 0, len(files))
-	for _, item := range files {
-		out = append(out, Entry{item.Name(), n.host.infoAt(filepath.Join(n.relative(), item.Name()), item)})
+	names := directoryPage(dir.names, offset, count)
+	out := make([]Entry, 0, len(names))
+	for _, name := range names {
+		fi, err := dir.root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			dir.names = nil
+			// Coarse timestamps can hide a deletion. Retry a stale page
+			// once so a missing name cannot masquerade as EOF.
+			if cached {
+				return n.readHostDir(offset, count)
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, Entry{name, n.host.infoIn(dir.root, name, fi)})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }

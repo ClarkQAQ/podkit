@@ -135,9 +135,13 @@ func (m *mount) setOwnerAt(rel string, uid, gid uint32) error {
 }
 
 func (m *mount) infoAt(rel string, fi os.FileInfo) Info {
+	return m.infoIn(m.root, rel, fi)
+}
+
+func (m *mount) infoIn(root *os.Root, rel string, fi os.FileInfo) Info {
 	// Windows exposes the stable file index through a handle, not Lstat.
-	if runtime.GOOS == "windows" && m.owners != "" && fi.Mode()&os.ModeSymlink == 0 {
-		if f, err := m.root.Open(rel); err == nil {
+	if runtime.GOOS == "windows" && (m.owners != "" || root != m.root && rel == ".") && fi.Mode()&os.ModeSymlink == 0 {
+		if f, err := root.Open(rel); err == nil {
 			defer f.Close()
 			return m.info(fi, f)
 		}

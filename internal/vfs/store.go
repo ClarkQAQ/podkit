@@ -346,8 +346,8 @@ func (f *FS) Close() error {
 	defer f.mu.Unlock()
 	err := f.sync()
 	for n := range f.opened {
-		if n.file != nil {
-			err = errors.Join(err, n.file.Close())
+		if e := n.closeHost(); e != nil {
+			err = errors.Join(err, e)
 		}
 		n.closed = true
 	}
@@ -428,9 +428,7 @@ func (f *FS) Reopen(name string, ino uint64, flags int) (*Node, error) {
 	}
 	if n.inode.Ino != ino {
 		delete(f.opened, n)
-		if n.file != nil {
-			n.file.Close()
-		}
+		n.closeHost()
 		return nil, syscall.ESTALE
 	}
 	return n, nil

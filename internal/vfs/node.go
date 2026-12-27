@@ -39,7 +39,7 @@ func (n *Node) Reopen(flags int) (*Node, error) {
 	flags &^= oCreate | oExcl
 	r.flags = flags &^ oTrunc
 	if n.host != nil {
-		r.file = nil
+		r.file, r.hostDir = nil, nil
 		// Verify the identity before truncating a possibly replaced host path.
 		if flags&oTrunc != 0 && flags&3 == 0 {
 			r.flags |= 2
@@ -48,9 +48,7 @@ func (n *Node) Reopen(flags int) (*Node, error) {
 			return nil, err
 		}
 		if r.inode.Ino != n.inode.Ino {
-			if r.file != nil {
-				r.file.Close()
-			}
+			r.closeHost()
 			return nil, syscall.ESTALE
 		}
 		if flags&oTrunc != 0 {
@@ -82,10 +80,7 @@ func (n *Node) Close() error {
 			n.fs.discardTempRoots()
 		}
 	}
-	if n.file != nil {
-		return n.file.Close()
-	}
-	return nil
+	return n.closeHost()
 }
 
 func (n *Node) Sync() error {
@@ -96,6 +91,14 @@ func (n *Node) Sync() error {
 	}
 	if n.file != nil {
 		return n.file.Sync()
+	}
+	if n.hostDir != nil {
+		f, err := n.hostDir.root.Open(".")
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return f.Sync()
 	}
 	return n.fs.sync()
 }
@@ -403,7 +406,8 @@ func (n *Node) Chmod(mode uint32) error {
 		if n.file != nil {
 			return n.file.Chmod(os.FileMode(mode & 0777))
 		}
-		return n.host.root.Chmod(n.relative(), os.FileMode(mode&0777))
+		root, name := n.hostPath()
+		return root.Chmod(name, os.FileMode(mode&0777))
 	}
 	n.inode.Mode = n.inode.Mode&TypeMask | mode&07777
 	n.change()
@@ -438,7 +442,8 @@ func (n *Node) ChownAs(uid, gid int, exempt bool) error {
 		if n.file != nil {
 			return n.file.Chown(uid, gid)
 		}
-		return n.host.root.Lchown(n.relative(), uid, gid)
+		root, name := n.hostPath()
+		return root.Lchown(name, uid, gid)
 	}
 	user, group := n.inode.UID, n.inode.GID
 	if uid >= 0 {
@@ -462,7 +467,8 @@ func (n *Node) Chtimes(atime, mtime int64) error {
 		return err
 	}
 	if n.host != nil {
-		return n.host.root.Chtimes(n.relative(), time.Unix(0, atime), time.Unix(0, mtime))
+		root, name := n.hostPath()
+		return root.Chtimes(name, time.Unix(0, atime), time.Unix(0, mtime))
 	}
 	n.inode.Atime = atime
 	n.inode.Mtime = mtime

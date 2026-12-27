@@ -86,15 +86,16 @@ type volume struct {
 }
 
 type Node struct {
-	guest  *GuestMount
-	alias  string
-	fs     *FS
-	name   string
-	inode  *inode
-	host   *mount
-	file   *os.File
-	flags  int
-	closed bool
+	guest   *GuestMount
+	alias   string
+	fs      *FS
+	name    string
+	inode   *inode
+	host    *mount
+	file    *os.File
+	hostDir *hostDirectory
+	flags   int
+	closed  bool
 }
 
 func New() *FS {
@@ -186,8 +187,9 @@ func (n *Node) Stat() Info {
 			return n.host.info(info, n.file)
 		}
 	} else if n.host != nil {
-		if i, err := n.host.root.Lstat(n.relative()); err == nil {
-			return n.host.infoAt(n.relative(), i)
+		root, name := n.hostPath()
+		if i, err := root.Lstat(name); err == nil {
+			return n.host.infoIn(root, name, i)
 		}
 	}
 	return n.inode.Info
@@ -908,21 +910,13 @@ func (n *Node) ReadDirAt(offset, count int64) ([]Entry, error) {
 	if offset < 0 {
 		return nil, syscall.EINVAL
 	}
-	bounds := func(length int) (int64, int64) {
-		start, end := min(offset, int64(length)), int64(length)
-		if count >= 0 {
-			end = start + min(count, end-start)
-		}
-		return start, end
-	}
 	var entries []Entry
 	if n.host != nil {
-		all, err := n.readHostDir()
+		var err error
+		entries, err = n.readHostDir(offset, count)
 		if err != nil {
 			return nil, err
 		}
-		start, end := bounds(len(all))
-		entries = all[start:end]
 	} else {
 		dir := n.inode.dir
 		if dir == nil || offset >= int64(len(dir.children)) {
@@ -931,17 +925,25 @@ func (n *Node) ReadDirAt(offset, count int64) ([]Entry, error) {
 		if dir.names == nil {
 			dir.names = slices.Sorted(maps.Keys(dir.children))
 		}
-		start, end := bounds(len(dir.names))
-		entries = make([]Entry, end-start)
-		for i, name := range dir.names[start:end] {
+		names := directoryPage(dir.names, offset, count)
+		entries = make([]Entry, len(names))
+		for i, name := range names {
 			entries[i] = Entry{name, dir.children[name].Info}
 		}
 	}
-	// An open directory survives being covered by a new mount or detached.
-	// Only resolve child mounts through a path that still names this mount.
-	parent := n.guestPath()
-	if len(f.mounts) == 0 && len(f.guests) == 0 || f.guestAt(parent) != n.guest || f.mountAt(n.name) != n.host {
+	if len(f.guests) == 0 && (len(f.mounts) == 0 || n.host != nil && len(f.mounts) == 1) {
 		return entries, nil
+	}
+	// Only resolve child mounts while the path still names this directory.
+	parent := n.guestPath()
+	if f.guestAt(parent) != n.guest || f.mountAt(n.name) != n.host {
+		return entries, nil
+	}
+	if n.hostDir != nil {
+		current, err := n.host.root.Lstat(n.relative())
+		if err != nil || !os.SameFile(current, n.hostDir.stat) {
+			return entries, nil
+		}
 	}
 	for i, entry := range entries {
 		child := path.Join(parent, entry.Name)
@@ -955,6 +957,14 @@ func (n *Node) ReadDirAt(offset, count int64) ([]Entry, error) {
 		entries[i].Info = m.inode.Info
 	}
 	return entries, nil
+}
+
+func directoryPage(names []string, offset, count int64) []string {
+	names = names[min(offset, int64(len(names))):]
+	if count >= 0 {
+		names = names[:min(count, int64(len(names)))]
+	}
+	return names
 }
 
 // Mknod registers a device node in the in-memory namespace.

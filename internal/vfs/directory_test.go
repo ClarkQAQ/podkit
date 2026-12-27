@@ -6,9 +6,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func checkDirectory(t *testing.T, f *FS, name string, want ...string) {
@@ -205,6 +207,124 @@ func TestDirectoryIndexMounts(t *testing.T) {
 	check(t, f.Unmount("/source/dir"))
 	checkDirectory(t, f, "/alias", "dir")
 	checkDirectory(t, f, "/alias/dir")
+}
+
+func TestOpenHostDirectoryAfterRename(t *testing.T) {
+	f := New()
+	defer f.Close()
+	host := t.TempDir()
+	before, after := filepath.Join(host, "dir"), filepath.Join(host, "moved")
+	check(t, os.Mkdir(before, 0755))
+	check(t, os.WriteFile(filepath.Join(before, "old"), []byte("before"), 0600))
+	check(t, f.Mount(host, "/mnt", true))
+	d, err := f.Open("/mnt/dir", oDirectory, 0)
+	check(t, err)
+	ino := d.Stat().Ino
+	if err := os.Rename(before, after); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("host does not permit renaming an open directory: %v", err)
+		}
+		t.Fatal(err)
+	}
+	check(t, os.Mkdir(before, 0755))
+	check(t, os.WriteFile(filepath.Join(before, "new"), nil, 0600))
+	check(t, os.WriteFile(filepath.Join(before, "old"), nil, 0600))
+	checkDirectory(t, f, "/mnt/dir", "new", "old")
+	check(t, f.MountGuest(GuestMount{Type: "bind", Source: "/mnt/dir/new", Target: "/mnt/dir/old"}))
+	entries, err := d.ReadDir()
+	check(t, err)
+	if d.Stat().Ino != ino || len(entries) != 1 || entries[0].Name != "old" || entries[0].Size != 6 {
+		t.Fatalf("original directory %d now %d: %v", ino, d.Stat().Ino, entries)
+	}
+	check(t, os.WriteFile(filepath.Join(after, "added"), nil, 0600))
+	entries, err = d.ReadDirAt(0, 1)
+	check(t, err)
+	if len(entries) != 1 || entries[0].Name != "added" {
+		t.Fatal(entries)
+	}
+	check(t, d.Close())
+	if _, err := d.ReadDir(); !errors.Is(err, syscall.EBADF) {
+		t.Fatal(err)
+	}
+}
+
+func TestHostDirectoryPages(t *testing.T) {
+	f := New()
+	defer f.Close()
+	host := t.TempDir()
+	for _, name := range []string{"a", "c", "d"} {
+		check(t, os.WriteFile(filepath.Join(host, name), nil, 0600))
+	}
+	check(t, f.Mount(host, "/mnt", false))
+	pathOnly, err := f.Open("/mnt", oPath|oDirectory, 0)
+	check(t, err)
+	if _, err := pathOnly.ReadDirAt(0, 1); !errors.Is(err, syscall.EBADF) {
+		t.Fatal(err)
+	}
+	check(t, pathOnly.Close())
+	d, err := f.Open("/mnt", oDirectory, 0)
+	check(t, err)
+	defer d.Close()
+	page := func(offset int64, want string, size int64) {
+		t.Helper()
+		entries, err := d.ReadDirAt(offset, 1)
+		check(t, err)
+		if len(entries) != 1 || entries[0].Name != want || entries[0].Size != size {
+			t.Fatalf("offset %d: %v, want %s size %d", offset, entries, want, size)
+		}
+	}
+	page(0, "a", 0)
+	check(t, os.WriteFile(filepath.Join(host, "c"), []byte("abc"), 0600))
+	page(1, "c", 3)
+	check(t, os.WriteFile(filepath.Join(host, "b"), nil, 0600))
+	stamp := time.Unix(1000000000, 0)
+	check(t, os.Chtimes(host, stamp, stamp))
+	page(1, "b", 0)
+	check(t, os.Remove(filepath.Join(host, "a")))
+	check(t, os.Chtimes(host, stamp, stamp))
+	page(0, "b", 0)
+	page(1, "c", 3)
+	check(t, os.Remove(filepath.Join(host, "c")))
+	check(t, os.Chtimes(host, stamp, stamp))
+	page(1, "d", 0)
+	check(t, f.Unmount("/mnt"))
+	page(0, "b", 0)
+	entries, err := d.ReadDirAt(math.MaxInt64, math.MaxInt64)
+	check(t, err)
+	if len(entries) != 0 {
+		t.Fatal(entries)
+	}
+}
+
+func BenchmarkHostDirectoryPage(b *testing.B) {
+	for _, count := range []int{128, 2048} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			f := New()
+			defer f.Close()
+			host := b.TempDir()
+			for i := range count {
+				if err := os.WriteFile(filepath.Join(host, strconv.Itoa(i)), nil, 0600); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := f.Mount(host, "/mnt", true); err != nil {
+				b.Fatal(err)
+			}
+			d, err := f.Open("/mnt", oDirectory, 0)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := d.ReadDirAt(0, 8); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if entries, err := d.ReadDirAt(16, 8); err != nil || len(entries) != 8 {
+					b.Fatal(entries, err)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkDirectoryIndex(b *testing.B) {
