@@ -39,6 +39,30 @@ func TestSignalRestartAndSleep(t *testing.T) {
 	}
 }
 
+func TestARM64FaultInfo(t *testing.T) {
+	p := notificationTask(t)
+	const addr = 0x1234567000
+	if !p.Reserve(addr, 4096) {
+		t.Fatal("reserve")
+	}
+	p.Actions[11] = [4]uint64{0x2000, 4}
+	for _, tc := range []struct {
+		addr uint64
+		code uint32
+	}{{addr + 17, 2}, {addr + 4096, 1}} {
+		p.PC, p.X[31], p.Fault = 0x3000, 0x5000, tc.addr
+		if !p.catchFault(11, p.PC, signalInfo{Code: 1}) {
+			t.Fatal("uncaught fault")
+		}
+		p.deliver()
+		frame := p.X[1]
+		if uint32(p.Uint64(frame+8)) != tc.code || p.Uint64(frame+16) != tc.addr || p.Uint64(frame+machineOff) != tc.addr {
+			t.Fatalf("incorrect SIGSEGV frame for fault at %#x", tc.addr)
+		}
+		p.sigreturn()
+	}
+}
+
 func TestQueuedSignalWait(t *testing.T) {
 	p := notificationTask(t)
 	p.Put64(0x1000, 1<<33)

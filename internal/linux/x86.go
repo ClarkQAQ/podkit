@@ -85,13 +85,7 @@ func (t *task) tickX86(budget int) {
 		case x86.ErrBreakpoint:
 			sig = 5
 		}
-		if t.Actions[sig][0] > 1 && t.Mask&(1<<(sig-1)) == 0 {
-			addr := pc
-			if sig == 11 {
-				addr = t.Fault
-			}
-			info.PID, info.UID = uint32(addr), uint32(addr>>32)
-			t.queueSignal(sig, info)
+		if t.catchFault(sig, pc, info) {
 			return
 		}
 		i, _ := x86.DecodeAt(t.Space, pc)

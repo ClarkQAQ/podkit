@@ -61,6 +61,7 @@ func TestStaticELF(t *testing.T) {
 			}{
 				{"write", hello, "ok\n", Exit{ExitCode: 7}, nil},
 				{"undefined", []uint32{0}, "", Exit{ExitCode: 132, Signal: 4}, arm64.ErrIllegal},
+				{"breakpoint", []uint32{0xd4200000}, "", Exit{ExitCode: 133, Signal: 5}, arm64.ErrBreakpoint},
 				{"unmapped-load", []uint32{0xf9400001}, "", Exit{ExitCode: 139, Signal: 11}, arm64.ErrFault},
 				{"unmapped-jump", []uint32{0xd61f0000}, "", Exit{ExitCode: 139, Signal: 11}, arm64.ErrFault},
 				{"text-store", []uint32{0x10000001, 0xf9000020}, "", Exit{ExitCode: 139, Signal: 11}, arm64.ErrFault},
@@ -133,6 +134,46 @@ func TestExecReusesCodeByContent(t *testing.T) {
 		stats := k.Stats()
 		if err != nil || status.ExitCode != tc.code || stats.Compiled != uint64(tc.compiled) || stats.Native != uint64(2*(i+1)) {
 			t.Fatalf("exec %d exit %+v err %v stats %+v", i, status, err, stats)
+		}
+	}
+}
+
+func TestARM64FaultHandlerReturn(t *testing.T) {
+	for _, interpret := range []bool{false, true} {
+		fs := vfs.New()
+		k, err := New(t.Context(), fs, Options{Interpret: interpret})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer k.Close()
+		for _, tc := range []struct {
+			op  uint32
+			sig int
+		}{{0xd4200000, 5}, {0xf9400001, 11}, {0, 4}} {
+			// rt_sigaction, trap, then exit with the signal number saved by the handler.
+			code := []uint32{
+				0xd2800000 | uint32(tc.sig)<<5, 0x100001e1, 0xd2800002, 0xd2800103,
+				0xd28010c8, 0xd4000001, tc.op, 0xd2800ba8, 0xd4000001,
+				0xf9005c40,                         // str x0, [x2, #184] (saved x0)
+				0xf940dc43, 0x91001063, 0xf900dc43, // advance saved PC by 4
+				0xd65f03c0, 0, 0,
+				0x40009c, 0, 4, 0, 0, 0, 0, 0, // handler at word 9, SA_SIGINFO
+			}
+			if err := fs.WriteFile("/trap", staticELF(t, code), 0755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			p, err := k.Spawn(ctx, Command{Path: "/trap"})
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			p.Stdin.Close()
+			exit, err := p.Wait()
+			cancel()
+			if err != nil || exit != (Exit{ExitCode: tc.sig}) {
+				t.Fatalf("interpret=%v op=%#x: exit %+v, err %v", interpret, tc.op, exit, err)
+			}
 		}
 	}
 }

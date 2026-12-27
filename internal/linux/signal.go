@@ -3,6 +3,8 @@ package linux
 import (
 	"math/bits"
 	"time"
+
+	"github.com/ClarkQAQ/podkit/internal/memory"
 )
 
 type signalInfo struct {
@@ -290,6 +292,23 @@ func (t *task) sigtimedwait(ptr, info, timeout, size uint64) int64 {
 
 func (t *task) signal(sig int) { t.queueSignal(sig, signalInfo{}) }
 
+func (t *task) catchFault(sig int, pc uint64, info signalInfo) bool {
+	if t.Actions[sig][0] <= 1 || t.Mask&(1<<(sig-1)) != 0 {
+		return false
+	}
+	addr := pc
+	if sig == 11 {
+		addr = t.Fault
+		if info.Code == 1 && memory.Valid(addr, 1) && !t.Free(memory.Down(addr), 1) {
+			info.Code = 2 // SEGV_ACCERR
+		}
+	}
+	// si_addr occupies the same union bytes as si_pid and si_uid.
+	info.PID, info.UID = uint32(addr), uint32(addr>>32)
+	t.queueSignal(sig, info)
+	return true
+}
+
 func (t *task) ignored(sig int) bool {
 	handler := t.Actions[sig][0]
 	return handler == 1 || handler == 0 && (sig == 17 || sig == 18 || sig == 23 || sig == 28)
@@ -571,6 +590,9 @@ func (t *task) deliverARM(sig int, info signalInfo, a [4]uint64, sp uint64) {
 	frame := (sp - frameSize) &^ 15
 	b := make([]byte, frameSize)
 	info.encode(sig, b)
+	if (sig == 11 || sig == 7) && info.Code > 0 {
+		le.PutUint64(b[machineOff:], le.Uint64(b[16:]))
+	}
 	for i, v := range t.AltStack {
 		le.PutUint64(b[contextOff+16+i*8:], v)
 	}

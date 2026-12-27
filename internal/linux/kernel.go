@@ -965,11 +965,17 @@ func (t *task) runSerial(quantum int) {
 			return
 		}
 		sig := 4
-		if errors.Is(err, arm64.ErrFault) {
+		switch {
+		case errors.Is(err, arm64.ErrBreakpoint):
+			sig = 5
+		case errors.Is(err, arm64.ErrFault):
 			if t.handlePageFault(false) {
 				return
 			}
 			sig = 11
+		}
+		if t.catchFault(sig, pc, signalInfo{Code: 1}) {
+			return
 		}
 		t.exit(128+sig, sig, fmt.Errorf("%s: %w at pc=%#x opcode=%08x address=%#x", t.Exe, err, pc, op, t.Fault))
 		return
