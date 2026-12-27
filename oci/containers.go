@@ -57,30 +57,54 @@ func readBinding(dir string) (binding, name.Digest, error) {
 
 // ListContainers returns all named containers in name order, including stopped ones.
 func ListContainers(home storage.Home) ([]ContainerInfo, error) {
-	return listContainers(home, true)
+	return ListContainersWithOptions(home, ContainerListOptions{})
 }
 
 // ListContainerStatuses skips measuring writable layers.
 func ListContainerStatuses(home storage.Home) ([]ContainerInfo, error) {
-	return listContainers(home, false)
+	return ListContainersWithOptions(home, ContainerListOptions{SkipSize: true})
 }
 
-func listContainers(home storage.Home, size bool) ([]ContainerInfo, error) {
-	home, err := home.Managed()
+// ContainerListOptions selects which containers and writable layer sizes to return.
+type ContainerListOptions struct {
+	Platform    string
+	RunningOnly bool
+	SkipSize    bool
+}
+
+// ListContainersWithOptions measures only matching containers, in name order.
+func ListContainersWithOptions(home storage.Home, opts ContainerListOptions) ([]ContainerInfo, error) {
+	platform, err := requestedPlatform(opts.Platform)
+	if err != nil {
+		return nil, err
+	}
+	home, err = home.Managed()
 	if err != nil {
 		return nil, err
 	}
 	var containers []ContainerInfo
 	err = withStoreReadLock(home.Path("oci"), func() error {
-		var err error
-		containers, err = listBindings(home)
+		bindings, err := listBindings(home)
 		if err != nil {
 			return err
 		}
-		for i := range containers {
-			if err := containers[i].readDisk(size); err != nil {
+		containers = bindings[:0]
+		for _, c := range bindings {
+			if platform != "" && c.Platform != platform {
+				continue
+			}
+			if err := c.readStatus(); err != nil {
 				return err
 			}
+			if opts.RunningOnly && !c.Running {
+				continue
+			}
+			if !opts.SkipSize {
+				if err := c.measureSize(); err != nil {
+					return err
+				}
+			}
+			containers = append(containers, c)
 		}
 		return nil
 	})
@@ -134,7 +158,10 @@ func inspectContainer(home storage.Home, name string, size bool) (ContainerInfo,
 		if err != nil {
 			return err
 		}
-		return c.readDisk(size)
+		if err := c.readStatus(); err != nil || !size {
+			return err
+		}
+		return c.measureSize()
 	})
 	return c, err
 }
@@ -166,12 +193,13 @@ func containerBinding(home storage.Home, name string) (ContainerInfo, error) {
 	return ContainerInfo{Name: name, Platform: b.Platform, Reference: b.Reference, Digest: b.Digest, Dir: dir, Created: meta.ModTime()}, nil
 }
 
-func (c *ContainerInfo) readDisk(size bool) error {
+func (c *ContainerInfo) readStatus() error {
 	var err error
 	c.Running, err = vfs.DiskInUse(filepath.Join(c.Dir, "root.ugfs"))
-	if err != nil || !size {
-		return err
-	}
+	return err
+}
+
+func (c *ContainerInfo) measureSize() error {
 	entries, err := os.ReadDir(c.Dir)
 	if err != nil {
 		return err

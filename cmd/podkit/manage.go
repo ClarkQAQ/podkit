@@ -166,11 +166,9 @@ func (o listOptions) printImages(out io.Writer, home storage.Home) error {
 }
 
 func (o listOptions) printContainers(out io.Writer, home storage.Home) error {
-	list := oci.ListContainers
-	if o.quiet {
-		list = oci.ListContainerStatuses
-	}
-	containers, err := list(home)
+	containers, err := oci.ListContainersWithOptions(home, oci.ContainerListOptions{
+		Platform: o.platform, RunningOnly: !o.all, SkipSize: o.quiet,
+	})
 	if err != nil {
 		return err
 	}
@@ -178,9 +176,6 @@ func (o listOptions) printContainers(out io.Writer, home storage.Home) error {
 		fmt.Fprintln(out, "NAME\tIMAGE\tIMAGE ID\tSTATUS\tNETWORK\tIP\tSIZE\tPORTS\tPLATFORM")
 	}
 	for _, c := range containers {
-		if !o.all && !c.Running || o.platform != "" && o.platform != c.Platform {
-			continue
-		}
 		if o.quiet {
 			fmt.Fprintln(out, c.Name)
 			continue

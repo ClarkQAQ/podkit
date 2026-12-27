@@ -29,6 +29,10 @@ func TestContainerManagement(t *testing.T) {
 		c.Dir != home.Path("containers/demo") || c.Created.IsZero() || !c.Running || c.Size == 0 {
 		t.Fatalf("open container: %+v, %v", c, err)
 	}
+	running, err := ListContainersWithOptions(home, ContainerListOptions{RunningOnly: true, Platform: c.Platform})
+	if err != nil || len(running) != 1 || running[0] != c {
+		t.Fatalf("running container list: %+v, %v", running, err)
+	}
 	status, err := ContainerStatus(home, "demo")
 	c.Size = 0
 	if err != nil || status != c {
@@ -45,6 +49,9 @@ func TestContainerManagement(t *testing.T) {
 	}
 	if err := vm.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if list, err := ListContainersWithOptions(home, ContainerListOptions{RunningOnly: true}); err != nil || len(list) != 0 {
+		t.Fatalf("running list after stop: %+v, %v", list, err)
 	}
 	if err := RenameContainer(home, "demo", "renamed"); err != nil {
 		t.Fatal(err)
@@ -89,8 +96,8 @@ func TestContainerDiscovery(t *testing.T) {
 	if _, err := os.Stat(string(home)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("listing created a store: %v", err)
 	}
-	b := binding{Version: bindingVersion, Platform: "linux/arm64", Reference: "alpine:3.22", Digest: "sha256:" + strings.Repeat("a", 64)}
-	for _, name := range []string{"zulu", "alpha"} {
+	for name, platform := range map[string]string{"zulu": "linux/arm64", "alpha": "linux/amd64"} {
+		b := binding{Version: bindingVersion, Platform: platform, Reference: "alpine:3.22", Digest: "sha256:" + strings.Repeat("a", 64)}
 		if err := createContainer(home.Path("containers/"+name), b); err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +114,15 @@ func TestContainerDiscovery(t *testing.T) {
 		list[0].Reference != "index.docker.io/library/alpine:3.22" || list[1].Size != 6 {
 		t.Fatalf("container store: %+v %v", list, err)
 	}
+	filtered, err := ListContainersWithOptions(home, ContainerListOptions{Platform: "arm64"})
+	if err != nil || len(filtered) != 1 || filtered[0] != list[1] {
+		t.Fatalf("platform filter: %+v %v", filtered, err)
+	}
 	list[1].Size = 0
+	filtered, err = ListContainersWithOptions(home, ContainerListOptions{Platform: "arm64", SkipSize: true})
+	if err != nil || len(filtered) != 1 || filtered[0] != list[1] {
+		t.Fatalf("platform status: %+v %v", filtered, err)
+	}
 	statuses, err := ListContainerStatuses(home)
 	if err != nil || len(statuses) != 2 || statuses[0] != list[0] || statuses[1] != list[1] {
 		t.Fatalf("container statuses: %+v %v", statuses, err)
@@ -178,6 +193,18 @@ func BenchmarkContainerStatus(b *testing.B) {
 			for b.Loop() {
 				if _, err := inspectContainer(home, "test", size); err != nil {
 					b.Fatal(err)
+				}
+			}
+		})
+	}
+	for name, opts := range map[string]ContainerListOptions{
+		"stopped":       {RunningOnly: true},
+		"otherPlatform": {Platform: "amd64"},
+	} {
+		b.Run(name, func(b *testing.B) {
+			for b.Loop() {
+				if list, err := ListContainersWithOptions(home, opts); err != nil || len(list) != 0 {
+					b.Fatal(list, err)
 				}
 			}
 		})
