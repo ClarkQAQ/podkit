@@ -98,30 +98,45 @@ func digest(parts ...any) string {
 	return fmt.Sprintf("%x", sum.Sum(nil))
 }
 
+func (b *builder) readIndex(path string) ([]byte, error) {
+	if b.NoCache {
+		return nil, nil
+	}
+	var data []byte
+	err := filelock.WithStore(b.cache, os.O_RDWR, func() error {
+		var err error
+		data, err = os.ReadFile(path)
+		return err
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return data, err
+}
+
+func (b *builder) writeIndex(path string, data []byte) error {
+	return filelock.WithStore(b.cache, os.O_RDWR, func() error {
+		return os.WriteFile(path, data, 0600)
+	})
+}
+
 // A cache entry points to an immutable checkpoint. An execution can produce
 // a different result with --no-cache, so give it a new identity. Other builds
 // can still open the old checkpoint until the next prune.
 func (b *builder) cached(s *stage, step, input string, execute func(*vfs.FS) error) error {
 	key := digest("podkit-build-v2", b.Platform, s.parent, step, s.config, s.args, input)
 	index := filepath.Join(b.cache, "steps", key)
-	if !b.NoCache {
-		var id []byte
-		err := filelock.WithStore(b.cache, os.O_RDWR, func() error {
-			var err error
-			id, err = os.ReadFile(index)
-			return err
-		})
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if len(id) == 16 {
-			parent := fmt.Sprintf("%x", id)
-			file := index + "-" + parent
-			if _, err := os.Stat(file); err == nil {
-				s.overlay, s.parent, s.fs = file, parent, nil
-				fmt.Fprintln(b.Output, "  CACHED")
-				return nil
-			}
+	id, err := b.readIndex(index)
+	if err != nil {
+		return err
+	}
+	if len(id) == 16 {
+		parent := fmt.Sprintf("%x", id)
+		file := index + "-" + parent
+		if _, err := os.Stat(file); err == nil {
+			s.overlay, s.parent, s.fs = file, parent, nil
+			fmt.Fprintln(b.Output, "  CACHED")
+			return nil
 		}
 	}
 	fs, err := s.files()
@@ -134,8 +149,8 @@ func (b *builder) cached(s *stage, step, input string, execute func(*vfs.FS) err
 	if err := b.ctx.Err(); err != nil {
 		return err
 	}
-	var id [16]byte
-	rand.Read(id[:])
+	id = make([]byte, 16)
+	rand.Read(id)
 	parent := fmt.Sprintf("%x", id)
 	file := index + "-" + parent
 	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -144,9 +159,7 @@ func (b *builder) cached(s *stage, step, input string, execute func(*vfs.FS) err
 	}
 	err = errors.Join(fs.WriteOverlay(f), f.Close(), b.ctx.Err())
 	if err == nil {
-		err = filelock.WithStore(b.cache, os.O_RDWR, func() error {
-			return os.WriteFile(index, id[:], 0600)
-		})
+		err = b.writeIndex(index, id)
 	}
 	if err != nil {
 		os.Remove(file)

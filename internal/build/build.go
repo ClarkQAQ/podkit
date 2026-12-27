@@ -44,6 +44,7 @@ type builder struct {
 	cache   string
 	images  map[string]*oci.Image
 	source  *vfs.FS
+	copyBuf []byte
 	managed string
 	ignore  *patternmatcher.PatternMatcher
 	lex     *shell.Lex
@@ -125,6 +126,26 @@ func Build(ctx context.Context, opts Options) (*oci.Image, error) {
 	if err != nil {
 		return nil, err
 	}
+	return b.export(s)
+}
+
+func (b *builder) export(s *stage) (*oci.Image, error) {
+	// A metadata-only instruction changes the image without changing the
+	// filesystem checkpoint. Tags can be applied to either result.
+	key := digest("podkit-export-v1", b.Platform, s.parent, s.config)
+	index := filepath.Join(b.cache, "steps", "export-"+key)
+	id, err := b.readIndex(index)
+	if err != nil {
+		return nil, err
+	}
+	if len(id) != 0 {
+		if _, err := v1.NewHash(string(id)); err == nil {
+			img, err := oci.TagImage(b.ctx, b.Home, string(id), b.Platform, b.Tags)
+			if !errors.Is(err, os.ErrNotExist) {
+				return img, err
+			}
+		}
+	}
 	fs, err := s.files()
 	if err != nil {
 		return nil, err
@@ -136,9 +157,13 @@ func Build(ctx context.Context, opts Options) (*oci.Image, error) {
 		defer close(done)
 		w.CloseWithError(fs.WriteTar(w))
 	}()
-	img, err := oci.Publish(ctx, b.Home, b.Platform, b.Tags, s.config, r)
+	img, err := oci.Publish(b.ctx, b.Home, b.Platform, b.Tags, s.config, r)
 	r.Close()
 	<-done
+	if err == nil {
+		// Publication already succeeded. An index failure only costs a re-export.
+		_ = b.writeIndex(index, []byte(img.Digest()))
+	}
 	return img, err
 }
 

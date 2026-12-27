@@ -18,20 +18,24 @@ import (
 	"github.com/moby/buildkit/frontend/dockerfile/instructions"
 )
 
-// Only exported fields enter the COPY cache key. Capture data and metadata in
-// the same pass so the key always describes the bytes written to the stage.
+// Only exported fields enter the COPY cache key. Large files are streamed
+// again on a miss and checked against the digest used for the lookup.
 type copyEntry struct {
 	Name, Link     string
 	Mode, UID, GID uint32
 	Hardlink       string
 	Hash           [sha256.Size]byte
 	data           []byte
+	source         *vfs.FS
+	file           string
+	size           int64
 	mtime          int64
 }
 
 type copyInput struct {
 	Name    string
 	Entries []copyEntry
+	unpack  bool
 }
 
 func (b *builder) copy(s *stage, src *vfs.FS, step string, c instructions.SourcesAndDest, chown, chmod string, unpack bool) error {
@@ -61,7 +65,7 @@ func (b *builder) copy(s *stage, src *vfs.FS, step string, c instructions.Source
 		}
 		before := len(inputs)
 		for _, name := range names {
-			input := copyInput{Name: name}
+			input := copyInput{Name: name, unpack: unpack}
 			err := b.collect(src, path.Join(root, name), name, "", &input, map[uint64]string{})
 			if err != nil {
 				return fmt.Errorf("%s: %w", name, err)
@@ -114,7 +118,7 @@ func (b *builder) copy(s *stage, src *vfs.FS, step string, c instructions.Source
 				if chmod != "" {
 					e.Mode = e.Mode&vfs.TypeMask | uint32(mode)
 				}
-				if err := e.write(fs, base); err != nil {
+				if err := b.writeEntry(fs, base, e); err != nil {
 					return fmt.Errorf("%s: %w", path.Join(base, e.Name), err)
 				}
 			}
@@ -211,9 +215,15 @@ func (b *builder) collect(fs *vfs.FS, file, name, rel string, input *copyInput, 
 				links[st.Ino] = rel
 			}
 		}
-		if e.Hardlink == "" {
+		if e.Hardlink != "" {
+			break
+		}
+		if st.Size <= copyBufferSize || input.unpack && rel == "" {
 			e.data, err = fs.ReadFile(file)
 			e.Hash = sha256.Sum256(e.data)
+		} else {
+			e.source, e.file, e.size = fs, file, st.Size
+			e.Hash, err = b.streamFile(e, nil)
 		}
 	case vfs.Symlink:
 		e.Link, err = fs.Readlink(file)
@@ -228,7 +238,46 @@ func (b *builder) collect(fs *vfs.FS, file, name, rel string, input *copyInput, 
 	return nil
 }
 
-func (e copyEntry) write(fs *vfs.FS, base string) error {
+const copyBufferSize = 64 << 10
+
+func (b *builder) streamFile(e copyEntry, dst *vfs.Node) ([sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	src, err := e.source.Open(e.file, 0, 0)
+	if err != nil {
+		return sum, err
+	}
+	defer src.Close()
+	if b.copyBuf == nil {
+		b.copyBuf = make([]byte, copyBufferSize)
+	}
+	h := sha256.New()
+	if src.Stat().Size != e.size {
+		return sum, fmt.Errorf("source %s changed during copy", e.file)
+	}
+	for off := int64(0); off < e.size; {
+		if err := b.ctx.Err(); err != nil {
+			return sum, err
+		}
+		buf := b.copyBuf[:min(e.size-off, copyBufferSize)]
+		if _, err := src.ReadAt(buf, off); err != nil {
+			return sum, err
+		}
+		h.Write(buf)
+		if dst != nil {
+			if _, err := dst.WriteAt(buf, off); err != nil {
+				return sum, err
+			}
+		}
+		off += int64(len(buf))
+	}
+	h.Sum(sum[:0])
+	if src.Stat().Size != e.size || dst != nil && sum != e.Hash {
+		return sum, fmt.Errorf("source %s changed during copy", e.file)
+	}
+	return sum, nil
+}
+
+func (b *builder) writeEntry(fs *vfs.FS, base string, e copyEntry) error {
 	dst := path.Join(base, e.Name)
 	kind := e.Mode & vfs.TypeMask
 	if kind == vfs.Directory {
@@ -264,6 +313,11 @@ func (e copyEntry) write(fs *vfs.FS, base string) error {
 	n, err := fs.Lookup(dst, false)
 	if err != nil {
 		return err
+	}
+	if e.source != nil {
+		if _, err := b.streamFile(e, n); err != nil {
+			return err
+		}
 	}
 	if err := n.Chown(int(e.UID), int(e.GID)); err != nil {
 		return err

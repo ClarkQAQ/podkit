@@ -23,7 +23,7 @@ import (
 	"github.com/moby/buildkit/frontend/dockerfile/instructions"
 )
 
-func put(t *testing.T, dir, name, contents string) {
+func put(t testing.TB, dir, name, contents string) {
 	t.Helper()
 	path := filepath.Join(dir, name)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -379,5 +379,109 @@ func TestBuildCheckpointRefresh(t *testing.T) {
 			t.Fatal(err)
 		}
 		verifyFile(t, fs, "/out", want)
+	}
+}
+
+func TestBuildExportCache(t *testing.T) {
+	opts := Options{Home: storage.Home(t.TempDir()), Context: t.TempDir(), Platform: "linux/arm64"}
+	build := func(export bool) string {
+		t.Helper()
+		var out bytes.Buffer
+		opts.Output = &out
+		img, err := Build(t.Context(), opts)
+		if err != nil {
+			t.Fatalf("%s\n%v", &out, err)
+		}
+		defer img.Close()
+		if img.Platform() != opts.Platform || strings.Contains(out.String(), "Exporting image") != export {
+			t.Fatalf("expected export=%t for %s, got %s\n%s", export, opts.Platform, img.Platform(), &out)
+		}
+		for _, tag := range opts.Tags {
+			info, err := oci.InspectImagePlatform(opts.Home, tag, opts.Platform)
+			if err != nil || info.Digest != img.Digest() {
+				t.Fatalf("tag %s: %+v, %v", tag, info, err)
+			}
+		}
+		return img.Digest()
+	}
+	const recipe = "FROM scratch\nCMD [\"first\"]\n"
+	put(t, opts.Context, "Dockerfile", recipe)
+	first := build(true)
+	opts.Tags = []string{"local/cache:test", "local/cache:latest"}
+	if build(false) != first {
+		t.Fatal("retagging changed the image")
+	}
+	put(t, opts.Context, "Dockerfile", "FROM scratch\nCMD [\"second\"]\n")
+	if build(true) == first {
+		t.Fatal("metadata-only change reused the previous image")
+	}
+	put(t, opts.Context, "Dockerfile", recipe)
+	if build(false) != first {
+		t.Fatal("original image was not restored")
+	}
+	opts.Platform = "linux/amd64"
+	if build(true) == first {
+		t.Fatal("reused another platform's image")
+	}
+	opts.Platform = "linux/arm64"
+	if _, err := oci.RemoveImage(opts.Home, first); err != nil {
+		t.Fatal(err)
+	}
+	if build(true) != first {
+		t.Fatal("re-export after removal changed the digest")
+	}
+	opts.NoCache = true
+	build(true)
+	opts.NoCache = false
+	build(false)
+}
+
+func TestCopyLargeFile(t *testing.T) {
+	dir := t.TempDir()
+	data := strings.Repeat("a", 2*copyBufferSize+1)
+	put(t, dir, "input", data)
+	b := &builder{ctx: t.Context(), source: vfs.New()}
+	defer b.source.Close()
+	if err := b.source.Mount(dir, "/context", true); err != nil {
+		t.Fatal(err)
+	}
+	var input copyInput
+	if err := b.collect(b.source, "/context/input", "/input", "", &input, map[uint64]string{}); err != nil {
+		t.Fatal(err)
+	}
+	entry := input.Entries[0]
+	if entry.data != nil {
+		t.Fatal("cache lookup retained the file contents")
+	}
+	fs := vfs.New()
+	defer fs.Close()
+	if err := b.writeEntry(fs, "/out", entry); err != nil {
+		t.Fatal(err)
+	}
+	verifyFile(t, fs, "/out", data)
+	for _, changed := range []string{data[:len(data)-1] + "b", data + "b", data[:copyBufferSize]} {
+		put(t, dir, "input", changed)
+		if err := b.writeEntry(fs, "/out", entry); err == nil || !strings.Contains(err.Error(), "changed during copy") {
+			t.Fatalf("copied different bytes under the original digest: %v", err)
+		}
+	}
+}
+
+func BenchmarkBuildCachedCopy(b *testing.B) {
+	opts := Options{Home: storage.Home(b.TempDir()), Context: b.TempDir()}
+	const size = 8 << 20
+	put(b, opts.Context, "Dockerfile", "FROM scratch\nCOPY data /data\n")
+	put(b, opts.Context, "data", strings.Repeat("a", size))
+	build := func() {
+		img, err := Build(b.Context(), opts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		img.Close()
+	}
+	build()
+	b.SetBytes(size)
+	for b.Loop() {
+		build()
 	}
 }
