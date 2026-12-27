@@ -3,6 +3,7 @@ package local
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 
+	"github.com/ClarkQAQ/podkit/internal/filelock"
 	"github.com/ClarkQAQ/podkit/network"
 	"github.com/ClarkQAQ/podkit/storage"
 )
@@ -230,5 +232,78 @@ func TestTransportLeaseChange(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("missing packet for current lease")
+	}
+}
+
+func TestCachedLookupValidatesLease(t *testing.T) {
+	home, a, old := transportPair(t)
+	lookup := func(want netip.Addr) {
+		t.Helper()
+		ips, ok, err := a.LookupIPv4(t.Context(), "Api.Mesh.")
+		if err != nil || !ok || !slices.Equal(ips, []netip.Addr{want}) {
+			t.Fatalf("want %v, got %v, %v, %v", want, ips, ok, err)
+		}
+	}
+	lookup(old.Address())
+	// A valid cached peer can be resolved while another network is changing.
+	done := make(chan error, 1)
+	err := withLock(home.Path("networks"), func() error {
+		go func() {
+			ips, ok, err := a.LookupIPv4(t.Context(), "web")
+			if err == nil && (!ok || !slices.Equal(ips, []netip.Addr{old.Address()})) {
+				err = fmt.Errorf("cached peer: %v, %t", ips, ok)
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(3 * time.Second):
+			return fmt.Errorf("cached lookup took the network lock")
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := JoinContainer(home, "mesh", "new", netip.MustParseAddr("10.89.1.42"), "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	lookup(next.Address())
+	if ips, _, err := a.LookupIPv4(t.Context(), "web"); len(ips) != 0 || err != nil {
+		t.Fatalf("stale name: %v, %v", ips, err)
+	}
+}
+
+func TestCloseDuringLeaseProbe(t *testing.T) {
+	_, _, peer := transportPair(t)
+	probe, err := filelock.OpenLease(peer.lease.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if free, err := filelock.TrySharedLease(probe); err != nil || free {
+		t.Fatalf("active lease: free=%v err=%v", free, err)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCachedLookupAfterCrash(t *testing.T) {
+	_, a, old := transportPair(t)
+	if ips, _, err := a.LookupIPv4(t.Context(), "api"); err != nil || len(ips) != 1 {
+		t.Fatal(ips, err)
+	}
+	// Leave the lease file behind, as a worker that exited without cleanup would.
+	if err := old.lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if ips, _, err := a.LookupIPv4(t.Context(), "api"); err != nil || len(ips) != 0 {
+		t.Fatalf("abandoned lease: %v, %v", ips, err)
 	}
 }

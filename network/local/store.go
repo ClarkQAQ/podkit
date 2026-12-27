@@ -419,11 +419,11 @@ type record struct {
 // A live endpoint keeps its lease locked. Process exit releases the lock
 // even after a crash, so the next reader can reclaim its IP and names.
 func readLease(path string) (Member, error) {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	f, err := filelock.OpenLease(path)
 	if err != nil {
 		return Member{}, err
 	}
-	free, err := filelock.TryLease(f)
+	free, err := filelock.TrySharedLease(f)
 	if err != nil || free {
 		f.Close()
 		if err != nil {

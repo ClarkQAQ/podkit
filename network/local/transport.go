@@ -7,9 +7,10 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
+
+	"github.com/ClarkQAQ/podkit/internal/filelock"
 )
 
 // Each datagram carries the destination and source lease IDs followed by
@@ -50,9 +51,8 @@ func (t *Endpoint) SetReceiver(f func([]byte)) {
 	t.mu.Unlock()
 }
 
-// Called under mu. DNS always refreshes the table. Established flows reuse
-// it until expiry or a packet from a new lease arrives.
-func (t *Endpoint) refresh() ([]Member, error) {
+// Called under mu. A lease's names and address are immutable for its lifetime.
+func (t *Endpoint) refresh() error {
 	var live []Member
 	err := withLock(filepath.Dir(t.dir), func() error {
 		var err error
@@ -60,11 +60,28 @@ func (t *Endpoint) refresh() ([]Member, error) {
 		return err
 	})
 	t.peers = make(map[netip.Addr]Member, len(live))
+	t.names = make(map[string]netip.Addr, len(live))
 	for _, m := range live {
 		t.peers[m.Address] = m
+		t.names[strings.ToLower(m.Name)] = m.Address
+		for _, alias := range m.Aliases {
+			t.names[strings.ToLower(alias)] = m.Address
+		}
 	}
 	t.expires = time.Now().Add(500 * time.Millisecond)
-	return live, err
+	return err
+}
+
+// Check just the cached lease, including after an unclean exit. Shared
+// probes never make an abandoned lease look owned to another reader.
+func (t *Endpoint) live(token string) bool {
+	f, err := filelock.OpenLease(filepath.Join(t.dir, token+".lease"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	free, err := filelock.TrySharedLease(f)
+	return err == nil && !free
 }
 
 func (t *Endpoint) LookupIPv4(ctx context.Context, name string) ([]netip.Addr, bool, error) {
@@ -73,17 +90,27 @@ func (t *Endpoint) LookupIPv4(ctx context.Context, name string) ([]netip.Addr, b
 	}
 	query := strings.ToLower(strings.TrimSuffix(name, "."))
 	short := strings.TrimSuffix(query, t.suffix)
-	t.mu.Lock()
-	members, err := t.refresh()
-	t.mu.Unlock()
-	if err != nil {
-		return nil, true, err
-	}
-	matches := func(s string) bool { return strings.EqualFold(s, short) || strings.EqualFold(s, query) }
-	for _, m := range members {
-		if matches(m.Name) || slices.ContainsFunc(m.Aliases, matches) {
-			return []netip.Addr{m.Address}, true, nil
+	lookup := func() Member {
+		addr, ok := t.names[short]
+		if !ok {
+			addr = t.names[query]
 		}
+		return t.peers[addr]
+	}
+	t.mu.Lock()
+	m := lookup()
+	t.mu.Unlock()
+	if m.token == "" || !t.live(m.token) {
+		t.mu.Lock()
+		err := t.refresh()
+		m = lookup()
+		t.mu.Unlock()
+		if err != nil {
+			return nil, true, err
+		}
+	}
+	if m.token != "" {
+		return []netip.Addr{m.Address}, true, nil
 	}
 	return nil, short != query || !strings.Contains(query, "."), nil
 }

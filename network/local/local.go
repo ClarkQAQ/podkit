@@ -129,6 +129,7 @@ type Endpoint struct {
 	mu      sync.Mutex
 	receive func([]byte)
 	peers   map[netip.Addr]Member
+	names   map[string]netip.Addr
 	expires time.Time
 
 	done chan struct{}
