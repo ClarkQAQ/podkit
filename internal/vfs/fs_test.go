@@ -71,6 +71,39 @@ func TestNamespace(t *testing.T) {
 		t.Fatal(buf)
 	}
 }
+func TestReopenRegular(t *testing.T) {
+	f := New()
+	defer f.Close()
+	check(t, f.Mount(t.TempDir(), "/data", false))
+	for _, name := range []string{"/file", "/data/file"} {
+		check(t, f.WriteFile(name, []byte("original"), 0600))
+		n, err := f.Open(name, 2, 0)
+		check(t, err)
+		if name == "/file" {
+			check(t, f.Remove(name, false))
+			check(t, f.WriteFile(name, []byte("replacement"), 0600))
+		}
+		path, err := n.Reopen(oPath | oTrunc)
+		check(t, err)
+		check(t, n.Close())
+		if path.Stat().Size != 8 {
+			t.Fatalf("O_PATH truncated %s", name)
+		}
+		reader, err := path.Reopen(oTrunc)
+		check(t, err)
+		check(t, path.Close())
+		if reader.Stat().Size != 0 {
+			t.Fatalf("O_TRUNC did not truncate %s", name)
+		}
+		if _, err := reader.WriteAt([]byte("x"), 0); !errors.Is(err, syscall.EBADF) {
+			t.Fatalf("read-only write to %s: %v", name, err)
+		}
+		check(t, reader.Close())
+	}
+	checkFile(t, f, "/file", "replacement")
+	checkFile(t, f, "/data/file", "")
+}
+
 func TestLinuxPathErrors(t *testing.T) {
 	f := New()
 	defer f.Close()

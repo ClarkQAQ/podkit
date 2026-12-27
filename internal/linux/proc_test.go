@@ -65,6 +65,55 @@ func TestDevFDProcessSubstitution(t *testing.T) {
 	}
 }
 
+func TestProcReopenMemfd(t *testing.T) {
+	p := notificationTask(t)
+	p.Write(0x1000, []byte("region\x00"))
+	p.Write(0x1100, []byte("/proc/self/fd/0\x00"))
+	checkCall(t, p, 0, 279, 0x1000, 2)
+	checkCall(t, p, 6, 64, 0, 0x1000, 6)
+	checkCall(t, p, 1, 56, atCWD, 0x1100, cloexec)
+	checkCall(t, p, 0, 25, 1, 3)
+	checkCall(t, p, 2, 25, 0, 3)
+	checkCall(t, p, 1, 25, 1, 1)
+	checkCall(t, p, 6, 63, 1, 0x1200, 6)
+	checkCall(t, p, -9, 64, 1, 0x1200, 6)
+	checkCall(t, p, -13, 222, 0, 6, 3, 1, 1)
+	checkCall(t, p, -1, 25, 1, 1033, sealGrow)
+	checkCall(t, p, 0, 25, 0, 1033, sealShrink)
+	checkCall(t, p, sealShrink, 25, 1, 1034)
+	checkCall(t, p, -1, 56, atCWD, 0x1100, 0x202)
+	p = restoreIPC(t, p).tasks[p.ID]
+	checkCall(t, p, 0, 25, 0, 1033, sealGrow)
+	checkCall(t, p, 0, 57, 0)
+	checkCall(t, p, sealShrink|sealGrow, 25, 1, 1034)
+	checkCall(t, p, 6, 67, 1, 0x1200, 6, 0)
+	var data [6]byte
+	if !p.Read(0x1200, data[:]) || string(data[:]) != "region" {
+		t.Fatalf("reopened memfd contains %q", data)
+	}
+}
+
+func TestProcSelfExec(t *testing.T) {
+	p := notificationTask(t)
+	image := staticELF(t, []uint32{0xd2800000, 0xd2800ba8, 0xd4000001})
+	if err := p.FS.WriteFile("/tmp/bin", image, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.FS.Symlink("bin", "/tmp/alias"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.exec("/tmp/alias", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if p.Exe != "/tmp/bin" {
+		t.Fatalf("exe = %s", p.Exe)
+	}
+	addr := p.X[31] - 64
+	p.Write(addr, []byte("/proc/self/exe\x00"))
+	checkCall(t, p, -40, 281, atCWD, addr, 0, 0, atNoFollow)
+	checkCall(t, p, resume, 221, addr, 0, 0)
+}
+
 func TestProcTaskFiles(t *testing.T) {
 	p := notificationTask(t)
 	defer clear(p.tasks)
@@ -74,10 +123,16 @@ func TestProcTaskFiles(t *testing.T) {
 	if !p.Put64(0x1000, 1) || !p.Stack(0x8000, memory.PageSize) || !p.Reserve(0xa000, 2*memory.PageSize) {
 		t.Fatal("memory")
 	}
+	if taskDir, ok := p.lookupProc("/proc/self/task"); !ok || taskDir.info(true).Nlink != 3 {
+		t.Fatal("single-threaded task directory should have three links")
+	}
 	thread := &task{Kernel: p.Kernel, Space: p.Space, taskState: p.taskState, waiting: true}
 	thread.ID, thread.Parent, thread.CPUTime, thread.ExitedCPU = 2, 1, 3*clockTick, 0
 	copy(thread.Comm[:], "worker")
 	p.tasks[2] = thread
+	if taskDir, ok := p.lookupProc("/proc/self/task/"); !ok || taskDir.info(true).Nlink != 4 {
+		t.Fatal("task directory must count both threads in addition to . and ..")
+	}
 	for name, want := range map[string]string{
 		"/proc/self/statm":       "7 1 0 0 0 5 0\n",
 		"/proc/1/cmdline":        "test\x00two words\x00",
