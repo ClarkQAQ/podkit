@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ClarkQAQ/podkit"
 
@@ -200,8 +201,16 @@ func publishImage(dir, stage string, digest v1.Hash) error {
 }
 
 func cacheImage(ctx context.Context, dir string, digest v1.Hash, refs []name.Reference, platform string, multi bool, report func(Progress), load func() (archiveSource, error)) (*image, error) {
+	lease, err := imageLease(ctx, dir, digest)
+	if err != nil {
+		return nil, err
+	}
 	var stage string
-	if _, err := cachedImage(dir, digest.String()); errors.Is(err, os.ErrNotExist) {
+	if lease != nil {
+		defer lease.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		tmp := filepath.Join(dir, "tmp")
 		if err := os.MkdirAll(tmp, 0755); err != nil {
 			return nil, err
@@ -215,11 +224,19 @@ func cacheImage(ctx context.Context, dir string, digest v1.Hash, refs []name.Ref
 		if err != nil {
 			return nil, err
 		}
+		if notify := report; notify != nil {
+			var calls atomic.Uint64
+			pullCallbacks.Store(lease, &calls)
+			defer pullCallbacks.Delete(lease)
+			report = func(p Progress) {
+				calls.Add(1)
+				notify(p)
+				calls.Add(1)
+			}
+		}
 		if err := stageImage(ctx, stage, src, platform, report); err != nil {
 			return nil, err
 		}
-	} else if err != nil {
-		return nil, err
 	}
 	return commitImage(ctx, dir, stage, digest, refs, platform, multi, nil)
 }

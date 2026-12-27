@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ClarkQAQ/podkit"
 	"github.com/ClarkQAQ/podkit/internal/testguest"
@@ -63,6 +64,36 @@ func TestPullProgress(t *testing.T) {
 	want := []PullStage{Pulling, Downloading, LayerComplete, Downloading, LayerComplete, Merging, PullComplete}
 	if got := slices.Compact(stages); !slices.Equal(got, want) {
 		t.Fatalf("pull and cache hit: %v, want %v", got, want)
+	}
+}
+
+func TestPullSameImageFromProgress(t *testing.T) {
+	r := newPullRegistry(t)
+	d, _ := r.manifest(t, "linux", "arm64", "nested")
+	r.tag(d)
+	home := storage.Home(t.TempDir())
+	var nested string
+	opts := Options{Home: home, Pull: PullAlways, Progress: func(p Progress) {
+		if p.Stage != Merging {
+			return
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		img, err := Pull(ctx, r.ref.Name(), Options{Home: home, Pull: PullMissing})
+		if err != nil {
+			t.Errorf("nested pull: %v", err)
+			return
+		}
+		defer img.Close()
+		nested = img.Digest()
+	}}
+	img, err := Pull(t.Context(), r.ref.Name(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Close()
+	if nested != d.Digest.String() || img.Digest() != nested {
+		t.Fatalf("outer digest %q, nested digest %q, want %q", img.Digest(), nested, d.Digest)
 	}
 }
 

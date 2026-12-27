@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -255,18 +257,63 @@ func TestResolveConcurrent(t *testing.T) {
 	r, dir := newPullRegistry(t), t.TempDir()
 	d, _ := r.manifest(t, "linux", "arm64", "complete")
 	r.tag(d)
+	alias := r.ref.Context().Tag("alias")
+	h, _ := r.objects.Load("latest")
+	r.objects.Store("alias", h)
 	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() { checkPull(t, dir, r.ref, PullAlways, d, "complete") })
+	for range 4 {
+		wg.Go(func() { checkPull(t, dir, r.ref, PullMissing, d, "complete") })
+		wg.Go(func() { checkPull(t, dir, alias, PullAlways, d, "complete") })
 	}
 	wg.Wait()
+	if n := r.layers.Load(); n != 1 {
+		t.Fatalf("downloaded the same layer %d times", n)
+	}
 	checkPull(t, dir, r.ref, PullNever, d, "complete")
-	for name, count := range map[string]int{"refs": 1, "images": 1, "tmp": 0} {
+	checkPull(t, dir, alias, PullNever, d, "complete")
+	for name, count := range map[string]int{"refs": 2, "images": 1, "tmp": 0} {
 		entries, err := os.ReadDir(filepath.Join(dir, name))
 		if err != nil || len(entries) != count {
 			t.Errorf("%s: %v, %v", name, entries, err)
 		}
 	}
+}
+
+func TestPullLeaseCancellation(t *testing.T) {
+	if dir := os.Getenv("PODKIT_TEST_PULL_CACHE"); dir != "" {
+		digest, err := v1.NewHash(os.Getenv("PODKIT_TEST_PULL_DIGEST"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+		defer cancel()
+		_, err = imageLease(ctx, dir, digest)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected cancellation while another process holds the lease, got %v", err)
+		}
+		return
+	}
+	r, dir := newPullRegistry(t), t.TempDir()
+	old, _ := r.manifest(t, "linux", "arm64", "old")
+	next, _ := r.manifest(t, "linux", "arm64", "next")
+	r.tag(old)
+	failed := errors.New("download interrupted")
+	_, err := cacheImage(t.Context(), dir, next.Digest, []name.Reference{r.ref}, "linux/arm64", false, nil, func() (archiveSource, error) {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPullLeaseCancellation$")
+		cmd.Env = append(os.Environ(), "PODKIT_TEST_PULL_CACHE="+dir, "PODKIT_TEST_PULL_DIGEST="+next.Digest.String())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("waiting pull: %s, %v", out, err)
+		}
+		// The lease must not block publication of a different image.
+		checkPull(t, dir, r.ref, PullMissing, old, "old")
+		return archiveSource{}, failed
+	})
+	if !errors.Is(err, failed) {
+		t.Fatalf("failed pull: %v", err)
+	}
+	checkPull(t, dir, r.ref, PullNever, old, "old")
+	r.tag(next)
+	checkPull(t, dir, r.ref, PullAlways, next, "next")
 }
 
 func TestResolveIncompleteCache(t *testing.T) {
