@@ -1,6 +1,6 @@
 # PodKit CLI
 
-Build the [CLI](../cmd/podkit) from the repository root with Go 1.27.3 or later.
+Build the [CLI](../cmd/podkit) from the repository root with Go 1.27.5 or later.
 
 ```sh
 CGO_ENABLED=0 go build -o podkit ./cmd/podkit

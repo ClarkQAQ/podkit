@@ -20,7 +20,7 @@ The CLI and SDK share an image cache. Each container gets its own writable files
 
 ## Quick start
 
-Build from the repository root with **Go 1.27.3 or later**. The commands below use a POSIX shell.
+Build from the repository root with **Go 1.27.5 or later**. The commands below use a POSIX shell.
 
 ```sh
 CGO_ENABLED=0 go build -o podkit ./cmd/podkit

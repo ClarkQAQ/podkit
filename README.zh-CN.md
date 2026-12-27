@@ -20,7 +20,7 @@ PodKit 是用 Go 编写的无守护进程容器运行时。它能在同一个 Go
 
 ## 快速开始
 
-使用 **Go 1.27.3 或更高版本**，在仓库根目录构建。以下命令适用于 POSIX Shell。
+使用 **Go 1.27.5 或更高版本**，在仓库根目录构建。以下命令适用于 POSIX Shell。
 
 ```sh
 CGO_ENABLED=0 go build -o podkit ./cmd/podkit

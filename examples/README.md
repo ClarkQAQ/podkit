@@ -4,7 +4,7 @@ The [Compose counter](compose/README.md) builds a Go API from a Dockerfile and c
 
 ## SDK examples
 
-Each SDK example is a standalone Go program. Run these commands from the repository root with Go 1.27.3 or later.
+Each SDK example is a standalone Go program. Run these commands from the repository root with Go 1.27.5 or later.
 
 ```sh
 export CGO_ENABLED=0

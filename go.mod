@@ -1,6 +1,6 @@
 module github.com/ClarkQAQ/podkit
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/compose-spec/compose-go/v2 v2.18.0
