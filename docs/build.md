@@ -83,6 +83,35 @@ dist/podkit --platform linux/arm64 --rootfs "$PODKIT_TEST_ROOTFS" --network off 
   sh -c 'apk add --no-network --force-non-repository /pkg/*.apk'
 ```
 
+## Optional FFmpeg and Playwright checks
+
+Use the arm64 [test fixture](#test-fixture) and the CLI built above. Prepare the disks once with network access and npm on the host.
+
+```sh
+work=$(mktemp -d)
+export PODKIT_TEST_ROOTFS="$work/alpine.tar.gz"
+export PODKIT_TEST_FFMPEG_DISK="$work/ffmpeg.ugfs"
+export PODKIT_TEST_PLAYWRIGHT_DISK="$work/browser.ugfs"
+export PODKIT_TEST_PLAYWRIGHT_CORE="$work/node_modules/playwright-core"
+curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz -o "$PODKIT_TEST_ROOTFS"
+dist/podkit --platform arm64 --rootfs "$PODKIT_TEST_ROOTFS" --memory 2048 \
+  --data "$PODKIT_TEST_FFMPEG_DISK" -- apk add --no-cache ffmpeg
+dist/podkit --platform arm64 --rootfs "$PODKIT_TEST_ROOTFS" --memory 2048 \
+  --data "$PODKIT_TEST_PLAYWRIGHT_DISK" -- apk add --no-cache nodejs chromium-headless-shell
+npm install --prefix "$work" playwright-core@1.66.1
+```
+
+Each test runs offline on a temporary copy of its disk with two guest CPUs and 2 GiB of memory. Use `--memory 2048` for manual runs too. The default 256 MiB can exhaust memory during 720p encoding.
+
+Tests skip when their disk variable is unset. Omit `PODKIT_TEST_PLAYWRIGHT_CORE` if the guest already has `/node_modules/playwright-core`.
+
+```sh
+go test -v -count=1 ./cmd/podkit -run '^(TestFFmpegTranscode|TestPlaywrightChromium)$'
+```
+
+- FFmpeg transcodes a one-second clip with its default MP4 settings. FFprobe decodes the output and counts H.264 and AAC frames.
+- [Playwright](../cmd/podkit/testdata/playwright.cjs) runs inside the guest, loads a page over loopback and checks its JavaScript result. The Go test decodes the PNG and verifies its dimensions and two pixel colors. To test the full browser, install `chromium` in place of `chromium-headless-shell`. Launch can take longer with the full browser, so the test allows 120 seconds.
+
 ## ABI and performance checks
 
 ```sh
