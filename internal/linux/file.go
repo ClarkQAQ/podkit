@@ -79,6 +79,8 @@ type file struct {
 	signals       *signalFD
 	watches       map[watchKey]*watch
 	watchers      map[watchKey]*watch
+	candidates    map[watchKey]*watch
+	change        chan struct{}
 	sock          *socket
 	dev           device.File
 	disk          disk.Device

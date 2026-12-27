@@ -287,7 +287,7 @@ func (t *task) sigtimedwait(ptr, info, timeout, size uint64) int64 {
 	if timeout != 0 && t.timeout(delay) {
 		return -11
 	}
-	return t.block()
+	return t.blockOnEvent()
 }
 
 func (t *task) signal(sig int) { t.queueSignal(sig, signalInfo{}) }
@@ -489,6 +489,12 @@ func (t *task) interruptWait(restart bool) {
 	result, interrupt := t.interruptSocket()
 	if t.Woken && len(t.Futexes) != 0 {
 		result, interrupt = uint64(t.FutexResult), true
+	} else if t.X[8] == 98 && len(t.Futexes) != 0 && !t.Until.IsZero() {
+		// Timed FUTEX_WAIT and FUTEX_WAIT_BITSET use restart_syscall
+		// only when no signal handler runs.
+		if w := t.Futexes[0]; !w.PI && w.RequeuePI == 0 {
+			restart = false
+		}
 	}
 	if t.X[8] == 426 && t.RingSubmitted != 0 {
 		result, interrupt = t.RingSubmitted, true
@@ -506,6 +512,7 @@ func (t *task) interruptWait(restart bool) {
 			}
 		default:
 			if restart {
+				t.Until = time.Time{}
 				t.clearFutex()
 				return
 			}

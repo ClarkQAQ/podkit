@@ -7,12 +7,46 @@ type event struct {
 	Semaphore bool
 }
 
+func (e *event) ready() uint16 {
+	var active uint16
+	if e.Value > 0 {
+		active |= 1
+	}
+	if e.Value < ^uint64(1) {
+		active |= 4
+	}
+	return active
+}
+
+// Registration, notification and the readiness check all hold the kernel
+// lock. One change wakes every thread sharing the open description.
+func (t *task) waitFile(f *file) int64 {
+	if f.change == nil {
+		f.change = make(chan struct{})
+	}
+	t.streamChange = f.change
+	return t.blockOnEvent()
+}
+
+func (f *file) changed() {
+	if f.change != nil {
+		close(f.change)
+		f.change = nil
+	}
+}
+
 // An eventfd write wakes EPOLLIN waiters even if the previous notification
 // has not been drained. Edge-triggered consumers may rely on this wakeup.
 func (f *file) signalEvent(value uint64) {
 	f.event.Value += value
-	for _, w := range f.watchers {
-		w.Last &^= 1
+	f.eventChanged(1)
+}
+
+func (f *file) eventChanged(mask uint32) {
+	f.changed()
+	for key, w := range f.watchers {
+		w.Last &^= mask
+		key.f.trackWatch(watchKey{key.fd, f}, w)
 	}
 }
 
@@ -40,9 +74,7 @@ func (t *task) eventIO(f *file, addr, n uint64, write bool) int64 {
 			v = 1
 		}
 		ev.Value -= v
-		for _, w := range f.watchers {
-			w.Last &^= 4
-		}
+		f.eventChanged(4)
 		if !t.Put64(addr, v) {
 			return -14
 		}
@@ -51,7 +83,7 @@ func (t *task) eventIO(f *file, addr, n uint64, write bool) int64 {
 	if f.flags&2048 != 0 {
 		return -11
 	}
-	return t.block()
+	return t.waitFile(f)
 }
 
 // Linux keys registrations by both the fd number and the open file description.
@@ -72,16 +104,39 @@ func (ep *file) setWatch(fd int, f *file, w *watch) {
 	}
 	ep.watches[watchKey{fd, f}] = w
 	f.watchers[watchKey{fd, ep}] = w
+	ep.trackWatch(watchKey{fd, f}, w)
+}
+
+// Event counters have explicit transitions. Only keep ready counters and
+// descriptors that require a readiness probe in the epoll scan.
+func (ep *file) trackWatch(key watchKey, w *watch) {
+	if w.Disabled || key.f.event != nil && uint32(key.f.event.ready())&w.Events&^w.Last == 0 {
+		delete(ep.candidates, key)
+		return
+	}
+	if ep.candidates == nil {
+		ep.candidates = make(map[watchKey]*watch)
+	}
+	ep.candidates[key] = w
+	ep.changed()
+}
+
+func (ep *file) removeWatch(key watchKey) {
+	delete(ep.watches, key)
+	delete(ep.candidates, key)
+	delete(key.f.watchers, watchKey{key.fd, ep})
+	ep.changed()
 }
 
 func (f *file) detachWatches() {
+	f.changed()
 	for key := range f.watchers {
-		delete(key.f.watches, watchKey{key.fd, f})
+		key.f.removeWatch(watchKey{key.fd, f})
 	}
 	for key := range f.watches {
 		delete(key.f.watchers, watchKey{key.fd, f})
 	}
-	f.watchers, f.watches = nil, nil
+	f.watchers, f.watches, f.candidates = nil, nil, nil
 }
 
 func (ep *file) watchLoop(f *file, depth int) bool {
@@ -112,8 +167,8 @@ func (t *task) updateEdges(f *file) {
 }
 
 func (t *task) epollReady(ep *file) bool {
-	for key, w := range ep.watches {
-		if !w.Disabled && uint32(t.readyFile(key.f, uint16(w.Events)))&^w.Last != 0 {
+	for key, w := range ep.candidates {
+		if uint32(t.readyFile(key.f, uint16(w.Events)))&^w.Last != 0 {
 			return true
 		}
 	}
@@ -157,8 +212,7 @@ func (t *task) epoll(num uint64, ep *file, b, c, d, e uint64) int64 {
 			if !exists {
 				return -2
 			}
-			delete(ep.watches, key)
-			delete(f.watchers, watchKey{fd, ep})
+			ep.removeWatch(key)
 			t.updateEdges(ep)
 			return 0
 		case 3:
@@ -190,10 +244,7 @@ func (t *task) epoll(num uint64, ep *file, b, c, d, e uint64) int64 {
 		}
 	}
 	var n int64
-	for key, w := range ep.watches {
-		if w.Disabled {
-			continue
-		}
+	for key, w := range ep.candidates {
 		active := uint32(t.readyFile(key.f, uint16(w.Events)))
 		w.Last &= active
 		if active == w.Last {
@@ -209,6 +260,9 @@ func (t *task) epoll(num uint64, ep *file, b, c, d, e uint64) int64 {
 			w.Last = active
 		}
 		w.Disabled = w.Events&(1<<30) != 0
+		if w.Disabled || key.f.event != nil && w.Last != 0 {
+			delete(ep.candidates, key)
+		}
 		n++
 		if uint64(n) == c {
 			break
@@ -222,5 +276,13 @@ func (t *task) epoll(num uint64, ep *file, b, c, d, e uint64) int64 {
 	if wait >= 0 && t.timeout(wait) {
 		return 0
 	}
-	return t.block()
+	for key := range ep.candidates {
+		if t.wake == nil || key.f.sock == nil || key.f.sock.queue == nil {
+			return t.block()
+		}
+	}
+	for key, w := range ep.candidates {
+		t.subscribeSocket(key.f.sock, uint16(w.Events), uint16(w.Last))
+	}
+	return t.waitFile(ep)
 }

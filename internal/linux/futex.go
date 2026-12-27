@@ -172,7 +172,7 @@ func (t *task) waitFutex(waits []futexWait, deadline time.Time) int64 {
 	if waits[0].PI {
 		t.updatePI()
 	}
-	return t.block()
+	return t.blockOnEvent()
 }
 
 func (t *task) clearFutex() {
@@ -198,7 +198,7 @@ func (t *task) futex(num uint64, args [6]uint64) int64 {
 			t.clearFutex()
 			return -110
 		}
-		return t.block()
+		return t.blockOnEvent()
 	}
 	if num == 449 || num == 456 {
 		return t.futexVector(num, addr, uint64(uint32(flags)), uint64(uint32(val)), arg, to)

@@ -160,6 +160,15 @@ func (t *task) setupAIO(count, ptr uint64) int64 {
 	return t.words(ptr, base)
 }
 
+func (t *task) pendingAIO() bool {
+	for _, ctx := range t.aio[t.Space] {
+		if len(ctx.Pending) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *task) releaseAIO(s *memory.Space) {
 	for _, ctx := range t.aio[s] {
 		for i := range ctx.Pending {

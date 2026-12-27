@@ -275,7 +275,7 @@ func (t *task) legacyX86(num uint64, args [6]uint64) int64 {
 		}
 		return int64(a)
 	case 34:
-		return t.block()
+		return t.blockOnEvent()
 	case 37:
 		timer := &t.processTimers().Interval[0]
 		_, _, left := timer.state(t.Kernel)
@@ -283,6 +283,7 @@ func (t *task) legacyX86(num uint64, args [6]uint64) int64 {
 		if seconds := uint32(a); seconds != 0 {
 			timer.Deadline = addDuration(timer.now(t.Kernel), time.Duration(seconds)*time.Second)
 		}
+		t.timerChanged()
 		remaining := left / time.Second
 		if left%time.Second >= time.Second/2 || remaining == 0 && left > 0 {
 			remaining++

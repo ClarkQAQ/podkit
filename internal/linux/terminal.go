@@ -38,6 +38,11 @@ func (t *task) vhangup() int64 {
 		for _, f := range p.fds {
 			if !f.master && (f.pt == term || f.pt == nil && f.tty && p.Terminal == term) {
 				f.hungup = true
+				if s := f.input; s != nil {
+					s.mu.Lock()
+					s.changed()
+					s.mu.Unlock()
+				}
 			}
 		}
 		if p.Terminal == term {
@@ -62,6 +67,9 @@ func newTerminal(id int, c Command) *terminal {
 
 // With VMIN=0, a noncanonical read can return zero without EOF.
 func (t *task) terminalReadExpired(f *file) bool {
+	if !t.Until.IsZero() {
+		return t.timeout(0) // Preserve this read's deadline across TCSETS.
+	}
 	term := t.Terminal
 	if f.pt != nil {
 		term = f.pt
@@ -190,6 +198,7 @@ func (p *Process) Detach() error {
 	t.ctx = k.ctx
 	if t.Cmd.DetachTimeout > 0 {
 		t.DetachUntil = time.Now().Add(t.Cmd.DetachTimeout)
+		notifyReady(k.ready)
 	}
 	return nil
 }

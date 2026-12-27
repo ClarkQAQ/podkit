@@ -261,7 +261,13 @@ func (t *task) waitID(which, id int32, info uint64, flags uint32, usage uint64) 
 
 func (t *task) waitChild(w childWait) int64 {
 	found := false
+	// notifyParent targets the parent thread. A sibling's child or a
+	// change of process group can affect other waits without notifying us.
+	direct := w.pgid == 0
 	for id, child := range t.tasks {
+		if id != t.ID && child.Group == t.Group && w.flags&wNoThread == 0 {
+			direct = false
+		}
 		if child.Group != id || w.pid != 0 && w.pid != id || w.pgid != 0 && w.pgid != child.pgid() {
 			continue
 		}
@@ -323,6 +329,9 @@ func (t *task) waitChild(w childWait) int64 {
 	}
 	if w.nonblock {
 		return -11
+	}
+	if direct {
+		return t.blockOnEvent()
 	}
 	return t.block()
 }

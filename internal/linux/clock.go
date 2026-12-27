@@ -74,7 +74,7 @@ func (t *task) restartSyscall(args [6]uint64) int64 {
 		return 0
 	case 101, 115:
 		if !t.Until.IsZero() && !t.timeout(0) {
-			return t.block()
+			return t.blockOnEvent()
 		}
 		t.Restart = expiredSleep
 		return 0
@@ -133,5 +133,5 @@ func (t *task) nanosleep(clock int32, flags, ptr uint64) int64 {
 	if t.timeout(delay) {
 		return 0
 	}
-	return t.block()
+	return t.blockOnEvent()
 }

@@ -114,6 +114,7 @@ func (k *Kernel) runParallel(cursor int) int {
 			// canRun may have consumed the wake event. Run the pending
 			// syscall directly at the next turn instead of dispatching it.
 			t.retry = time.Time{}
+			t.eventWait = false
 			break
 		}
 		id := p.availableCPU(t)

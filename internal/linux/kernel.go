@@ -137,6 +137,7 @@ func (p *Process) Signal(name string) error {
 	p.kernel.mu.Lock()
 	defer p.kernel.mu.Unlock()
 	if t := p.kernel.tasks[int(p.PID)]; t != nil {
+		defer notifyReady(p.kernel.ready)
 		if t.stopHost != nil {
 			t.exit(128+sig, sig, nil)
 			return nil
@@ -230,7 +231,10 @@ type task struct {
 	opening      *file
 	wake         chan struct{}
 	streamChange <-chan struct{}
+	socketWaits  []*socketWait
 	retry        time.Time
+	eventWait    bool
+	stopWake     func() bool
 	stopHost     context.CancelFunc
 	*Kernel
 	*memory.Space
@@ -700,6 +704,9 @@ func (t *task) resetSignalHandlers() {
 
 func (k *Kernel) start(t *task) {
 	t.wake = make(chan struct{}, 1)
+	t.stopWake = nil
+	t.socketWaits = nil
+	t.eventWait = false
 	t.computing = false
 	t.streamChange = nil
 	t.retry = time.Time{}
@@ -728,7 +735,17 @@ func (t *task) canRun() bool {
 	if t.suspended() {
 		return false
 	}
-	if !t.waiting || t.Woken || !time.Now().Before(t.retry) {
+	if !t.waiting || t.Woken || !t.eventWait && t.retry.IsZero() {
+		return true
+	}
+	if t.Pending != 0 && t.Pending&^t.signalMask() != 0 {
+		return true
+	}
+	// A sibling may submit deferred I/O after this task went to sleep.
+	if len(t.ringWork) != 0 || len(t.aio) != 0 && t.pendingAIO() {
+		t.retry = earlier(t.retry, time.Now().Add(time.Millisecond))
+	}
+	if !t.retry.IsZero() && !time.Now().Before(t.retry) {
 		return true
 	}
 	select {
@@ -740,10 +757,31 @@ func (t *task) canRun() bool {
 	return true
 }
 
+func earlier(a, b time.Time) time.Time {
+	if a.IsZero() || !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// The scheduler already watches the kernel context. Register a callback only
+// for a sleeping task with its own cancellation source.
+func (t *task) idleDeadline() time.Time {
+	if t.stopWake == nil && t.ctx.Done() != nil && t.ctx.Done() != t.Kernel.ctx.Done() {
+		ready := t.Kernel.ready
+		t.stopWake = context.AfterFunc(t.ctx, func() { notifyReady(ready) })
+	}
+	if t.suspended() {
+		return t.DetachUntil
+	}
+	return earlier(t.retry, t.DetachUntil)
+}
+
 // The scheduler owns mu until every CPU in a round has returned. Kernel
 // operations, including snapshots, only observe completed user-mode rounds.
 func (k *Kernel) schedule() {
 	var timer *time.Timer
+	var deadline time.Time
 	cursor, idle, consecutive := 0, 0, 0
 	for {
 		k.mu.Lock()
@@ -774,6 +812,10 @@ func (k *Kernel) schedule() {
 					t.finishTurn(wasWaiting, begin)
 				}
 			} else {
+				if idle == 0 {
+					deadline = time.Time{}
+				}
+				deadline = earlier(deadline, t.idleDeadline())
 				idle++
 			}
 		}
@@ -795,17 +837,24 @@ func (k *Kernel) schedule() {
 		consecutive++
 		if sleep {
 			idle, consecutive = 0, 0
-			if timer == nil {
-				timer = time.NewTimer(time.Millisecond)
-			} else {
-				timer.Reset(time.Millisecond)
+			var timeout <-chan time.Time
+			if !deadline.IsZero() {
+				delay := time.Until(deadline)
+				if timer == nil {
+					timer = time.NewTimer(delay)
+				} else {
+					timer.Reset(delay)
+				}
+				timeout = timer.C
 			}
 			select {
 			case <-k.ready:
-			case <-timer.C:
+			case <-timeout:
 			case <-k.ctx.Done():
 			}
-			timer.Stop()
+			if timeout != nil {
+				timer.Stop()
+			}
 		} else if consecutive >= 128 {
 			consecutive = 0
 			runtime.Gosched()
@@ -819,12 +868,26 @@ func (t *task) finishTurn(wasWaiting bool, begin time.Time) {
 	if len(t.perf) != 0 && !(wasWaiting && t.waiting) {
 		t.accountPerf(t, end.Sub(begin))
 	}
-	if t.waiting {
-		t.retry = end.Add(time.Millisecond)
+	if !t.waiting {
+		// A failed copyout can complete a timed syscall before its expiry.
+		t.Until = time.Time{}
+		return
+	}
+	t.retry = t.Until
+	if t.mmsg != nil {
+		t.retry = earlier(t.retry, t.mmsg.until)
+	}
+	if t.Timers != nil {
+		t.retry = earlier(t.retry, t.timerDeadline(end))
+	}
+	if !t.eventWait {
+		t.retry = earlier(t.retry, end.Add(time.Millisecond))
 	}
 }
 
 func (t *task) prepareTick() int {
+	t.unsubscribeSockets()
+	t.eventWait = false
 	if t.X86 != nil && t.Space != nil {
 		t.UseKeyRights(t.X86.PKRU)
 	}
@@ -986,6 +1049,11 @@ func (t *task) exit(code, sig int, err error) {
 		return
 	}
 	t.Exited = true
+	t.unsubscribeSockets()
+	if t.stopWake != nil {
+		t.stopWake()
+		t.stopWake = nil
+	}
 	if t.SeccompWait != nil {
 		t.clearSeccompWait()
 	}
@@ -997,6 +1065,7 @@ func (t *task) exit(code, sig int, err error) {
 	if t.stopHost != nil {
 		t.stopHost()
 		t.stopHost = nil
+		notifyReady(t.Kernel.ready)
 	}
 	t.ExitCode = code
 	t.Signal = sig
@@ -1096,7 +1165,16 @@ func (t *task) releaseSpace() {
 	s.Release()
 }
 
-func (t *task) block() int64 { t.waiting = true; return 0 }
+func (t *task) block() int64 {
+	t.waiting, t.eventWait = true, false
+	return 0
+}
+
+func (t *task) blockOnEvent() int64 {
+	t.waiting, t.eventWait = true, true
+	return 0
+}
+
 func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
 	// CLONE_NEWCGROUP, NEWIPC, NEWUSER, NEWPID, and NEWNET
 	// require separate namespaces, which this process model does not provide.
@@ -1288,7 +1366,7 @@ func (s *stream) readSource(limit int) {
 func (t *task) waitStream(s *stream, writeSize int) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ready := s.buf.Len() > 0
+	ready := s.buf.Len() > 0 || s.source != nil
 	if writeSize > 0 {
 		free := s.capacity - s.buf.Len()
 		ready = free > 0 && (writeSize > 4096 || free >= writeSize)
@@ -1302,7 +1380,7 @@ func (t *task) waitStream(s *stream, writeSize int) int64 {
 		t.streamChange = s.change
 		s.scheduler = t.Kernel.ready
 	}
-	return t.block()
+	return t.blockOnEvent()
 }
 
 func (s *stream) changed() {

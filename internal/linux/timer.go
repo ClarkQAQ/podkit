@@ -141,6 +141,39 @@ func (t *task) processTimers() *processTimers {
 	return t.Timers
 }
 
+// Changing a process timer can shorten a sibling's existing wait.
+func (t *task) timerChanged() {
+	for _, thread := range t.tasks {
+		if thread != t && thread.Group == t.Group && thread.waiting {
+			notifyReady(thread.wake)
+		}
+	}
+}
+
+func (t *task) timerDeadline(now time.Time) time.Time {
+	var next time.Time
+	include := func(timer *intervalTimer) {
+		if timer.Deadline == 0 {
+			return
+		}
+		// CPU clocks and adjustable wall clocks do not track uptime.
+		if timer.Clock == 2 || timer.Clock == 3 || timer.Absolute && (timer.Clock == 0 || timer.Clock == 8 || timer.Clock == 11) {
+			next = earlier(next, now.Add(time.Millisecond))
+		} else {
+			next = earlier(next, t.started.Add(timer.Deadline))
+		}
+	}
+	for i := range t.Timers.Interval {
+		include(&t.Timers.Interval[i])
+	}
+	for _, p := range t.Timers.POSIX {
+		if p.Signal != 0 {
+			include(&p.Timer)
+		}
+	}
+	return next
+}
+
 func (t *task) setitimer(timer *intervalTimer, which uint32, ptr, old uint64) int64 {
 	var next intervalTimer
 	if ptr != 0 {
@@ -158,6 +191,7 @@ func (t *task) setitimer(timer *intervalTimer, which uint32, ptr, old uint64) in
 	}
 	previous := *timer
 	*timer = next
+	t.timerChanged()
 	if old != 0 {
 		return t.getTimer(&previous, old, time.Microsecond)
 	}
@@ -266,11 +300,13 @@ func (t *task) posixTimer(num uint64, id int32, a, b, c uint64) int64 {
 		}
 		p.Timer.Interval = interval
 		p.Overrun = 0
+		t.timerChanged()
 		if c != 0 {
 			return t.getTimer(&previous, c, time.Nanosecond)
 		}
 	case 111:
 		delete(t.Timers.POSIX, id)
+		t.timerChanged()
 	}
 	return 0
 }

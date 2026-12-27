@@ -394,9 +394,19 @@ func releaseRights(rights []*file) {
 	}
 }
 
+func socketEvents(events uint16) waiter.EventMask {
+	mask := waiter.EventMask(events) | waiter.EventErr | waiter.EventHUp
+	// TCP reports a peer FIN through the readable queue, including when
+	// the caller only requested EPOLLRDHUP.
+	if mask&waiter.EventRdHUp != 0 {
+		mask |= waiter.ReadableEvents
+	}
+	return mask
+}
+
 func (s *socket) poll(events uint16) uint16 {
 	if s.ep != nil {
-		return uint16(s.ep.Readiness(waiter.EventMask(events) | waiter.EventErr | waiter.EventHUp))
+		return uint16(s.ep.Readiness(socketEvents(events))) & (events | 24)
 	}
 	if s.listening {
 		if len(s.pending) > 0 {
@@ -640,7 +650,7 @@ func (t *task) connectSocket(f *file, b []byte) int64 {
 		}
 		e := socketError(s.ep.Connect(inetAddr(b)))
 		if (e == -115 || e == -114) && f.flags&nonblock == 0 {
-			if d := s.timeout[1]; d != 0 && t.timeout(d) {
+			if t.socketTimedOut(s.timeout[1]) {
 				return -115
 			}
 			return t.block()
@@ -727,12 +737,16 @@ func (t *task) interruptSocket() (uint64, bool) {
 		return 0, false
 	}
 	switch t.X[8] {
-	case 63, 65, 202, 207, 212, 242, 243:
-		return ^uint64(3), f.sock.timeout[0] != 0
-	case 64, 66, 203, 206, 211, 269:
-		return ^uint64(3), f.sock.timeout[1] != 0
+	case 63, 64, 65, 66, 202, 203, 206, 207, 211, 212, 242, 243, 269:
+		return ^uint64(3), !t.Until.IsZero()
 	}
 	return 0, false
+}
+
+// A concurrent setsockopt can clear the timeout while this call is asleep.
+// Keep the original deadline until the call completes.
+func (t *task) socketTimedOut(d time.Duration) bool {
+	return (d != 0 || !t.Until.IsZero()) && t.timeout(d)
 }
 
 func (t *task) sockWait(f *file, flags uint64, write bool) int64 {
@@ -743,10 +757,47 @@ func (t *task) sockWait(f *file, flags uint64, write bool) int64 {
 	if write {
 		i = 1
 	}
-	if d := f.sock.timeout[i]; d != 0 && t.timeout(d) {
+	if t.socketTimedOut(f.sock.timeout[i]) {
 		return -11
 	}
+	if f.sock.queue != nil && t.wake != nil {
+		events := uint16(1)
+		if write {
+			events = 4
+		}
+		t.subscribeSocket(f.sock, events, 0)
+		return t.blockOnEvent()
+	}
 	return t.block()
+}
+
+type socketWait struct {
+	queue *waiter.Queue
+	entry waiter.Entry
+}
+
+func (t *task) subscribeSocket(s *socket, events, last uint16) {
+	// The netstack notifies under its own queue lock. Never take the
+	// scheduler lock in the callback, and recheck after subscribing.
+	wake, ready := t.wake, t.Kernel.ready
+	w := &socketWait{queue: s.queue}
+	w.entry = waiter.NewFunctionEntry(socketEvents(events), func(waiter.EventMask) {
+		notifyReady(wake)
+		notifyReady(ready)
+	})
+	w.queue.EventRegister(&w.entry)
+	t.socketWaits = append(t.socketWaits, w)
+	if s.poll(events)&^last != 0 {
+		notifyReady(wake)
+	}
+}
+
+func (t *task) unsubscribeSockets() {
+	for _, w := range t.socketWaits {
+		w.queue.EventUnregister(&w.entry)
+	}
+	clear(t.socketWaits)
+	t.socketWaits = t.socketWaits[:0]
 }
 
 func (t *task) acceptSocket(f *file, addr, size, flags uint64) int64 {

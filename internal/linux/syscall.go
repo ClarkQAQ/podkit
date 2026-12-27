@@ -297,14 +297,7 @@ func (t *task) readyFile(f *file, events uint16) uint16 {
 		return f.dev.Poll() & (events | 24)
 	}
 	if f.event != nil {
-		var active uint16
-		if f.event.Value > 0 {
-			active |= 1
-		}
-		if f.event.Value < ^uint64(1) {
-			active |= 4
-		}
-		return events & active
+		return events & f.event.ready()
 	}
 	if f.timer != nil || f.signals != nil {
 		if t.notificationReady(f) {
@@ -1394,7 +1387,7 @@ func (t *task) syscall(num uint64, args [6]uint64) int64 {
 		if !t.Read(a, mask[:]) {
 			return -14
 		}
-		return t.block()
+		return t.blockOnEvent()
 	case 132:
 		return t.sigaltstack(a, b)
 	case 136:
