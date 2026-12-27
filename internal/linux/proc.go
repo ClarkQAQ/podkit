@@ -153,6 +153,13 @@ func (e procEntry) info(follow bool) vfs.Info {
 	}
 	if i.Mode&vfs.TypeMask == vfs.Directory {
 		i.Nlink = 2
+		if e.leaf == "task" {
+			for _, p := range e.tasks {
+				if p.tgid() == e.tgid() {
+					i.Nlink++
+				}
+			}
+		}
 	}
 	return i
 }
