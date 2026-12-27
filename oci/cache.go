@@ -137,10 +137,14 @@ func cachedImage(dir, digest string) (*image, error) {
 		return nil, err
 	}
 	rootfs := filepath.Join(path, "rootfs.tar")
-	if _, err := os.Stat(rootfs); err != nil {
+	st, err := os.Stat(rootfs)
+	if err != nil {
 		return nil, err
 	}
-	return &image{digest: digest, rootfs: rootfs, config: config.Config, platform: configPlatform(config)}, nil
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("invalid image archive %s", rootfs)
+	}
+	return &image{digest: digest, rootfs: rootfs, config: config.Config, platform: configPlatform(config), diffIDs: config.RootFS.DiffIDs}, nil
 }
 
 type archiveSource struct {
@@ -217,11 +221,11 @@ func cacheImage(ctx context.Context, dir string, digest v1.Hash, refs []name.Ref
 	} else if err != nil {
 		return nil, err
 	}
-	return commitImage(ctx, dir, stage, digest, refs, platform, multi)
+	return commitImage(ctx, dir, stage, digest, refs, platform, multi, nil)
 }
 
 // Only the local publication step competes with image removal.
-func commitImage(ctx context.Context, dir, stage string, digest v1.Hash, refs []name.Reference, platform string, multi bool) (*image, error) {
+func commitImage(ctx context.Context, dir, stage string, digest v1.Hash, refs []name.Reference, platform string, multi bool, prepare func(*image) error) (*image, error) {
 	var img *image
 	err := withStoreLock(dir, func() error {
 		if err := ctx.Err(); err != nil {
@@ -239,6 +243,11 @@ func commitImage(ctx context.Context, dir, stage string, digest v1.Hash, refs []
 		}
 		if err := matchPlatform(platform, img.platform); err != nil {
 			return err
+		}
+		if prepare != nil {
+			if err := prepare(img); err != nil {
+				return err
+			}
 		}
 		for _, ref := range refs {
 			if err := recordRef(dir, ref, img.digest, img.platform, multi); err != nil {

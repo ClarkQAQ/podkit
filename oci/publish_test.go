@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"testing"
 
 	"github.com/ClarkQAQ/podkit"
@@ -77,5 +78,53 @@ func TestPublishAndRetag(t *testing.T) {
 	defer vm.Close()
 	if cmd.Path != "first" {
 		t.Fatalf("pin ignored: %+v", cmd)
+	}
+}
+
+func TestTagImageKeepsPreviousTagsOnInvalidArchive(t *testing.T) {
+	home := storage.Home(t.TempDir())
+	fs := vfs.New()
+	defer fs.Close()
+	var tar bytes.Buffer
+	if err := fs.WriteTar(&tar); err != nil {
+		t.Fatal(err)
+	}
+	refs := []string{"local/test:stable", "local/test:latest"}
+	publish := func(cmd string, tags []string) *Image {
+		t.Helper()
+		img, err := Publish(t.Context(), home, "arm64", tags, v1.Config{Cmd: []string{cmd}}, bytes.NewReader(tar.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := img.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	good := publish("first", refs)
+	bad := publish("second", nil)
+	path := bad.file.Name()
+	for _, change := range []func(string) error{
+		func(path string) error { return os.Truncate(path, int64(tar.Len()-1)) },
+		os.Remove,
+		func(path string) error { return os.Mkdir(path, 0755) },
+	} {
+		if err := change(path); err != nil {
+			t.Fatal(err)
+		}
+		if img, err := TagImage(t.Context(), home, bad.Digest(), "arm64", refs); err == nil {
+			img.Close()
+			t.Fatal("retagged an invalid image")
+		}
+		for _, tag := range refs {
+			img, err := Pull(t.Context(), tag, Options{Home: home, Pull: PullNever})
+			if err != nil {
+				t.Fatal(err)
+			}
+			img.Close()
+			if img.Digest() != good.Digest() {
+				t.Fatalf("changed tag %s on failure", tag)
+			}
+		}
 	}
 }

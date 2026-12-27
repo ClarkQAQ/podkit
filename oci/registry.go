@@ -22,6 +22,7 @@ type image struct {
 	digest   string
 	rootfs   string
 	config   v1.Config
+	diffIDs  []v1.Hash
 }
 
 func resolve(ctx context.Context, dir string, ref name.Reference, opts Options) (*image, error) {
