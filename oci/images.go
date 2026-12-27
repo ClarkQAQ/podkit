@@ -30,11 +30,30 @@ type imageRecord struct {
 	path    string
 	aliases []string // Includes index digests and legacy refs with unknown names.
 	usedBy  string
-	multi   bool // The requested alias identifies a multi-platform index.
 }
 
-func imageRecords(home storage.Home, hint name.Reference) (map[string]*imageRecord, error) {
-	dir := home.Path("oci")
+func readImageRecord(dir string, digest v1.Hash) (*imageRecord, error) {
+	path := filepath.Join(dir, "images", digest.Hex)
+	root, err := os.Stat(filepath.Join(path, "rootfs.tar"))
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(path, "config.json"))
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := parseConfig(raw)
+	if err != nil {
+		return nil, fmt.Errorf("image %s: %w", digest, err)
+	}
+	return &imageRecord{path: path, ImageInfo: ImageInfo{
+		Digest: digest.String(), Platform: configPlatform(cfg), References: []string{}, Size: root.Size() + int64(len(raw)), Created: root.ModTime(),
+	}}, nil
+}
+
+// A short ID can match several digests. Filter directory names before
+// reading any metadata, including when restricting matches to a platform.
+func imageRecords(dir, prefix string) (map[string]*imageRecord, error) {
 	entries, err := os.ReadDir(filepath.Join(dir, "images"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -44,87 +63,88 @@ func imageRecords(home storage.Home, hint name.Reference) (map[string]*imageReco
 		if !entry.IsDir() {
 			continue
 		}
-		digest := "sha256:" + entry.Name()
+		algo := "sha256:"
 		if len(entry.Name()) == 128 {
-			digest = "sha512:" + entry.Name()
+			algo = "sha512:"
 		}
-		if _, err := v1.NewHash(digest); err != nil {
+		if !strings.HasPrefix(entry.Name(), strings.TrimPrefix(prefix, algo)) {
 			continue
 		}
-		path := filepath.Join(dir, "images", entry.Name())
-		root, err := os.Stat(filepath.Join(path, "rootfs.tar"))
+		digest, err := v1.NewHash(algo + entry.Name())
+		if err != nil {
+			continue
+		}
+		img, err := readImageRecord(dir, digest)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		raw, err := os.ReadFile(filepath.Join(path, "config.json"))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		cfg, err := parseConfig(raw)
-		if err != nil {
-			return nil, fmt.Errorf("image %s: %w", digest, err)
-		}
-		images[digest] = &imageRecord{path: path, ImageInfo: ImageInfo{
-			Digest: digest, Platform: configPlatform(cfg), References: []string{}, Size: root.Size() + int64(len(raw)), Created: root.ModTime(),
-		}}
+		images[img.Digest] = img
 	}
-	if len(images) == 0 {
-		return images, nil
-	}
+	return images, nil
+}
 
-	// A legacy ref filename is a one-way hash. Only recover a container's
-	// original tag when both its hashed filename and pinned digest match.
-	bindings, err := listBindings(home)
-	if err != nil {
-		return nil, err
+func imageAliases(home storage.Home, images map[string]*imageRecord, tag string, removing bool) error {
+	if len(images) == 0 {
+		return nil
 	}
-	known := map[[2]string]string{}
-	for _, c := range bindings {
-		if img := images[c.Digest]; img != nil {
-			img.usedBy = c.Name
-			known[[2]string{platformRefPath(dir, c.Reference, c.Platform), c.Digest}] = c.Reference
-		}
-	}
+	dir := home.Path("oci")
 	refs, err := os.ReadDir(filepath.Join(dir, "refs"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return err
 	}
+	legacy := make(map[string]*imageRecord)
 	for _, entry := range refs {
 		if !entry.Type().IsRegular() || len(entry.Name()) != 64 {
 			continue
 		}
 		path := filepath.Join(dir, "refs", entry.Name())
-		digest, reference, multi, err := readRef(path)
+		digest, reference, _, err := readRef(path)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		img := images[digest]
 		if img == nil {
 			continue
 		}
 		img.aliases = append(img.aliases, path)
-		if hint != nil && path == platformRefPath(dir, hint.Name(), img.Platform) {
-			img.multi = multi
-			if reference == "" {
-				reference = hint.Name()
+		if reference == "" {
+			if tag == "" || path != platformRefPath(dir, tag, img.Platform) {
+				legacy[path] = img
+				continue
 			}
-		} else if reference == "" {
-			reference = known[[2]string{path, digest}]
+			reference = tag
 		}
-		if reference != "" && !strings.Contains(reference, "@") {
+		if !strings.Contains(reference, "@") {
 			img.References = append(img.References, reference)
+		}
+	}
+	// Only removal and digest-only legacy refs need container bindings.
+	// Recover a name only when both the hashed path and pinned digest match.
+	if removing || len(legacy) != 0 {
+		bindings, err := listBindings(home)
+		if err != nil {
+			return err
+		}
+		for _, c := range bindings {
+			img := images[c.Digest]
+			if img == nil {
+				continue
+			}
+			img.usedBy = c.Name
+			path := platformRefPath(dir, c.Reference, c.Platform)
+			if legacy[path] == img && !strings.Contains(c.Reference, "@") {
+				img.References = append(img.References, c.Reference)
+				delete(legacy, path)
+			}
 		}
 	}
 	for _, img := range images {
 		slices.Sort(img.References)
 	}
-	return images, nil
+	return nil
 }
 
 // ListImages lists locally cached images, newest first. It never contacts a registry.
@@ -135,8 +155,11 @@ func ListImages(home storage.Home) ([]ImageInfo, error) {
 	}
 	var result []ImageInfo
 	err = withStoreReadLock(home.Path("oci"), func() error {
-		images, err := imageRecords(home, nil)
+		images, err := imageRecords(home.Path("oci"), "")
 		if err != nil {
+			return err
+		}
+		if err := imageAliases(home, images, "", false); err != nil {
 			return err
 		}
 		result = make([]ImageInfo, 0, len(images))
@@ -151,23 +174,28 @@ func ListImages(home storage.Home) ([]ImageInfo, error) {
 	return result, err
 }
 
-func findImage(home storage.Home, target, platform string) (*imageRecord, string, error) {
-	request, err := requestedPlatform(platform)
-	if err != nil {
-		return nil, "", err
-	}
-	ref, _ := name.ParseReference(target)
-	images, err := imageRecords(home, ref)
-	if err != nil {
-		return nil, "", err
-	}
-	if ref != nil {
+func lookupImage(dir, target, request string) (*imageRecord, string, error) {
+	if ref, err := name.ParseReference(target); err == nil {
 		for i, p := range lookupPlatforms(request) {
-			path := platformRefPath(home.Path("oci"), ref.Name(), p)
-			for _, img := range images {
-				if img.Platform != p || i != 0 && img.multi || !slices.Contains(img.aliases, path) {
-					continue
-				}
+			id, _, multi, err := readRef(platformRefPath(dir, ref.Name(), p))
+			if errors.Is(err, os.ErrNotExist) || i != 0 && multi {
+				continue
+			}
+			if err != nil {
+				return nil, "", err
+			}
+			digest, err := v1.NewHash(id)
+			if err != nil {
+				return nil, "", err
+			}
+			img, err := readImageRecord(dir, digest)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, "", err
+			}
+			if img.Platform == p {
 				if _, ok := ref.(name.Tag); ok {
 					return img, ref.Name(), nil
 				}
@@ -178,11 +206,26 @@ func findImage(home storage.Home, target, platform string) (*imageRecord, string
 			target = d.DigestStr()
 		}
 	}
+
+	missing := fmt.Errorf("image %q is not cached: %w", target, os.ErrNotExist)
+	if digest, err := v1.NewHash(target); err == nil {
+		img, err := readImageRecord(dir, digest)
+		if errors.Is(err, os.ErrNotExist) || err == nil && request != "" && img.Platform != request {
+			return nil, "", missing
+		}
+		return img, "", err
+	}
+	id := strings.TrimPrefix(strings.TrimPrefix(target, "sha256:"), "sha512:")
+	if id == "" || strings.Trim(id, "0123456789abcdef") != "" {
+		return nil, "", missing
+	}
+	images, err := imageRecords(dir, target)
+	if err != nil {
+		return nil, "", err
+	}
 	var match *imageRecord
-	for digest, img := range images {
-		algo, id, _ := strings.Cut(digest, ":")
-		prefix := strings.TrimPrefix(target, algo+":")
-		if prefix == "" || !strings.HasPrefix(id, prefix) || request != "" && img.Platform != request {
+	for _, img := range images {
+		if request != "" && img.Platform != request {
 			continue
 		}
 		if match != nil {
@@ -191,9 +234,22 @@ func findImage(home storage.Home, target, platform string) (*imageRecord, string
 		match = img
 	}
 	if match == nil {
-		return nil, "", fmt.Errorf("image %q is not cached: %w", target, os.ErrNotExist)
+		return nil, "", missing
 	}
 	return match, "", nil
+}
+
+func findImage(home storage.Home, target, platform string, removing bool) (*imageRecord, string, error) {
+	request, err := requestedPlatform(platform)
+	if err != nil {
+		return nil, "", err
+	}
+	img, tag, err := lookupImage(home.Path("oci"), target, request)
+	if err != nil {
+		return nil, "", err
+	}
+	err = imageAliases(home, map[string]*imageRecord{img.Digest: img}, tag, removing)
+	return img, tag, err
 }
 
 // InspectImage looks up a local reference, digest, or unique ID prefix.
@@ -209,7 +265,7 @@ func InspectImagePlatform(home storage.Home, target, platform string) (ImageInfo
 	}
 	var info ImageInfo
 	err = withStoreReadLock(home.Path("oci"), func() error {
-		img, _, err := findImage(home, target, platform)
+		img, _, err := findImage(home, target, platform, false)
 		if err == nil {
 			info = img.ImageInfo
 		}
@@ -239,7 +295,7 @@ func RemoveImagePlatform(home storage.Home, target, platform string) (ImageRemov
 	}
 	dir := home.Path("oci")
 	err = withStoreLock(dir, func() error {
-		img, tag, err := findImage(home, target, platform)
+		img, tag, err := findImage(home, target, platform, true)
 		if err != nil {
 			return err
 		}

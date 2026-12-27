@@ -35,7 +35,14 @@ func platformRefPath(dir, reference, platform string) string {
 }
 
 func readRef(path string) (digest, reference string, multi bool, err error) {
-	b, err := os.ReadFile(path)
+	// These records are just a digest and a name. Avoid an extra stat
+	// per file when collecting the aliases for an image.
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", false, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return "", "", false, err
 	}

@@ -145,6 +145,59 @@ func TestImageIDAndRetag(t *testing.T) {
 	}
 }
 
+func TestImageLookupIsolatesUnrelatedMetadata(t *testing.T) {
+	home := storage.Home(t.TempDir())
+	dir := home.Path("oci")
+	r := newPullRegistry(t)
+	valid, _ := r.manifest(t, "linux", "arm64", "good")
+	broken, _ := r.manifest(t, "linux", "arm64", "bad")
+	r.tag(broken)
+	checkPull(t, dir, r.ref, PullMissing, broken, "bad")
+	r.tag(valid)
+	checkPull(t, dir, r.ref, PullAlways, valid, "good")
+	if err := os.WriteFile(filepath.Join(dir, "images", broken.Digest.Hex, "config.json"), []byte("{"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectImage(home, broken.Digest.String()); err == nil || !strings.Contains(err.Error(), broken.Digest.String()) {
+		t.Fatalf("expected error for the damaged image, got %v", err)
+	}
+	if _, err := InspectImage(home, "local/absent"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing tag: %v", err)
+	}
+	// Ordinary lookups also have no reason to decode container metadata.
+	container := home.Path("containers/app")
+	if err := os.MkdirAll(container, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(container, "image.json"), []byte("{"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	prefix := valid.Digest.Hex[:12]
+	for _, target := range []string{r.ref.Name(), valid.Digest.String(), valid.Digest.Hex, prefix} {
+		info, err := InspectImagePlatform(home, target, "linux/arm64")
+		if err != nil || info.Digest != valid.Digest.String() || !slices.Equal(info.References, []string{r.ref.Name()}) {
+			t.Fatalf("inspect %s: %+v, %v", target, info, err)
+		}
+	}
+	img, err := Pull(t.Context(), prefix, Options{Home: home, Pull: PullNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	img.Close()
+	if img.Digest() != valid.Digest.String() || !slices.Equal(img.References(), []string{r.ref.Name()}) {
+		t.Fatal("pull by ID lost the image or its references")
+	}
+	if _, err := RemoveImage(home, prefix); err == nil {
+		t.Fatal("removed an image without verifying container bindings")
+	}
+	if err := os.RemoveAll(container); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := RemoveImage(home, r.ref.Name()); err != nil || result.Deleted != valid.Digest.String() {
+		t.Fatalf("remove: %+v, %v", result, err)
+	}
+}
+
 func TestImageRemovalDuringPull(t *testing.T) {
 	home := storage.Home(t.TempDir())
 	dir := home.Path("oci")
