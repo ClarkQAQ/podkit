@@ -51,15 +51,25 @@ const (
 	nonblock      = 0x800
 	asyncIO       = 0x2000
 	cloexec       = 0x80000
-	msgPeek       = 2
-	msgTrunc      = 32
-	msgDontwait   = 64
+
+	msgPeek        = 2
+	msgCtrunc      = 8
+	msgTrunc       = 32
+	msgDontwait    = 64
+	msgCmsgCloexec = 0x40000000
+	scmRights      = 1
+	scmCredentials = 2
 )
+
+type unixCredentials struct {
+	pid, uid, gid uint32
+}
 
 type message struct {
 	data        []byte
 	from        []byte
 	rights      []*file
+	creds       unixCredentials
 	hopLimit    uint8
 	hasHopLimit bool
 	truncated   bool
@@ -78,6 +88,7 @@ type socket struct {
 	backlog                                int
 	local, remote                          []byte
 	peer                                   *socket
+	passCred                               bool
 	pending                                []*socket
 	messages                               []message
 	release                                func()
@@ -684,6 +695,7 @@ func (t *task) connectSocket(f *file, b []byte) int64 {
 		return -91
 	}
 	conn := &socket{family: s.family, kind: s.kind, local: listener.local, remote: s.local, peer: s, pid: listener.pid, uid: listener.uid, gid: listener.gid}
+	conn.passCred = listener.passCred
 	s.peer = conn
 	s.remote = listener.local
 	listener.pending = append(listener.pending, conn)
@@ -1109,6 +1121,11 @@ func (t *task) sendSocket(f *file, msg message, dest []byte, flags uint64) int64
 		if s.kind == sockStream && len(msg.data) == 0 {
 			return 0
 		}
+		// SCM_CREDENTIALS identifies the writer, even on an inherited socket.
+		// A pending connection has no inode until accept and always saves it.
+		if s.family == afUnix && msg.creds.pid == 0 && (s.passCred || peer.passCred || peer.inode == 0) {
+			msg.creds = unixCredentials{uint32(t.tgid()), t.ids(false).Real, t.ids(true).Real}
+		}
 		for _, r := range msg.rights {
 			r.refs++
 		}
@@ -1195,13 +1212,16 @@ func (t *task) recvSocket(f *file, b []byte, flags uint64) (message, int64) {
 	return msg, int64(len(msg.data))
 }
 
-// Unix streams cross send boundaries, but a recvmsg stops at the first
-// SCM_RIGHTS record. A partial read consumes its rights only once.
+// Unix streams stop at the first SCM_RIGHTS record or credential change.
+// A partial read consumes rights once but retains the sender's credentials.
 func (s *socket) recvStream(b []byte, peek bool) message {
-	msg := message{from: s.messages[0].from}
+	msg := message{from: s.messages[0].from, creds: s.messages[0].creds}
 	copied, consumed := 0, 0
 	for i := range s.messages {
 		front := &s.messages[i]
+		if s.passCred && front.creds != msg.creds {
+			break
+		}
 		n := copy(b[copied:], front.data)
 		copied += n
 		msg.rights = front.rights
@@ -1224,6 +1244,27 @@ func (s *socket) recvStream(b []byte, peek bool) message {
 	s.messages = s.messages[consumed:]
 	msg.data = b[:copied]
 	return msg
+}
+
+func (t *task) readCredentials(ptr uint64, creds *unixCredentials) int64 {
+	var raw [12]byte
+	if !t.Read(ptr, raw[:]) {
+		return -14
+	}
+	pid, uid, gid := le.Uint32(raw[:]), le.Uint32(raw[4:]), le.Uint32(raw[8:])
+	if uid == ^uint32(0) || gid == ^uint32(0) {
+		return -22
+	}
+	if pid != uint32(t.tgid()) && !t.hasCapability(capSysAdmin) ||
+		!t.ids(false).contains(uid) && !t.hasCapability(capSetUID) ||
+		!t.ids(true).contains(gid) && !t.hasCapability(capSetGID) {
+		return -1
+	}
+	if pid != uint32(t.tgid()) && t.tasks[int(pid)] == nil {
+		return -3
+	}
+	*creds = unixCredentials{pid, uid, gid}
+	return 0
 }
 
 func (t *task) socketMessage(f *file, h, flags uint64, write bool) int64 {
@@ -1276,7 +1317,16 @@ func (t *task) socketMessage(f *file, h, flags uint64, write bool) int64 {
 			if size < 16 || size > length {
 				return -22
 			}
-			if le.Uint32(ch[8:]) == 1 && le.Uint32(ch[12:]) == 1 {
+			level, kind := le.Uint32(ch[8:]), le.Uint32(ch[12:])
+			switch {
+			case level == 1 && kind == scmCredentials && f.sock.family == afUnix:
+				if size != 28 {
+					return -22
+				}
+				if err := t.readCredentials(control+16, &msg.creds); err != 0 {
+					return err
+				}
+			case level == 1 && kind == scmRights:
 				for i := uint64(16); i+4 <= size; i += 4 {
 					var raw [4]byte
 					if !t.Read(control+i, raw[:]) {
@@ -1317,65 +1367,92 @@ func (t *task) socketMessage(f *file, h, flags uint64, write bool) int64 {
 	if e := t.putSockAddr(addr, h+8, msg.from); e != 0 {
 		return e
 	}
+	if err := t.putSocketControl(f.sock, msg, h, control, length, flags); err != 0 {
+		return err
+	}
+	return n
+}
+
+func (t *task) putSocketControl(s *socket, msg message, h, control, length, flags uint64) int64 {
 	var written uint64
-	var outFlags uint32
+	outFlags := uint32(flags) & msgCmsgCloexec
 	if msg.truncated {
 		outFlags |= msgTrunc
+	}
+	putControl := func(level, kind uint32, data []byte) bool {
+		if control == 0 || length < 16 {
+			outFlags |= msgCtrunc
+			return true
+		}
+		size := uint64(16 + len(data))
+		if length < size {
+			outFlags |= msgCtrunc
+			size = length
+		}
+		var header [16]byte
+		le.PutUint64(header[:], size)
+		le.PutUint32(header[8:], level)
+		le.PutUint32(header[12:], kind)
+		if !t.Write(control, header[:]) || !t.Write(control+16, data[:size-16]) {
+			return false
+		}
+		step := min(length, (size+7)&^7)
+		written += step
+		control += step
+		length -= step
+		return true
+	}
+	if s.passCred && (msg.data != nil || s.kind == sockStream) {
+		cred := msg.creds
+		if cred.pid == 0 && msg.data != nil {
+			// SO_PASSCRED was enabled after this send.
+			cred.uid, cred.gid = 65534, 65534
+		}
+		var data [12]byte
+		le.PutUint32(data[:], cred.pid)
+		le.PutUint32(data[4:], cred.uid)
+		le.PutUint32(data[8:], cred.gid)
+		if !putControl(1, scmCredentials, data[:]) {
+			return -14
+		}
 	}
 	if len(msg.rights) != 0 {
 		num := 0
 		if length >= 20 && control != 0 {
 			num = min(int((length-16)/4), len(msg.rights))
-			buf := make([]byte, 16+8*((num+1)/2))
+			buf := make([]byte, 4*num)
 			for j, r := range msg.rights[:num] {
-				fd := t.addfd(r, 0, flags&0x40000000 != 0)
+				fd := t.addfd(r, 0, flags&msgCmsgCloexec != 0)
 				if fd < 0 {
 					num = j
 					break
 				}
-				le.PutUint32(buf[16+j*4:], uint32(fd))
+				le.PutUint32(buf[j*4:], uint32(fd))
 			}
-			if num != 0 {
-				used := uint64(16 + 4*num)
-				written = min(length, (used+7)&^7)
-				le.PutUint64(buf, used)
-				le.PutUint32(buf[8:], 1)
-				le.PutUint32(buf[12:], 1)
-			}
-			if written > 0 && !t.Write(control, buf[:written]) {
+			if num != 0 && !putControl(1, scmRights, buf[:4*num]) {
 				for j := range num {
-					t.closefd(int(le.Uint32(buf[16+j*4:])))
+					t.closefd(int(le.Uint32(buf[j*4:])))
 				}
 				return -14
 			}
 		}
 		if num < len(msg.rights) {
-			outFlags |= 8
+			outFlags |= msgCtrunc
 		}
 	}
 	if msg.hasHopLimit {
-		if control == 0 || length < 20 {
-			outFlags |= 8
-		} else {
-			var buf [24]byte
-			le.PutUint64(buf[:], 20)
-			le.PutUint32(buf[8:], 41) // IPPROTO_IPV6
-			if f.sock.options[[2]uint64{41, 8}] != 0 {
-				le.PutUint32(buf[12:], 8) // IPV6_2292HOPLIMIT
-			} else {
-				le.PutUint32(buf[12:], 52) // IPV6_HOPLIMIT
-			}
-			le.PutUint32(buf[16:], uint32(msg.hopLimit))
-			written = min(length, 24)
-			if !t.Write(control, buf[:written]) {
-				return -14
-			}
+		kind := uint32(52) // IPV6_HOPLIMIT
+		if s.options[[2]uint64{41, 8}] != 0 {
+			kind = 8 // IPV6_2292HOPLIMIT
+		}
+		if !putControl(41, kind, []byte{msg.hopLimit, 0, 0, 0}) {
+			return -14
 		}
 	}
 	if !t.Put64(h+40, written) || !t.Put32(h+48, outFlags) {
 		return -14
 	}
-	return n
+	return 0
 }
 
 func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write bool) int64 {
@@ -1427,6 +1504,11 @@ func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write boo
 					minimum *= 2
 				}
 				val = max(minimum, 2*min(val, maxRequest))
+			case 16: // SO_PASSCRED
+				if s.family == afUnix {
+					s.passCred = val != 0
+					return 0
+				}
 			case 18: // SO_RCVLOWAT
 				val = max(1, min(val, 1<<31-1))
 				if size := s.options[[2]uint64{1, 8}]; s.ep != nil && s.kind == sockStream && size != 0 {
@@ -1489,6 +1571,10 @@ func (t *task) socketOption(s *socket, level, key, ptr, length uint64, write boo
 		case 7, 8:
 			if val == 0 {
 				val = 212992
+			}
+		case 16:
+			if s.passCred {
+				val = 1
 			}
 		case 17:
 			if peer := s.peer; peer != nil {
