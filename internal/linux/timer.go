@@ -116,7 +116,8 @@ func (t *task) timerfdSettime(f *file, flags, ptr, old uint64) int64 {
 		value = addDuration(f.timer.now(t.Kernel), value)
 	}
 	f.timer.Interval, f.timer.Deadline = interval, value
-	t.resetEdge(f)
+	f.eventChanged(1)
+	t.updateEdges(f)
 	if old != 0 {
 		return t.getTimer(&previous, old, time.Nanosecond)
 	}
@@ -150,25 +151,25 @@ func (t *task) timerChanged() {
 	}
 }
 
-func (t *task) timerDeadline(now time.Time) time.Time {
-	var next time.Time
-	include := func(timer *intervalTimer) {
-		if timer.Deadline == 0 {
-			return
-		}
-		// CPU clocks and adjustable wall clocks do not track uptime.
-		if timer.Clock == 2 || timer.Clock == 3 || timer.Absolute && (timer.Clock == 0 || timer.Clock == 8 || timer.Clock == 11) {
-			next = earlier(next, now.Add(time.Millisecond))
-		} else {
-			next = earlier(next, t.started.Add(timer.Deadline))
-		}
+func (timer *intervalTimer) wakeAt(k *Kernel) time.Time {
+	if timer.Deadline == 0 {
+		return time.Time{}
 	}
+	// CPU clocks and adjustable wall clocks do not track uptime.
+	if timer.Clock == 2 || timer.Clock == 3 || timer.Absolute && (timer.Clock == 0 || timer.Clock == 8 || timer.Clock == 11) {
+		return time.Now().Add(time.Millisecond)
+	}
+	return k.started.Add(timer.Deadline)
+}
+
+func (t *task) timerDeadline() time.Time {
+	var next time.Time
 	for i := range t.Timers.Interval {
-		include(&t.Timers.Interval[i])
+		next = earlier(next, t.Timers.Interval[i].wakeAt(t.Kernel))
 	}
 	for _, p := range t.Timers.POSIX {
 		if p.Signal != 0 {
-			include(&p.Timer)
+			next = earlier(next, p.Timer.wakeAt(t.Kernel))
 		}
 	}
 	return next
@@ -405,7 +406,7 @@ func (t *task) notificationIO(f *file, addr, size uint64, write bool) int64 {
 				return -14
 			}
 			f.timer.Deadline = next
-			t.resetEdge(f)
+			f.eventChanged(1)
 			return 8
 		}
 	} else {
@@ -445,6 +446,9 @@ func (t *task) notificationIO(f *file, addr, size uint64, write bool) int64 {
 	}
 	if f.flags&nonblock != 0 {
 		return -11
+	}
+	if f.timer != nil {
+		return t.waitFile(f, f.timer.wakeAt(t.Kernel))
 	}
 	return t.block()
 }

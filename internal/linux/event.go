@@ -20,12 +20,12 @@ func (e *event) ready() uint16 {
 
 // Registration, notification and the readiness check all hold the kernel
 // lock. One change wakes every thread sharing the open description.
-func (t *task) waitFile(f *file) int64 {
+func (t *task) waitFile(f *file, deadline time.Time) int64 {
 	if f.change == nil {
 		f.change = make(chan struct{})
 	}
 	t.streamChange = f.change
-	return t.blockOnEvent()
+	return t.blockOnEventUntil(deadline)
 }
 
 func (f *file) changed() {
@@ -83,7 +83,7 @@ func (t *task) eventIO(f *file, addr, n uint64, write bool) int64 {
 	if f.flags&2048 != 0 {
 		return -11
 	}
-	return t.waitFile(f)
+	return t.waitFile(f, time.Time{})
 }
 
 // Linux keys registrations by both the fd number and the open file description.
@@ -276,13 +276,23 @@ func (t *task) epoll(num uint64, ep *file, b, c, d, e uint64) int64 {
 	if wait >= 0 && t.timeout(wait) {
 		return 0
 	}
-	for key := range ep.candidates {
+	var deadline time.Time
+	for key, w := range ep.candidates {
+		if timer := key.f.timer; timer != nil {
+			// An undrained edge must not keep waking on a past deadline.
+			if w.Events&1 != 0 && w.Last&1 == 0 {
+				deadline = earlier(deadline, timer.wakeAt(t.Kernel))
+			}
+			continue
+		}
 		if t.wake == nil || key.f.sock == nil || key.f.sock.queue == nil {
 			return t.block()
 		}
 	}
 	for key, w := range ep.candidates {
-		t.subscribeSocket(key.f.sock, uint16(w.Events), uint16(w.Last))
+		if s := key.f.sock; s != nil {
+			t.subscribeSocket(s, uint16(w.Events), uint16(w.Last))
+		}
 	}
-	return t.waitFile(ep)
+	return t.waitFile(ep, deadline)
 }

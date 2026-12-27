@@ -78,6 +78,79 @@ func TestTimerFD(t *testing.T) {
 	}
 }
 
+func TestTimerFDWaiters(t *testing.T) {
+	p := notificationTask(t)
+	checkCall(t, p, 0, 85, 1, 0)
+	checkCall(t, p, 1, 20)
+	p.words(0x1100, 1, 42)
+	checkCall(t, p, 0, 21, 1, 1, 0, 0x1100)
+	reader, setter := ipcPeer(p), ipcPeer(p)
+	reader.fds, setter.fds = p.fds, p.fds
+	wait := func() {
+		t.Helper()
+		checkBlocked(t, p, 22, 1, 0x1200, 1, 120000)
+		checkBlocked(t, reader, 63, 0, 0x1200, 8)
+		p.finishTurn(false, time.Now())
+		reader.finishTurn(false, time.Now())
+		if p.canRun() || reader.canRun() {
+			t.Fatal("timer wait remained runnable")
+		}
+	}
+	wait()
+	timeout := p.Until
+	for _, seconds := range []uint64{60, 30, 0} {
+		setter.words(0x1000, 0, 0, seconds, 0)
+		checkCall(t, setter, 0, 86, 0, 0, 0x1000)
+		if !p.canRun() || !reader.canRun() {
+			t.Fatal("timerfd_settime missed a waiter")
+		}
+		wait()
+		deadline := p.started.Add(p.fds[0].timer.Deadline)
+		if seconds == 0 {
+			deadline = time.Time{}
+		}
+		if reader.retry != deadline || p.Until != timeout || p.retry != earlier(timeout, deadline) {
+			t.Fatalf("timerfd_settime(%d) left stale deadlines", seconds)
+		}
+	}
+}
+
+func TestTimerFDEdgeWaitSnapshot(t *testing.T) {
+	p := notificationTask(t)
+	p.started = time.Now().Add(-5 * time.Second)
+	checkCall(t, p, 0, 85, 1, 0)
+	p.words(0x1000, 60, 0, 1, 0)
+	checkCall(t, p, 0, 86, 0, 1, 0x1000)
+	checkCall(t, p, 1, 20)
+	p.words(0x1100, 1<<31|1, 42)
+	checkCall(t, p, 0, 21, 1, 1, 0, 0x1100)
+	checkCall(t, p, 1, 22, 1, 0x1200, 1, 0)
+	checkBlocked(t, p, 22, 1, 0x1200, 1, ^uint64(0))
+
+	k := restoreIPC(t, p)
+	q := k.tasks[p.ID]
+	q.Stopped = false
+	defer func() { q.Stopped = true }()
+	checkBlocked(t, q, 22, 1, 0x1200, 1, ^uint64(0))
+	q.finishTurn(false, time.Now())
+	if !q.retry.IsZero() || q.canRun() {
+		t.Fatal("undrained edge scheduled a retry on a past deadline")
+	}
+	reader := ipcPeer(q)
+	reader.fds = q.fds
+	checkCall(t, reader, 8, 63, 0, 0x1200, 8)
+	if !q.canRun() {
+		t.Fatal("draining the timer did not wake epoll")
+	}
+	checkBlocked(t, q, 22, 1, 0x1200, 1, ^uint64(0))
+	q.finishTurn(true, time.Now())
+	if q.retry != k.started.Add(61*time.Second) || q.canRun() {
+		t.Fatal("epoll failed to schedule the next period")
+	}
+	k.started = k.started.Add(-time.Minute)
+	checkCall(t, q, 1, 22, 1, 0x1200, 1, 0)
+}
+
 func TestRealTimer(t *testing.T) {
 	p := notificationTask(t)
 	checkCall(t, p, -22, 102, 3, 0x1000)

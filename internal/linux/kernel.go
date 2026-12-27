@@ -873,15 +873,15 @@ func (t *task) finishTurn(wasWaiting bool, begin time.Time) {
 		t.Until = time.Time{}
 		return
 	}
-	t.retry = t.Until
+	if !t.eventWait {
+		t.retry = end.Add(time.Millisecond)
+	}
+	t.retry = earlier(t.retry, t.Until)
 	if t.mmsg != nil {
 		t.retry = earlier(t.retry, t.mmsg.until)
 	}
 	if t.Timers != nil {
-		t.retry = earlier(t.retry, t.timerDeadline(end))
-	}
-	if !t.eventWait {
-		t.retry = earlier(t.retry, end.Add(time.Millisecond))
+		t.retry = earlier(t.retry, t.timerDeadline())
 	}
 }
 
@@ -1171,7 +1171,12 @@ func (t *task) block() int64 {
 }
 
 func (t *task) blockOnEvent() int64 {
-	t.waiting, t.eventWait = true, true
+	return t.blockOnEventUntil(time.Time{})
+}
+
+// A descriptor can become ready before the syscall's own timeout.
+func (t *task) blockOnEventUntil(deadline time.Time) int64 {
+	t.waiting, t.eventWait, t.retry = true, true, deadline
 	return 0
 }
 

@@ -126,7 +126,7 @@ func TestEpollEventWake(t *testing.T) {
 }
 
 func TestSchedulerSocketWake(t *testing.T) {
-	for _, op := range []string{"read", "epoll"} {
+	for _, op := range []string{"read", "epoll", "epollTimer"} {
 		t.Run(op, func(t *testing.T) {
 			p := notificationTask(t)
 			p.wake, p.Kernel.ready = make(chan struct{}, 1), make(chan struct{}, 1)
@@ -136,16 +136,24 @@ func TestSchedulerSocketWake(t *testing.T) {
 			p.words(0x1000, 0x0100007f12340002, 0)
 			checkCall(t, p, 0, 200, 0, 0x1000, 16)
 			checkCall(t, p, 0, 203, 1, 0x1000, 16)
-			if op == "epoll" {
+			var deadline time.Time
+			if op != "read" {
 				checkCall(t, p, 2, 20)
 				p.words(0x1100, 1, 42)
 				checkCall(t, p, 0, 21, 2, 1, 0, 0x1100)
+				if op == "epollTimer" {
+					checkCall(t, p, 3, 85, 1, 0)
+					p.words(0x1400, 0, 0, 60, 0)
+					checkCall(t, p, 0, 86, 3, 0, 0x1400)
+					checkCall(t, p, 0, 21, 2, 1, 3, 0x1100)
+					deadline = p.started.Add(p.fds[3].timer.Deadline)
+				}
 				checkBlocked(t, p, 22, 2, 0x1200, 1, ^uint64(0))
 			} else {
 				checkBlocked(t, p, 63, 0, 0x1300, 8)
 			}
 			p.finishTurn(false, time.Now())
-			if len(p.socketWaits) != 1 || !p.retry.IsZero() || p.canRun() {
+			if len(p.socketWaits) != 1 || p.retry != deadline || p.canRun() {
 				t.Fatal("UDP wait did not subscribe")
 			}
 			peer := ipcPeer(p)
@@ -163,7 +171,7 @@ func TestSchedulerSocketWake(t *testing.T) {
 			if len(p.socketWaits) != 0 {
 				t.Fatal("socket subscription survived retry")
 			}
-			if op == "epoll" {
+			if op != "read" {
 				checkCall(t, p, 1, 22, 2, 0x1200, 1, 0)
 			}
 			checkCall(t, p, 8, 63, 0, 0x1300, 8)
