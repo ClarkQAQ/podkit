@@ -258,12 +258,12 @@ func changeContainer(home storage.Home, name string, change func(string, Contain
 		if err != nil {
 			return err
 		}
-		running, err := vfs.DiskInUse(filepath.Join(c.Dir, "root.ugfs"))
+		running, err := vfs.DiskBusy(filepath.Join(c.Dir, "root.ugfs"))
 		if err != nil {
 			return err
 		}
 		if running {
-			return fmt.Errorf("container %q is running", name)
+			return fmt.Errorf("container %q is running or open for reading", name)
 		}
 		return change(cache, c)
 	})
