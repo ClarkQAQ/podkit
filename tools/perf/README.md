@@ -1,6 +1,6 @@
 # Linux guest execution benchmarks
 
-The [JIT and interpreter benchmark](#jit-vs-interpreter) times individual guest processes. The [shell benchmark](#shell-benchmark) measures startup and four commands in fresh host processes. The [multicore benchmark](#multicore-benchmark) changes the CPU count while keeping total work fixed. For syscall checks see the [ABI comparison guide](../abi/README.md).
+The [JIT and interpreter benchmark](#jit-vs-interpreter) times individual guest processes. The [shell benchmark](#shell-benchmark) measures startup and four commands in fresh host processes. The [multicore benchmark](#multicore-benchmark) changes the CPU count while keeping total work fixed. The [directory disk benchmark](disk/README.md) measures stopped reads, cold starts and durable random writes. For syscall checks see the [ABI comparison guide](../abi/README.md).
 
 ## Benchmark both guest architectures
 

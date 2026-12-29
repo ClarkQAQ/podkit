@@ -408,6 +408,11 @@ func (n *Node) Preallocate(start, end int64, keep, exempt bool) error {
 	if !n.available(end) {
 		return syscall.ENOSPC
 	}
+	if !keep && end > n.inode.Size {
+		if err := n.inode.materialize(); err != nil {
+			return err
+		}
+	}
 	reserve := n.reserveGrowth
 	if keep {
 		reserve = n.reserve

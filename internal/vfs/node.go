@@ -116,7 +116,7 @@ func (n *Node) Immutable() []byte {
 }
 
 func (i *inode) immutable() []byte {
-	if i.original && i.Mode&TypeMask == Regular && len(i.pages) == 0 && len(i.holes) == 0 && i.Size == int64(len(i.data)) {
+	if i.original && i.extents == nil && i.Mode&TypeMask == Regular && len(i.pages) == 0 && len(i.holes) == 0 && i.Size == int64(len(i.data)) {
 		return i.data
 	}
 	return nil
@@ -163,7 +163,15 @@ func (i *inode) ReadAt(b []byte, off int64) (int, error) {
 		pos := off - base
 		size := min(int64(len(left)), pageSize-pos)
 		dst := left[:size]
-		if p := i.pages[base]; p != nil {
+		p := i.pages[base]
+		if p == nil && i.extents != nil {
+			var err error
+			p, err = i.extents.page(base)
+			if err != nil {
+				return count - len(left), err
+			}
+		}
+		if p != nil {
 			copy(dst, p[pos:])
 		} else if off < int64(len(i.data)) && !i.holes[base] {
 			clear(dst[copy(dst, i.data[off:]):])
@@ -272,6 +280,9 @@ func (n *Node) MapShared(off int64, pages []*[pageSize]byte, exact, exempt bool)
 	if count == 0 {
 		return 0, nil
 	}
+	if err := n.inode.prepareRange(off, off+(count-1)*pageSize+1); err != nil {
+		return 0, err
+	}
 	if _, err := n.reserve(off, off+(count-1)*pageSize+1, false, exempt); err != nil {
 		return 0, err
 	}
@@ -357,6 +368,9 @@ func (n *Node) WriteAs(b []byte, pos *int64, exempt bool) (int, error) {
 	if !n.available(end) {
 		return 0, syscall.ENOSPC
 	}
+	if err := n.inode.prepareRange(off, end); err != nil {
+		return 0, err
+	}
 	end, err := n.reserveGrowth(off, end, true, exempt)
 	if end == off {
 		return 0, err
@@ -399,6 +413,11 @@ func (n *Node) Truncate(size int64) error {
 	if !n.available(size) {
 		return syscall.ENOSPC
 	}
+	if size != 0 && size != n.inode.Size {
+		if err := n.inode.materialize(); err != nil {
+			return err
+		}
+	}
 	if _, err := n.reserveGrowth(size, size, false, false); err != nil {
 		return err
 	}
@@ -407,6 +426,9 @@ func (n *Node) Truncate(size int64) error {
 }
 
 func (n *Node) truncate(size int64) {
+	if size == 0 {
+		n.inode.extents = nil
+	}
 	// ftruncate and O_TRUNC release KEEP_SIZE reservations past the
 	// requested EOF even when the visible length was already identical.
 	if size <= n.inode.Size {
@@ -617,6 +639,9 @@ func (n *Node) PunchHole(start, length int64) error {
 	}
 	if n.host != nil {
 		return syscall.ENOTSUP
+	}
+	if err := n.inode.materialize(); err != nil {
+		return err
 	}
 	first, last := rootPages(start), (start+length)/pageSize
 	end := min(n.inode.Size, start+length)

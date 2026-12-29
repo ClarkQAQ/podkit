@@ -194,6 +194,12 @@ func (f *FS) loadRootQuota(limit int64, reservations map[uint64][]quotaExtent) {
 			q.used += q.chargedBytes(i.Ino)
 			return
 		}
+		if i.extents != nil && i.extents.dense {
+			pages := rootPages(i.Size)
+			q.Allocated[i.Ino] = []quotaExtent{{0, pages}}
+			q.used += uint64(pages) * pageSize
+			return
+		}
 		if len(i.pages) == 0 {
 			return
 		}

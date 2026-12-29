@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/gob"
 	"errors"
@@ -30,7 +31,8 @@ type store struct {
 }
 
 type fileRecord struct {
-	Attrs FileAttrs
+	backing *readExtents
+	Attrs   FileAttrs
 	Info
 	Xattrs     map[string][]byte
 	Original   bool
@@ -59,6 +61,29 @@ type image struct {
 const signature = "UGFS\x02"
 
 func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
+	// A snapshot is self-contained. A disk flush may retire an unlinked
+	// inode's extents while its open descriptors still need their contents.
+	if snapshot {
+		for _, n := range f.files {
+			if err := n.materialize(); err != nil {
+				return err
+			}
+		}
+	}
+	for n := range f.opened {
+		if n.host == nil && (snapshot || n.inode.Nlink == 0) {
+			if err := n.inode.materialize(); err != nil {
+				return err
+			}
+		}
+	}
+	for n := range f.shared {
+		if snapshot || n.Nlink == 0 {
+			if err := n.materialize(); err != nil {
+				return err
+			}
+		}
+	}
 	i := image{Disk: disk, Next: f.next, Files: map[string]uint64{}, Nodes: map[uint64]fileRecord{}, RootFSSize: f.rootSize()}
 	if snapshot {
 		i.Guests, i.MountID = f.guests, f.mountID
@@ -77,14 +102,14 @@ func (f *FS) encode(w io.Writer, disk identity, snapshot bool) error {
 		}
 	}
 	save := func(n *inode) {
-		rec := fileRecord{Info: n.Info, Original: n.original, BaseSize: int64(len(n.data)), Data: n.data, Pages: n.pages}
+		rec := fileRecord{backing: n.extents, Info: n.Info, Original: n.original, BaseSize: int64(len(n.data)), Data: n.data, Pages: n.pages}
 		rec.Xattrs, rec.Attrs = n.xattrs, n.attrs
 		rec.Linkable = n.linkable
 		rec.RootOrphan = n.rootOrphan
 		rec.Holes = n.holes
 		rec.Quota = n.quota
 		if q := f.rootQuota; q != nil && len(q.Allocated[n.Ino]) != 0 {
-			if n.Nlink == 0 || len(f.shared[n]) != 0 || q.chargedBytes(n.Ino) != uint64(len(n.pages))*pageSize {
+			if n.Nlink == 0 || len(f.shared[n]) != 0 || q.chargedBytes(n.Ino) != uint64(n.allocatedPages())*pageSize {
 				if i.RootReservations == nil {
 					i.RootReservations = make(map[uint64][]quotaExtent)
 				}
@@ -189,7 +214,7 @@ func (f *FS) apply(img *image, snapshot bool) error {
 				return errors.New("invalid guest page")
 			}
 		}
-		nodes[id] = &inode{quota: r.Quota, Info: r.Info, xattrs: r.Xattrs, attrs: r.Attrs, data: r.Data, pages: r.Pages, holes: r.Holes, original: r.Original, linkable: r.Linkable, rootOrphan: r.RootOrphan}
+		nodes[id] = &inode{quota: r.Quota, Info: r.Info, xattrs: r.Xattrs, attrs: r.Attrs, data: r.Data, pages: r.Pages, extents: r.backing, holes: r.Holes, original: r.Original, linkable: r.Linkable, rootOrphan: r.RootOrphan}
 	}
 	for name, id := range img.Files {
 		if nodes[id] == nil || !path.IsAbs(name) || path.Clean(name) != name {
@@ -254,7 +279,14 @@ func (f *FS) Persist(file, dir string) error {
 	return f.PersistPlatform(file, dir, "")
 }
 
-func (f *FS) PersistPlatform(file, dir, platform string) (err error) {
+func (f *FS) PersistPlatform(file, dir, platform string) error {
+	return f.OpenDisk(context.Background(), file, dir, platform, false)
+}
+
+func (f *FS) OpenDisk(ctx context.Context, file, dir, platform string, lazy bool) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.disk.Platform != "" && f.disk.Platform != platform {
@@ -316,7 +348,7 @@ func (f *FS) PersistPlatform(file, dir, platform string) (err error) {
 	if img.Disk.Platform != platform {
 		return errors.New("guest disk platform mismatch")
 	}
-	if err = f.disk.loadExtents(img); err != nil {
+	if err = f.disk.loadExtents(ctx, img, lazy); err != nil {
 		return err
 	}
 	if f.disk.ID != [16]byte{} {

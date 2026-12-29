@@ -60,6 +60,7 @@ type inode struct {
 	xattrs     map[string][]byte
 	data       []byte // unmodified archive bytes or a symlink's target
 	pages      map[int64][]byte
+	extents    *readExtents
 	holes      map[int64]bool // punched pages masking immutable archive data
 	original   bool
 	rootOrphan bool // unlinked writable-layer file retained by a descriptor or mapping
