@@ -562,7 +562,7 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 	}
 	if flags&(32|1) == 0 {
 		if data := f.node.Immutable(); off < uint64(len(data)) {
-			if !t.MapImage(addr, n, uint8(prot), data[off:]) {
+			if !t.MapImage(addr, n, uint8(prot), data[off:]) || !t.checkMappings(addr, n) {
 				return -12
 			}
 			return int64(addr)
@@ -606,12 +606,19 @@ func (t *task) mapMemory(addr, n, prot, flags, fd, off uint64) int64 {
 				}
 				continue
 			}
+			if !t.admitPages(1, nil, 0) {
+				t.Unmap(addr, n)
+				return -12
+			}
 			p.Data = new([4096]byte)
 			_, err := f.node.ReadAt(p.Data[:], int64(off+i))
 			if err != nil && err != io.EOF {
 				t.Unmap(addr, n)
 				return errno(err)
 			}
+		}
+		if len(shared) > 0 && !t.checkMappings(addr, n) {
+			return -12
 		}
 	}
 	return int64(addr)
@@ -726,6 +733,10 @@ func (t *task) remap(a, b, c, d, e uint64) int64 {
 			for off := uint64(0); off < c; off += memory.PageSize {
 				src, dst := t.PageAt(a+off), t.PageAt(e+off)
 				if src.Data == nil {
+					if !t.admitPages(1, nil, 0) {
+						t.Unmap(e, c)
+						return -12
+					}
 					src.Data = new([memory.PageSize]byte)
 				}
 				dst.Data, dst.Prot = src.Data, src.Prot

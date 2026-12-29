@@ -106,14 +106,16 @@ type Config struct {
 	// JITCacheDir enables cross-VM profiling for single-CPU amd64 guests
 	// and arm64 guests on amd64 hosts. It stores guest code pages and
 	// execution feedback, never host machine code.
-	JITCacheDir       string
-	Restore           *snapshot.Image
-	Hostname          string // Defaults to the restored hostname or "podkit".
-	MemoryMiB         int
-	CPUs              int // Zero selects runtime.GOMAXPROCS(0).
-	Interpret         bool
-	Trace             io.Writer
-	DataFile, DataDir string
+	JITCacheDir string
+	Restore     *snapshot.Image
+	Hostname    string // Defaults to the restored hostname or "podkit".
+	MemoryMiB   int
+	// ResidentMemoryBytes limits distinct resident guest pages and in-memory files across the VM. Zero disables this additional limit.
+	ResidentMemoryBytes int64
+	CPUs                int // Zero selects runtime.GOMAXPROCS(0).
+	Interpret           bool
+	Trace               io.Writer
+	DataFile, DataDir   string
 	// RootFSSizeBytes limits the writable layer in 4 KiB pages. Nil inherits
 	// the stored limit and zero removes it.
 	RootFSSizeBytes *int64
@@ -130,6 +132,14 @@ type Process = linux.Process
 type PublishedPort = linux.PublishedPort
 type Exit = linux.Exit
 type Stats = linux.Stats
+type Usage = linux.Usage
+
+// ErrMemoryLimit marks a refusal caused by the VM-wide resident memory quota.
+var ErrMemoryLimit = linux.ErrMemoryLimit
+
+// Usage returns a consistent sample of CPU time, live tasks and resident pages.
+func (v *VM) Usage() Usage { return v.k.Usage() }
+
 type Session = linux.Session
 type Result struct {
 	Exit
@@ -240,7 +250,7 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 			}
 		}
 	}()
-	if err = fs.PersistPlatform(c.DataFile, c.DataDir, c.Platform); err != nil {
+	if err = fs.OpenDisk(ctx, c.DataFile, c.DataDir, c.Platform, c.ResidentMemoryBytes > 0 && c.Restore == nil); err != nil {
 		return nil, err
 	}
 	if err = fs.SetRootFSSize(c.RootFSSizeBytes); err != nil {
@@ -261,7 +271,7 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 		}
 	}
 	v.k, err = linux.New(ctx, fs, linux.Options{
-		Platform: c.Platform, Hostname: c.Hostname, MemoryMiB: c.MemoryMiB, CPUs: c.CPUs, Interpret: c.Interpret, Trace: c.Trace,
+		Platform: c.Platform, Hostname: c.Hostname, MemoryMiB: c.MemoryMiB, ResidentMemoryBytes: c.ResidentMemoryBytes, CPUs: c.CPUs, Interpret: c.Interpret, Trace: c.Trace,
 		Commands: c.Commands, Devices: bus, Disks: c.Disks, Network: c.Network,
 	})
 	if err != nil {

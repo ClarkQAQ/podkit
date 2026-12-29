@@ -283,6 +283,9 @@ func (n *Node) MapShared(off int64, pages []*[pageSize]byte, exact, exempt bool)
 	if err := n.inode.prepareRange(off, off+(count-1)*pageSize+1); err != nil {
 		return 0, err
 	}
+	if !n.admitPages(off, off+(count-1)*pageSize+1) {
+		return 0, ErrMemoryLimit
+	}
 	if _, err := n.reserve(off, off+(count-1)*pageSize+1, false, exempt); err != nil {
 		return 0, err
 	}
@@ -370,6 +373,9 @@ func (n *Node) WriteAs(b []byte, pos *int64, exempt bool) (int, error) {
 	}
 	if err := n.inode.prepareRange(off, end); err != nil {
 		return 0, err
+	}
+	if !n.admitPages(off, end) {
+		return 0, ErrMemoryLimit
 	}
 	end, err := n.reserveGrowth(off, end, true, exempt)
 	if end == off {

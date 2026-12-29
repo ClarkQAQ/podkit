@@ -46,6 +46,10 @@ func (m *mount) scanUsage() error {
 	if m.usage.limit == 0 {
 		return nil
 	}
+	return m.measureUsage()
+}
+
+func (m *mount) measureUsage() error {
 	seen := make(map[uint64]bool)
 	var total int64
 	err := fs.WalkDir(m.root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {

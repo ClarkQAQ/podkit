@@ -78,19 +78,20 @@ type FS struct {
 type detachedMounts map[*GuestMount]map[uint64]string
 
 type volume struct {
-	rootQuota  *quotaState
-	quotaClock func() int64
-	views      map[uint64]*FS
-	mountID    uint64
-	mu         sync.Mutex
-	files      map[string]*inode
-	mounts     map[string]*mount
-	opened     map[*Node]bool
-	orphans    map[uint64]*inode
-	shared     map[*inode]map[int64][32]byte
-	next       uint64
-	dirty      bool
-	disk       store
+	admitMemory func(int64) bool
+	rootQuota   *quotaState
+	quotaClock  func() int64
+	views       map[uint64]*FS
+	mountID     uint64
+	mu          sync.Mutex
+	files       map[string]*inode
+	mounts      map[string]*mount
+	opened      map[*Node]bool
+	orphans     map[uint64]*inode
+	shared      map[*inode]map[int64][32]byte
+	next        uint64
+	dirty       bool
+	disk        store
 }
 
 type Node struct {
@@ -565,7 +566,9 @@ func (f *FS) WriteFile(name string, b []byte, mode uint32) error {
 		n.replaceRoot(b)
 		return nil
 	}
-	if !n.available(size) {
+	if !n.admitPages(0, size) {
+		err = ErrMemoryLimit
+	} else if !n.available(size) {
 		err = syscall.ENOSPC
 	} else if size > 0 {
 		_, err = n.reserve(0, size, false, false)
@@ -751,7 +754,7 @@ func (f *FS) link(a *Node, name string) error {
 	if err != nil {
 		return err
 	}
-	if a.host != b.host || a.guest != b.guest || f.rootQuota != nil && a.isRootFile() != b.isRootFile() {
+	if a.host != b.host || a.guest != b.guest || (f.rootQuota != nil || f.admitMemory != nil) && a.isRootFile() != b.isRootFile() {
 		return syscall.EXDEV
 	}
 	if a.host != nil {
@@ -895,7 +898,7 @@ func (c Creator) RenameAt2(old, name string, flags uint32) error {
 	if !exchange && strings.HasSuffix(name, "/") && a.inode.Mode&TypeMask != Directory {
 		return syscall.ENOTDIR
 	}
-	if a.host != b.host || a.guest != b.guest || f.rootQuota != nil && a.isRootFile() != b.isRootFile() {
+	if a.host != b.host || a.guest != b.guest || (f.rootQuota != nil || f.admitMemory != nil) && a.isRootFile() != b.isRootFile() {
 		return syscall.EXDEV
 	}
 	if f.busy(a.name) || f.busy(b.name) || a.alias != "" && (f.busy(a.alias) || f.busy(b.alias)) {

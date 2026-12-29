@@ -163,6 +163,9 @@ func (s *Space) accessSecret(addr uint64, p *Page, userCopy bool) bool {
 			if *f.Charged >= s.UserLockLimit/PageSize {
 				return false
 			}
+			if !s.admit(p, addr, false) {
+				return false
+			}
 			*f.Charged++
 			data = new([PageSize]byte)
 			f.pages[m.offset] = data

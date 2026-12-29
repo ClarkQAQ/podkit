@@ -57,6 +57,17 @@ func (s *Space) RemapAnonymous(addr, n, offset uint64, file *SharedFile) bool {
 			return false
 		}
 	}
+	if s.Admit != nil {
+		var pending int64
+		for _, p := range file.Pages[offset : offset+n/PageSize] {
+			if p.Data == nil {
+				pending++
+			}
+		}
+		if pending > 0 && !s.Admit(pending, nil, 0) {
+			return false
+		}
+	}
 	if !s.Map(addr, n, prot, true) {
 		return false
 	}

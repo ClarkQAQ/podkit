@@ -39,11 +39,13 @@ type Options struct {
 	Devices                 *device.Bus
 	Disks                   []disk.Device
 	MemoryMiB, CPUs         int
+	ResidentMemoryBytes     int64
 	Interpret               bool
 	Trace                   io.Writer
 	Commands                map[string]hostcmd.Handler
 }
 type Kernel struct {
+	pageBound     int64
 	cadDisabled   bool
 	bpfID         uint32
 	secretCharges map[uint32]*uint64
@@ -149,6 +151,7 @@ func (p *Process) Signal(name string) error {
 }
 
 type taskState struct {
+	SpawnID                                       int // Stable across fork, exec, setsid and reparenting.
 	Auxv                                          []byte
 	Landlock                                      landlockDomain
 	Processor                                     int // last vCPU plus one
@@ -313,11 +316,22 @@ func New(ctx context.Context, fs *vfs.FS, cfg Options) (*Kernel, error) {
 	if cfg.CPUs == 0 {
 		cfg.CPUs = runtime.GOMAXPROCS(0)
 	}
+	if cfg.ResidentMemoryBytes < 0 {
+		return nil, errors.New("invalid resident memory limit")
+	}
 	if cfg.MemoryMiB < 1 || cfg.CPUs < 1 {
 		return nil, errors.New("invalid guest CPU count or memory size")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	k := &Kernel{ptys: map[int]*file{}, Options: cfg, FS: fs, ctx: ctx, cancel: cancel, tasks: map[int]*task{}, started: time.Now()}
+	if cfg.ResidentMemoryBytes > 0 {
+		k.pageBound = k.residentCount(residentScan{})
+		if k.pageBound > cfg.ResidentMemoryBytes/memory.PageSize {
+			cancel()
+			return nil, ErrMemoryLimit
+		}
+		fs.SetMemoryAdmission(func(n int64) bool { return k.admitMemory(n, residentScan{fsLocked: true}) })
+	}
 	k.usage.Busy = make([]time.Duration, k.CPUs)
 	k.syncQuotaClock()
 	for _, p := range []string{"/proc/net", "/sys/devices/system/cpu", "/dev/shm", "/dev/pts", "/tmp", "/run/host/bin", "/root", "/etc"} {
@@ -536,7 +550,7 @@ func (k *Kernel) Spawn(ctx context.Context, c Command) (*Process, error) {
 	id := k.pid()
 	in, out, stderr := newStream(), newStream(), newStream()
 	p := &Process{Stdin: in, Stdout: out, Stderr: stderr, PID: uint32(id), SessionID: c.DetachID, done: make(chan struct{}), kernel: k}
-	t := &task{Kernel: k, ctx: ctx, proc: p, taskState: taskState{ID: id, Group: id, Cmd: c, Dir: c.Dir, UID: uid, GID: gid, Umask: 022}, clo: map[int]bool{}, fds: map[int]*file{
+	t := &task{Kernel: k, ctx: ctx, proc: p, taskState: taskState{ID: id, SpawnID: id, Group: id, Cmd: c, Dir: c.Dir, UID: uid, GID: gid, Umask: 022}, clo: map[int]bool{}, fds: map[int]*file{
 		0: {refs: 1, input: in, name: "/dev/stdin", tty: c.PTY}, 1: {refs: 1, output: out, flags: 1, name: "/dev/stdout", tty: c.PTY}, 2: {refs: 1, output: stderr, flags: 1, name: "/dev/stderr", tty: c.PTY}}}
 	t.EffectiveCaps, t.PermittedCaps = c.Capabilities, c.Capabilities
 	t.NoNewPrivs = c.NoNewPrivs
@@ -641,6 +655,10 @@ func (t *task) execFile(name string, args, env []string, node *vfs.Node) error {
 	img, err := t.loader.Load(elf.Config{AMD64: t.isX86(), Executable: executable, Path: name, Args: args, Env: env, UID: t.UID, GID: t.GID, MemoryMiB: t.MemoryMiB})
 	if err != nil {
 		return err
+	}
+	if !t.admitExec(t, img.Space) {
+		img.Space.Release()
+		return ErrMemoryLimit
 	}
 	if !t.Interpret && !t.isX86() && t.engine == nil {
 		t.engine, err = t.translations.Engine()
@@ -1003,7 +1021,10 @@ func (t *task) runSerial(quantum int) {
 			if !blocked {
 				ret = t.syscall(num, args)
 			}
-			if !blocked && ret == -14 {
+			if t.Space != nil && t.MemoryFault {
+				t.MemoryFault = false
+				ret = -12
+			} else if !blocked && ret == -14 {
 				t.handlePageFault(true)
 			}
 			if t.Trace != nil && !t.waiting {
@@ -1032,7 +1053,7 @@ func (t *task) runSerial(quantum int) {
 		case errors.Is(err, arm64.ErrBreakpoint):
 			sig = 5
 		case errors.Is(err, arm64.ErrFault):
-			if t.handlePageFault(false) {
+			if t.memoryFailure() || t.handlePageFault(false) {
 				return
 			}
 			sig = 11
@@ -1186,6 +1207,9 @@ func (t *task) clone(flags, sp, ptid, tls, ctid uint64) int64 {
 	const namespaces = 0x7a000000
 	if flags&namespaces != 0 || flags&cloneMount != 0 && flags&0x200 != 0 {
 		return -22
+	}
+	if flags&0x100 == 0 && !t.PrepareFork() {
+		return -12
 	}
 	c := *t
 	c.Restart = 0

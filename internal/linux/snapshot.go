@@ -795,6 +795,18 @@ func (k *Kernel) Restore(img *Machine) (err error) {
 		}
 	}
 	k.FS.ReleaseRootOrphans()
+	if k.ResidentMemoryBytes != 0 {
+		for _, t := range pending {
+			k.tasks[t.ID] = t
+			if t.Space != nil {
+				t.Space.Admit = k.admitPages
+			}
+		}
+		k.pageBound = k.residentCount(residentScan{})
+		if k.pageBound > k.ResidentMemoryBytes/memory.PageSize {
+			return ErrMemoryLimit
+		}
+	}
 	for _, t := range pending {
 		if t.Exited {
 			k.tasks[t.ID] = t

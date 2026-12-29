@@ -75,6 +75,8 @@ type segment struct {
 }
 
 type Space struct {
+	Admit                Admission
+	MemoryFault          bool
 	Barriers             uint32
 	Keys                 uint16
 	ExecuteKey           int8
@@ -352,6 +354,9 @@ func (s *Space) Populate(a uint64) bool {
 		p = s.faultPage(a)
 	}
 	if p == nil || s.trapped(a, p, false, s.KeyRights) || p.Shared && !s.accessSecret(a, p, false) {
+		return false
+	}
+	if p.Data == nil && s.Admit != nil && !s.Admit(1, nil, 0) {
 		return false
 	}
 	p.bytes()
@@ -636,6 +641,17 @@ func (s *Space) protect(addr, n uint64, prot uint8, partial bool, key int32) boo
 		return false
 	}
 	s.splitImage(addr, n)
+	if s.Admit != nil {
+		var extra int64
+		s.visitPages(addr, addr+n, func(a uint64, p *Page) {
+			if p.Prot != prot && (p.forkRefs != 0 || p.Shared && p.Data == nil && s.SharedAnon[a].File != nil) {
+				extra++
+			}
+		})
+		if extra > 0 && !s.Admit(extra, nil, 0) {
+			return false
+		}
+	}
 	pages := s.CommittedPages()
 	complete := true
 	for a := addr; a < addr+n; a += PageSize {
@@ -903,6 +919,9 @@ func (s *Space) Pointer(addr, n uint64, write bool) uintptr {
 	if s.trapped(addr, p, write, s.KeyRights) || p.Shared && !s.accessSecret(addr, p, false) {
 		return 0
 	}
+	if !s.admit(p, addr, write) {
+		return 0
+	}
 	if write {
 		if p.copyOnWrite() {
 			s.Version++
@@ -924,6 +943,9 @@ func (s *Space) Read(addr uint64, dst []byte) bool {
 			return false
 		}
 		if (s.KeyRights != 0 || s.Traps != nil || s.secrets != nil) && s.specialFault(addr, p, Read) {
+			return false
+		}
+		if !s.admit(p, addr, false) {
 			return false
 		}
 		n := copy(dst, p.bytes()[addr&Mask:])
@@ -954,6 +976,9 @@ func (s *Space) put(addr uint64, src []byte, required uint8) bool {
 			return false
 		}
 		if (s.KeyRights != 0 || s.Traps != nil || s.secrets != nil) && (required != 0 || p.Shared) && s.specialFault(addr, p, required) {
+			return false
+		}
+		if !s.admit(p, addr, true) {
 			return false
 		}
 		if p.Prot&Exec != 0 || p.copyOnWrite() {
@@ -995,6 +1020,9 @@ func (s *Space) String(addr uint64) (string, bool) {
 			p = s.faultPage(Down(addr))
 		}
 		if p == nil || !s.readable(p) || s.trapped(addr, p, false, s.KeyRights) || p.Shared && !s.accessSecret(addr, p, s.userCopy) {
+			return "", false
+		}
+		if !s.admit(p, addr, false) {
 			return "", false
 		}
 		b := p.bytes()[addr&Mask:]

@@ -121,16 +121,10 @@ func (k *Kernel) procStat() []byte {
 }
 
 func (t *task) procMemInfo() []byte {
-	// Shared mappings, forked pages and threads can refer to the same bytes.
-	resident := make(map[*[memory.PageSize]byte]struct{})
-	for s := range t.addressSpaces() {
-		for _, page := range s.AllPages {
-			if page.Data != nil {
-				resident[page.Data] = struct{}{}
-			}
-		}
+	total := int64(t.MemoryMiB) * 1024
+	if t.ResidentMemoryBytes != 0 {
+		total = t.ResidentMemoryBytes / memory.PageSize * (memory.PageSize / 1024)
 	}
-	total := t.MemoryMiB * 1024
-	free := max(0, total-len(resident)*(memory.PageSize/1024))
+	free := max(0, total-t.residentCount(residentScan{})*(memory.PageSize/1024))
 	return fmt.Appendf(nil, "MemTotal: %d kB\nMemFree: %d kB\nMemAvailable: %d kB\nBuffers: 0 kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n", total, free, free)
 }

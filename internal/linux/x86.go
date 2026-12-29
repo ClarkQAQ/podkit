@@ -73,6 +73,9 @@ func (t *task) tickX86(budget int) {
 		case x86.ErrProtection:
 			sig, info.Code, t.Fault = 11, 128, 0
 		case x86.ErrFault:
+			if t.memoryFailure() {
+				return
+			}
 			if key, denied := t.KeyFault(); denied {
 				info.Code, info.Status = 4, uint32(key) // SEGV_PKUERR
 				t.FaultAccess = 0
@@ -135,7 +138,10 @@ func (t *task) callX86(pc uint64, traced *x86TraceCall) {
 		ret = t.legacyX86(num, args)
 	} else if !blocked {
 		ret = t.syscall(call, converted)
-		if ret == -14 {
+		if t.Space != nil && t.MemoryFault {
+			t.MemoryFault = false
+			ret = -12
+		} else if ret == -14 {
 			t.handlePageFault(true)
 		}
 		if call == 25 && args[1] == 3 && ret >= 0 {

@@ -50,6 +50,9 @@ func (t *task) attachSegment(id int, obj *ipcObject, addr, flags uint64) int64 {
 	if t.sealed(addr, size) {
 		return -1
 	}
+	if len(obj.pages) == 0 && !t.admitPages(int64(size/memory.PageSize), nil, 0) {
+		return -12
+	}
 	if !t.Map(addr, size, prot, true) {
 		return -12
 	}

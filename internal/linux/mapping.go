@@ -200,5 +200,8 @@ func (t *task) remapFilePages(addr, n, prot, offset, flags uint64) int64 {
 			t.BindFile(a, mapping, base+int64(i)*memory.PageSize)
 		}
 	}
+	if !t.checkMappings(addr, n) {
+		return -12
+	}
 	return 0
 }
