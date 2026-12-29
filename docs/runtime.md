@@ -72,6 +72,12 @@ On macOS under Rosetta, the gzip archive loader computes the filesystem
 digest through the system SHA-256 API during decompression. If the API
 fails, Go recomputes the digest from the full uncompressed archive.
 
+### Resident memory
+
+The optional SDK resident budget uses whole 4 KiB pages across all guest processes. Shared mappings, shared memory segments and forked pages count once per distinct backing page. Copy-on-write allocates a new charge when another guest reference retains the old page. Memory-backed files, including open unlinked files, count even without a mapping. A file-backed guest mapping counts while resident. Disk contents outside guest mappings, emulator state, JIT code, image caches and host filesystem buffers consume separate host resources.
+
+A rejected allocation can return `ENOMEM` or an SDK error matching `podkit.ErrMemoryLimit`. An instruction fault that cannot obtain a page ends the faulting process with signal 9. Other processes can continue. Reapply `ResidentMemoryBytes` when restoring a snapshot. Restore checks the resident set before allowing guest execution.
+
 ## Files and snapshots
 
 The guest writes to a copy-on-write layer over the base filesystem. A
@@ -95,6 +101,14 @@ Supply the original mounts, devices, extra disks and callbacks.
 Extra disks must implement [`disk.SnapshotDevice`](../storage/disk/snapshot.go)
 and match the saved generation. If you reconnect a persistent writable layer,
 its generation must also match.
+
+### Directory disk reads
+
+A stopped file view loads the base image and the disk metadata, then reads verified extents on demand. It keeps one 8 MiB logical extent hot across all open handles. Directory listing does not read file extents. A lookup within a sparse file may inspect other extents of that same file to locate a hole.
+
+A VM opened with a resident limit also defers fully allocated directory-disk files until first use. Startup checks the length of each extent and reserves quota for every page. The first read verifies its checksum. Writes and shared mappings retain the affected extents. Sync reuses the other digests. Damaged data can therefore report an error at first access. An explicit full replacement or truncation to zero can discard the old contents without reading them.
+
+Sparse writable files still load their page index and data at VM startup. Extending or partially truncating an existing file, punching a hole, retaining a deleted file across sync and capturing a self-contained snapshot may load all remaining pages of that file. Budget separately for these host allocations. See the [directory disk measurements](../tools/perf/disk/README.md).
 
 ### Storage accounting
 

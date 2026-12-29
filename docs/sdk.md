@@ -114,7 +114,7 @@ A nil limit inherits the writable disk or named volume's stored setting. New sto
 
 ## Access guest files
 
-Use `vm.Files` with absolute guest paths before starting a command, while it runs or after it exits. To access a stopped persistent container, reopen it and use the returned VM. The [persistence example](../examples/persist/main.go) does this without starting a second guest command.
+Use `vm.Files` with absolute guest paths before starting a command, while it runs or after it exits. To modify a stopped persistent container, reopen it and use the returned VM. The [persistence example](../examples/persist/main.go) does this without starting a second guest command.
 
 ```go
 func UpdateConfig(ctx context.Context, vm *podkit.VM, data []byte) error {
@@ -131,11 +131,42 @@ func UpdateConfig(ctx context.Context, vm *podkit.VM, data []byte) error {
 
 File operations use the VM's default mount namespace and respect read-only mounts. Close handles when finished. Closing the VM invalidates remaining handles.
 
+Use `File.ReadAt` and `File.WriteAt` for positioned I/O. `Lstat` and `Readlink` inspect a symlink. `Symlink`, `Link` and `Chown` set up links and owners. `FileInfo.Sys()` returns a `podkit.FileStat`. `RemoveAll` deletes a subtree without following symlinks or crossing mounts.
+
+Stage a transfer on the destination mount, then call `Files.Replace(ctx, stage, dst, overwrite)`. When `overwrite` is false, an existing destination returns an error matching `fs.ErrExist`. When true, the staged entry replaces the whole destination, including any directory contents. If a volume cannot exchange two entries, PodKit temporarily renames the old entry and attempts to restore it on failure. This protects guest operations during the call. A host crash can interrupt the rename sequence.
+
+For a conditional move, confirm the destination first. Run the final source comparison and removal together in `Files.Exclusive(ctx, func(f *podkit.Files) error { ... })`. Call `f.CheckMoveSource(ctx, source)` in that callback to detect open writable handles, aliases and writable shared mappings anywhere in the source tree. A conflict matches `syscall.EBUSY`. Use only the supplied handle and close all its files before returning. Guest CPUs and competing SDK operations wait for the callback. Complete any network transfers beforehand. External writers on the host or in other VMs require their own synchronization.
+
+### Read a stopped container
+
+```go
+view, err := oci.OpenFiles(ctx, "", oci.Options{Home: home, Name: "builder"}, cfg)
+if err != nil {
+	return err
+}
+defer view.Close()
+return copyOutput(view.Files)
+```
+
+Pass the existing volume directories and guest paths in `cfg.Volumes`. For a fresh image, omit `Name` and provide a cached reference or digest. `podkit.OpenFiles` also accepts a base archive or image with an optional directory disk. Both APIs skip VM creation, commands, guest devices, volume initialization, quota changes and pulls. Mutations fail with `syscall.EROFS`. Named views hold a shared disk lease. Close them before starting, renaming or removing the container. Keep volumes quiescent for a consistent view.
+
+### Move a stopped volume
+
+Close all users of a named volume before streaming `podkit.ExportVolume(ctx, dir, dst)`. Restore it with `podkit.ImportVolume(ctx, newDir, src)` into a new directory. These APIs transfer the data tree, links, regular-file and directory modes and timestamps, guest owners and volume limit. Import reconstructs host inode ownership metadata locally and publishes the directory only after checking the archive end marker. A filesystem that cannot represent an entry can reject the import. Transfer each volume separately from the container's directory disk and pinned base image.
+
 ## Control processes
 
 - `vm.Exec(ctx, cmd, stdin)` sends an optional byte slice, closes standard input and waits. It returns `Stdout`, `Stderr`, `ExitCode` and `Signal`. Check the exit code even when the Go error is nil.
 - `vm.Spawn(ctx, cmd)` returns a live process with `Stdin`, `Stdout` and `Stderr` streams. Close `Stdin` to send EOF. Use `Signal` to deliver a signal and `Wait` to collect the exit status.
 - For a detachable terminal, set `cmd.PTY = true` and give `cmd.DetachID` a unique session name. Call `proc.Resize(cols, rows)` to update the terminal size and `proc.Detach()` to leave it running. Find it with `vm.Sessions()` and reconnect with `vm.Attach(ctx, id, cols, rows, replay)`. Set `replay` to true to keep unread output.
+
+`Process.TreeTasks()` counts the live tasks of that spawn, including descendants that changed session or outlived the original process. `Process.KillTree()` stops them without stopping independently spawned processes. You can call it again after `Wait`.
+
+## Measure resource use
+
+`vm.Usage()` reports cumulative guest CPU time, live task count, resident guest memory, writable layer usage, configured limits and named volume usage by guest path. Compute CPU utilization from differences between samples. Check `VolumeError` before using the volume totals. Sampling walks page tables and can scan volume directory trees.
+
+`Config.ResidentMemoryBytes` sets a VM-wide [resident page budget](runtime.md#resident-memory). Zero disables that budget. `Config.MemoryMiB` remains the separate address-space setting. Set both for workloads that need a larger per-process address space.
 
 ## Connect services
 
