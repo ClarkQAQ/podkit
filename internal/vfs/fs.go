@@ -848,6 +848,10 @@ func (f *FS) Remove(name string, dir bool) error {
 	} else if dir {
 		return syscall.ENOTDIR
 	}
+	return f.removeTarget(n)
+}
+
+func (f *FS) removeTarget(n *Node) error {
 	if n.host != nil {
 		if err := n.resizeHost(nil, 0, func() error {
 			return n.host.root.Remove(n.relative())

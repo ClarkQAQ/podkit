@@ -16,8 +16,10 @@ import (
 // Files accesses absolute guest paths in the VM's default mount namespace.
 // It is available from Open until VM.Close, even when no command is running.
 type Files struct {
-	access sync.Locker // Also synchronizes guest CPUs using shared file mappings.
-	fs     *vfs.FS
+	access    sync.Locker // Also synchronizes guest CPUs using shared file mappings.
+	fs        *vfs.FS
+	readonly  bool
+	checkMove func(string) error
 }
 
 func (d *Files) close() {
@@ -57,7 +59,7 @@ func (d *Files) ReadFile(ctx context.Context, name string) ([]byte, error) {
 // WriteFile creates or replaces a file. If the replacement would exceed
 // the PodKit quota, the original file is left intact.
 func (d *Files) WriteFile(ctx context.Context, name string, data []byte, perm fs.FileMode) error {
-	return d.do(ctx, "write", name, func(f *vfs.FS) error {
+	return d.mutate(ctx, "write", name, func(f *vfs.FS) error {
 		return f.WriteFile(name, data, guestPerm(perm))
 	})
 }
@@ -70,12 +72,16 @@ func (d *Files) Open(ctx context.Context, name string) (*File, error) {
 // Use WriteFile to check the quota before replacing a whole file.
 func (d *Files) OpenFile(ctx context.Context, name string, flag int, perm fs.FileMode) (*File, error) {
 	var file *File
-	err := d.do(ctx, "open", name, func(f *vfs.FS) error {
+	run := d.do
+	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_APPEND|os.O_TRUNC) != 0 {
+		run = d.mutate
+	}
+	err := run(ctx, "open", name, func(f *vfs.FS) error {
 		n, err := f.OpenFile(name, flag, guestPerm(perm))
 		if err != nil {
 			return err
 		}
-		file = &File{files: d, node: n, name: name, syncWrites: flag&os.O_SYNC != 0}
+		file = &File{files: d, node: n, name: name, syncWrites: flag&os.O_SYNC != 0, appendMode: flag&os.O_APPEND != 0}
 		return nil
 	})
 	return file, err
@@ -116,20 +122,20 @@ func (d *Files) ReadDir(ctx context.Context, name string) ([]fs.DirEntry, error)
 }
 
 func (d *Files) Mkdir(ctx context.Context, name string, perm fs.FileMode) error {
-	return d.do(ctx, "mkdir", name, func(f *vfs.FS) error {
+	return d.mutate(ctx, "mkdir", name, func(f *vfs.FS) error {
 		return f.Mkdir(name, guestPerm(perm))
 	})
 }
 
 func (d *Files) MkdirAll(ctx context.Context, name string, perm fs.FileMode) error {
-	return d.do(ctx, "mkdir", name, func(f *vfs.FS) error {
+	return d.mutate(ctx, "mkdir", name, func(f *vfs.FS) error {
 		return f.MkdirAll(name, guestPerm(perm))
 	})
 }
 
 // Remove deletes a file, symbolic link or empty directory.
 func (d *Files) Remove(ctx context.Context, name string) error {
-	return d.do(ctx, "remove", name, func(f *vfs.FS) error {
+	return d.mutate(ctx, "remove", name, func(f *vfs.FS) error {
 		err := f.Remove(name, false)
 		if errors.Is(err, syscall.EISDIR) {
 			return f.Remove(name, true)
@@ -139,13 +145,13 @@ func (d *Files) Remove(ctx context.Context, name string) error {
 }
 
 func (d *Files) Rename(ctx context.Context, old, name string) error {
-	return d.do(ctx, "rename", old, func(f *vfs.FS) error {
+	return d.mutate(ctx, "rename", old, func(f *vfs.FS) error {
 		return f.Rename(old, name)
 	})
 }
 
 func (d *Files) Chmod(ctx context.Context, name string, mode fs.FileMode) error {
-	return d.do(ctx, "chmod", name, func(f *vfs.FS) error {
+	return d.mutate(ctx, "chmod", name, func(f *vfs.FS) error {
 		n, err := f.Lookup(name, true)
 		if err != nil {
 			return err
@@ -161,6 +167,7 @@ type File struct {
 	name       string
 	offset     int64
 	syncWrites bool
+	appendMode bool
 }
 
 func (f *File) Read(p []byte) (int, error) {
@@ -179,6 +186,9 @@ func (f *File) Write(p []byte) (int, error) {
 	defer f.files.access.Unlock()
 	if f.files.fs == nil || f.node == nil {
 		return 0, fs.ErrClosed
+	}
+	if f.files.readonly {
+		return 0, syscall.EROFS
 	}
 	n, err := f.node.WriteAs(p, &f.offset, false)
 	if f.syncWrites && n > 0 {

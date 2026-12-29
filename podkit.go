@@ -278,7 +278,7 @@ func Open(ctx context.Context, c Config) (vm *VM, err error) {
 		return nil, err
 	}
 	v.SHM = shm.NewSynchronized(fs, v.k.MemoryLock())
-	v.Files = &Files{access: v.k.MemoryLock(), fs: fs}
+	v.Files = &Files{access: v.k.MemoryLock(), fs: fs, checkMove: v.k.CheckMoveSource}
 	if img != nil {
 		if err = v.SHM.Restore(img.Shared); err != nil {
 			return nil, err
